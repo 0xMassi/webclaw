@@ -601,6 +601,13 @@ fn cell_has_block_content(cell: ElementRef<'_>) -> bool {
     false
 }
 
+fn owning_table(row: ElementRef<'_>) -> Option<NodeId> {
+    row.ancestors()
+        .filter_map(ElementRef::wrap)
+        .find(|a| a.value().name() == "table")
+        .map(|a| a.id())
+}
+
 fn table_to_md(
     table_el: ElementRef<'_>,
     base_url: Option<&Url>,
@@ -618,7 +625,7 @@ fn table_to_md(
             if exclude.contains(&el.id()) {
                 continue;
             }
-            if el.value().name() == "tr" {
+            if el.value().name() == "tr" && owning_table(el) == Some(table_el.id()) {
                 let cells: Vec<ElementRef<'_>> = el
                     .children()
                     .filter_map(ElementRef::wrap)
@@ -652,7 +659,7 @@ fn table_to_md(
         let mut out = String::new();
         for row in &raw_rows {
             for cell in row {
-                let content = children_to_md(*cell, base_url, assets, 0, exclude, depth);
+                let content = children_to_md(*cell, base_url, assets, 0, exclude, depth + 1);
                 let content = content.trim();
                 if !content.is_empty() {
                     if !out.is_empty() {
@@ -670,7 +677,7 @@ fn table_to_md(
         .iter()
         .map(|row| {
             row.iter()
-                .map(|c| inline_text(*c, base_url, assets, exclude, depth))
+                .map(|c| inline_text(*c, base_url, assets, exclude, depth + 1))
                 .collect()
         })
         .collect();
@@ -1179,6 +1186,28 @@ mod tests {
         assert!(md.contains("| Name | Age |"));
         assert!(md.contains("| --- | --- |"));
         assert!(md.contains("| Alice | 30 |"));
+    }
+
+    #[test]
+    fn nested_tables_render_each_row_once() {
+        let mut html = String::new();
+        for level in 0..16 {
+            html.push_str(&format!("<table><tr><td><p>level{level}</p>"));
+        }
+        html.push_str("<p>innermost</p>");
+        for _ in 0..16 {
+            html.push_str("</td></tr></table>");
+        }
+        let (md, _, _) = convert_html(&html, None);
+        assert_eq!(md.matches("innermost").count(), 1);
+        assert_eq!(md.matches("level15").count(), 1);
+    }
+
+    #[test]
+    fn unclosed_tables_stay_bounded() {
+        let html = r#"<table><tr><td><p>cell<\/p><\/td><\/tr>"#.repeat(60);
+        let (md, _, _) = convert_html(&html, None);
+        assert!(md.len() < 10_000, "markdown grew to {} bytes", md.len());
     }
 
     #[test]

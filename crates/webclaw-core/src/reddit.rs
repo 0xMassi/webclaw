@@ -99,10 +99,8 @@ pub fn challenge_answer(html: &str, page_url: &str) -> Option<String> {
     let form = doc
         .select(&Selector::parse("form").ok()?)
         .find(|f| f.inner_html().contains("jsc_token"))?;
-    let mut answer = url::Url::parse(page_url)
-        .ok()?
-        .join(form.value().attr("action")?)
-        .ok()?;
+    let page = url::Url::parse(page_url).ok()?;
+    let mut answer = page.join(form.value().attr("action")?).ok()?;
     {
         let mut query = answer.query_pairs_mut();
         query.clear();
@@ -115,6 +113,7 @@ pub fn challenge_answer(html: &str, page_url: &str) -> Option<String> {
             };
             query.append_pair(name, value);
         }
+        query.extend_pairs(page.query_pairs());
     }
     Some(answer.to_string())
 }
@@ -806,6 +805,15 @@ mod tests {
         assert_eq!(
             challenge_answer(PAGE_THREAD, "https://www.reddit.com/r/rust/"),
             None
+        );
+    }
+
+    #[test]
+    fn script_check_answer_keeps_the_page_query() {
+        let page = r#"<html><head><script>(async e=>e+e)("3ca3")</script></head><body><form hidden method="GET" action="/r/rust/top/"><input type="hidden" name="solution" /><input type="hidden" name="jsc_token" value="2824be"/></form></body></html>"#;
+        assert_eq!(
+            challenge_answer(page, "https://www.reddit.com/r/rust/top/?t=all").as_deref(),
+            Some("https://www.reddit.com/r/rust/top/?solution=3ca33ca3&jsc_token=2824be&t=all")
         );
     }
 

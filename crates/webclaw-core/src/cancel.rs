@@ -39,6 +39,29 @@ pub(crate) fn enter(token: Option<CancelToken>) -> Scope {
     Scope(ACTIVE.with(|active| active.replace(token)))
 }
 
+const PARSE_CHUNK: usize = 16 * 1024;
+
+pub(crate) fn parse_document(html: &str) -> scraper::Html {
+    if !ACTIVE.with(|active| active.borrow().is_some()) {
+        return scraper::Html::parse_document(html);
+    }
+    use html5ever::tendril::TendrilSink;
+    let mut parser = html5ever::driver::parse_document(
+        scraper::HtmlTreeSink::new(scraper::Html::new_document()),
+        Default::default(),
+    );
+    let mut rest = html;
+    while !rest.is_empty() && !requested() {
+        let mut cut = rest.len().min(PARSE_CHUNK);
+        while !rest.is_char_boundary(cut) {
+            cut += 1;
+        }
+        parser.process(rest[..cut].into());
+        rest = &rest[cut..];
+    }
+    parser.finish()
+}
+
 pub(crate) fn requested() -> bool {
     ACTIVE.with(|active| {
         active
@@ -91,5 +114,21 @@ mod tests {
             matches!(result, Err(ExtractError::Cancelled)),
             "{elapsed:?}"
         );
+    }
+
+    #[test]
+    fn cancelling_stops_a_slow_parse() {
+        let html = "<ul><li>x".repeat(30_000);
+        let token = CancelToken::new();
+        let canceller = token.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            canceller.cancel();
+        });
+        let started = Instant::now();
+        let result = extract_with_options(&html, None, &options(&token));
+        let elapsed = started.elapsed();
+        assert!(matches!(result, Err(ExtractError::Cancelled)));
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
     }
 }

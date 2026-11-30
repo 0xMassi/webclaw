@@ -154,7 +154,7 @@ fn extract_uncancelled(
         && youtube::is_youtube_url(u)
         && let Some(yt_md) = youtube::try_extract(html)
     {
-        let doc = Html::parse_document(html);
+        let doc = cancel::parse_document(html);
         let mut meta = metadata::extract(&doc, url);
         meta.word_count = extractor::word_count(&yt_md);
 
@@ -187,7 +187,7 @@ fn extract_uncancelled(
         });
     }
 
-    let mut doc = Html::parse_document(html);
+    let mut doc = cancel::parse_document(html);
     noise::strip_hidden(&mut doc);
 
     let base_url = url

@@ -9,8 +9,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - **A running extraction can be stopped.** `ExtractionOptions::cancel` takes a `webclaw_core::CancelToken`. Call `cancel()` on a clone from any thread and the extraction returns `ExtractError::Cancelled` instead of running to the end. A service can now drop the work of a request whose client already left. `ExtractionOptions` gained this field, so struct literals need `cancel: None` or `..Default::default()`.
 
 ### Fixed
-- **Pages with deeply nested or unclosed tags no longer stall or crash extraction.** Tables, lists, content scoring, the noise filter, heading and footer recovery, `<noscript>` fallbacks and JSON-LD parsing each re-read large parts of the page for every element. A 400 KB body with thousands of unclosed tags, such as a JSON API response that escapes its end tags as `<\/td>`, took minutes and gigabytes of memory, and deeply nested lists or links overflowed the stack. Each step now does work in proportion to the page size. Output on ordinary pages is unchanged.
-- **JSON responses come back as JSON.** A body served as `application/json` or `+json` is returned as pretty-printed JSON in a fenced block, instead of being parsed as an HTML page.
+- **The converter's work on deeply nested or unclosed tags now grows with the page instead of exploding.** Tables, lists, content scoring, the noise filter, heading and footer recovery, `<noscript>` fallbacks and JSON-LD parsing each re-read large parts of the page for every element. A 400 KB body with thousands of unclosed tags, such as a JSON API response that escapes its end tags as `<\/td>`, took minutes and gigabytes of memory, and deeply nested lists or links overflowed the stack. Output on ordinary pages is unchanged. HTML parsing itself is still slow on extreme nesting (about 1 s for 16,000 unclosed levels) and cannot be cancelled yet.
+- **JSON responses come back as JSON.** A body served as `application/json` or `+json` is returned as sent, in a fenced block, instead of being parsed as an HTML page.
 
 ## [0.7.5] - 2026-11-23
 

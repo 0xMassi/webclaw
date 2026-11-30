@@ -524,7 +524,10 @@ fn list_items(
     exclude: &HashSet<NodeId>,
     dom_depth: usize,
 ) -> String {
-    if dom_depth > MAX_DOM_DEPTH || crate::cancel::requested() {
+    if crate::cancel::requested() {
+        return String::new();
+    }
+    if dom_depth > MAX_DOM_DEPTH {
         return collect_text_excluding(list_el, exclude);
     }
     let indent = "  ".repeat(depth.min(MAX_LIST_INDENT));

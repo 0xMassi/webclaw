@@ -158,6 +158,13 @@ fn extract_fetched(
         return Err(FetchError::Binary(mime));
     }
     if let Some(json) = json_body(&fetched.headers, &fetched.html) {
+        if options
+            .cancel
+            .as_ref()
+            .is_some_and(webclaw_core::CancelToken::is_cancelled)
+        {
+            return Err(webclaw_core::ExtractError::Cancelled.into());
+        }
         return Ok(text_extraction_result(
             format!("```json\n{json}\n```"),
             json,
@@ -1640,6 +1647,19 @@ mod tests {
             "<table><tr><td><p>cell</p></td></tr>"
         );
         assert!(result.content.markdown.starts_with("```json\n"));
+
+        let token = webclaw_core::CancelToken::new();
+        token.cancel();
+        let cancelled = fetched.extract_with_options(&webclaw_core::ExtractionOptions {
+            cancel: Some(token),
+            ..Default::default()
+        });
+        assert!(matches!(
+            cancelled,
+            Err(FetchError::Extraction(
+                webclaw_core::ExtractError::Cancelled
+            ))
+        ));
 
         let mut html_labeled_json =
             resp_with_body(b"<html><body><p>not json</p></body></html>".to_vec());

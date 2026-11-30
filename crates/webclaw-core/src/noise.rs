@@ -108,6 +108,7 @@ const COOKIE_CONSENT_ID_PREFIXES: &[&str] = &[
     "qc-cmp",         // Quantcast CMP
     "trustarc",       // TrustArc
     "evidon",         // Evidon/Crownpeak
+    "seers-cmp",
 ];
 
 /// Check if an element is noise by tag, role, class, or id.
@@ -204,28 +205,32 @@ pub fn is_noise(el: ElementRef<'_>) -> bool {
         if NOISE_IDS.contains(&id_lower.as_str()) && !is_structural_id(&id_lower) {
             return !(text_exceeds(el, 5000) || holds_main_landmark(el));
         }
-        for prefix in COOKIE_CONSENT_ID_PREFIXES {
-            if id_lower.starts_with(prefix) {
-                return true;
-            }
+    }
+
+    is_consent(el)
+}
+
+pub(crate) fn is_consent(el: ElementRef<'_>) -> bool {
+    if let Some(id) = el.value().attr("id") {
+        let id_lower = id.to_lowercase();
+        if COOKIE_CONSENT_ID_PREFIXES
+            .iter()
+            .any(|prefix| id_lower.starts_with(prefix))
+        {
+            return true;
         }
     }
 
-    if let Some(class) = el.value().attr("class") {
-        let class_lower = class.to_lowercase();
-        if class_lower.split_ascii_whitespace().any(|token| {
+    el.value().attr("class").is_some_and(|class| {
+        class.to_lowercase().split_ascii_whitespace().any(|token| {
             COOKIE_CONSENT_ID_PREFIXES.iter().any(|prefix| {
                 *prefix != "cmp-"
                     && token
                         .match_indices(prefix)
                         .any(|(at, _)| at == 0 || matches!(token.as_bytes()[at - 1], b'-' | b'_'))
             })
-        }) {
-            return true;
-        }
-    }
-
-    false
+        })
+    })
 }
 
 pub(crate) fn holds_main_landmark(el: ElementRef<'_>) -> bool {
@@ -763,6 +768,17 @@ mod form_tests {
         let md = crate::extract(html, None).unwrap().content.markdown;
         assert!(md.contains("Benefit payment dates"), "{md}");
         assert!(!md.contains("privacy"), "{md}");
+    }
+
+    #[test]
+    fn seers_consent_banner_is_noise() {
+        let html = r#"<html><body><div class="seers-cmp-banner-bar"><div class="seers-cmp-cookie-data-hol"><h2>About Cookies</h2><p>We use cookies to personalize content and ads, to provide social media features and to analyze our traffic.</p></div></div><main><h1>Bigger Savings. Smaller Bills.</h1><p>Find out how much you could save on your energy bills with our free quiz and practical tips for every home.</p></main></body></html>"#;
+        let doc = Html::parse_document(html);
+        let sel = scraper::Selector::parse("div").unwrap();
+        assert!(doc.select(&sel).all(is_noise));
+        let md = crate::extract(html, None).unwrap().content.markdown;
+        assert!(md.contains("Bigger Savings"), "{md}");
+        assert!(!md.contains("About Cookies"), "{md}");
     }
 
     #[test]

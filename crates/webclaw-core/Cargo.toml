@@ -19,6 +19,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 scraper = "0.22"
+html5ever = "0.29"
 ego-tree = "0.10"
 url = { version = "2", features = ["serde"] }
 regex = "1"

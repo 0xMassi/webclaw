@@ -3987,6 +3987,7 @@ name = "webclaw-core"
 version = "0.7.5"
 dependencies = [
  "ego-tree",
+ "html5ever",
  "regex",
  "rquickjs",
  "scraper",

@@ -111,6 +111,9 @@ fn extract_with_options_inner(
     options: &ExtractionOptions,
 ) -> Result<ExtractionResult, ExtractError> {
     let _scope = cancel::enter(options.cancel.clone());
+    if cancel::requested() {
+        return Err(ExtractError::Cancelled);
+    }
     let result = extract_uncancelled(html, url, options);
     if cancel::requested() {
         return Err(ExtractError::Cancelled);

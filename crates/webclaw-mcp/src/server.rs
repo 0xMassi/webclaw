@@ -576,6 +576,7 @@ impl WebclawMcp {
             exclude_selectors: params.exclude_selectors.clone().unwrap_or_default(),
             only_main_content: params.only_main_content.unwrap_or(false),
             include_raw_html: false,
+            cancel: None,
         };
         let mut extraction =
             webclaw_core::extract_with_options(&page.html, Some(&page.url), &options)

@@ -77,4 +77,6 @@ pub struct ExtractionOptions {
     pub only_main_content: bool,
     /// If true, populate `Content::raw_html` with the extracted content's HTML.
     pub include_raw_html: bool,
+    /// Stops the extraction early when cancelled; `None` runs to completion.
+    pub cancel: Option<crate::cancel::CancelToken>,
 }

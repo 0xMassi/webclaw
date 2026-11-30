@@ -642,6 +642,7 @@ pub async fn smart_fetch(
         exclude_selectors: exclude_selectors.to_vec(),
         only_main_content,
         include_raw_html: false,
+        cancel: None,
     };
     let mut extraction =
         webclaw_core::extract_with_options(&fetch_result.html, Some(&fetch_result.url), &options)

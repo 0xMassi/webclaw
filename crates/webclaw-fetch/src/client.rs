@@ -157,6 +157,20 @@ fn extract_fetched(
             .to_string();
         return Err(FetchError::Binary(mime));
     }
+    if let Some(json) = json_body(&fetched.headers, &fetched.html) {
+        if options
+            .cancel
+            .as_ref()
+            .is_some_and(webclaw_core::CancelToken::is_cancelled)
+        {
+            return Err(webclaw_core::ExtractError::Cancelled.into());
+        }
+        return Ok(text_extraction_result(
+            format!("```json\n{json}\n```"),
+            json,
+            &fetched.url,
+        ));
+    }
     if is_plain_text(&fetched.headers, &fetched.html) {
         return Ok(text_extraction_result(
             fetched.html.clone(),
@@ -199,6 +213,21 @@ fn is_plain_text(headers: &http::HeaderMap, body: &str) -> bool {
         && !body.trim().is_empty()
         && !head.starts_with("<!doctype html")
         && !head.starts_with("<html")
+}
+
+fn json_body(headers: &http::HeaderMap, body: &str) -> Option<String> {
+    let mime = headers
+        .get("content-type")
+        .and_then(|ct| ct.to_str().ok())
+        .and_then(|ct| ct.split(';').next())?
+        .trim()
+        .to_ascii_lowercase();
+    if mime != "application/json" && !mime.ends_with("+json") {
+        return None;
+    }
+    let body = body.trim();
+    serde_json::from_str::<serde::de::IgnoredAny>(body).ok()?;
+    Some(body.to_string())
 }
 
 /// Result for a single URL in a batch fetch operation.
@@ -1594,6 +1623,52 @@ mod tests {
         let fetched = response_to_result(mislabeled, Instant::now()).unwrap();
         let result = fetched.extract_with_options(&Default::default()).unwrap();
         assert!(!result.content.markdown.contains("<p>"));
+    }
+
+    #[test]
+    fn json_bodies_come_back_as_json() {
+        let body = r#"[{"id":18446744073709551617,"price":1.10,"description":"<table><tr><td><p>cell<\/p><\/td><\/tr>"}]"#;
+        let mut response = resp_with_body(body.as_bytes().to_vec());
+        response.headers.insert(
+            "content-type",
+            "application/json; charset=UTF-8".parse().unwrap(),
+        );
+        let fetched = response_to_result(response, Instant::now()).unwrap();
+        let result = fetched.extract_with_options(&Default::default()).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&result.content.plain_text).unwrap();
+        assert!(
+            result
+                .content
+                .plain_text
+                .contains(r#""id":18446744073709551617,"price":1.10"#)
+        );
+        assert_eq!(
+            parsed[0]["description"],
+            "<table><tr><td><p>cell</p></td></tr>"
+        );
+        assert!(result.content.markdown.starts_with("```json\n"));
+
+        let token = webclaw_core::CancelToken::new();
+        token.cancel();
+        let cancelled = fetched.extract_with_options(&webclaw_core::ExtractionOptions {
+            cancel: Some(token),
+            ..Default::default()
+        });
+        assert!(matches!(
+            cancelled,
+            Err(FetchError::Extraction(
+                webclaw_core::ExtractError::Cancelled
+            ))
+        ));
+
+        let mut html_labeled_json =
+            resp_with_body(b"<html><body><p>not json</p></body></html>".to_vec());
+        html_labeled_json
+            .headers
+            .insert("content-type", "application/json".parse().unwrap());
+        let fetched = response_to_result(html_labeled_json, Instant::now()).unwrap();
+        let result = fetched.extract_with_options(&Default::default()).unwrap();
+        assert!(!result.content.markdown.starts_with("```json"));
     }
 
     #[test]

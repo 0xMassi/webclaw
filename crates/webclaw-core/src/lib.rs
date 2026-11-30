@@ -1,4 +1,5 @@
 pub mod brand;
+pub mod cancel;
 pub mod chunk;
 pub mod citations;
 pub(crate) mod data_island;
@@ -30,6 +31,7 @@ pub mod xpath;
 pub mod youtube;
 
 pub use brand::BrandIdentity;
+pub use cancel::CancelToken;
 pub use chunk::{Chunk, chunk};
 pub use citations::{to_citations, to_citations_after};
 pub use diff::{ChangeStatus, ContentDiff, MetadataChange};
@@ -104,6 +106,22 @@ pub fn extract_with_options(
 }
 
 fn extract_with_options_inner(
+    html: &str,
+    url: Option<&str>,
+    options: &ExtractionOptions,
+) -> Result<ExtractionResult, ExtractError> {
+    let _scope = cancel::enter(options.cancel.clone());
+    if cancel::requested() {
+        return Err(ExtractError::Cancelled);
+    }
+    let result = extract_uncancelled(html, url, options);
+    if cancel::requested() {
+        return Err(ExtractError::Cancelled);
+    }
+    result
+}
+
+fn extract_uncancelled(
     html: &str,
     url: Option<&str>,
     options: &ExtractionOptions,
@@ -201,6 +219,7 @@ fn extract_with_options_inner(
             exclude_selectors: options.exclude_selectors.clone(),
             only_main_content: false,
             include_raw_html: false,
+            cancel: options.cancel.clone(),
         };
         let body_content = extractor::extract_content(&doc, base_url.as_ref(), &body_opts);
         let body_wc = extractor::word_count(&body_content.plain_text)
@@ -333,6 +352,8 @@ pub fn page_anchors(html: &str, base_url: &str) -> Vec<Anchor> {
     let mut anchors = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut targets = std::collections::HashSet::new();
+    let mut contexts: std::collections::HashMap<ego_tree::NodeId, String> =
+        std::collections::HashMap::new();
     for (n, a) in doc.select(&ANCHORS).enumerate() {
         let Some(mut url) = a
             .value()
@@ -364,9 +385,14 @@ pub fn page_anchors(html: &str, base_url: &str) -> Vec<Anchor> {
                 .filter_map(scraper::ElementRef::wrap)
                 .find(|e| BLOCKS.contains(&e.value().name()))
                 .map(|e| {
-                    let mut words = String::new();
-                    block_words(*e, &mut words);
-                    words.trim_end().to_string()
+                    contexts
+                        .entry(e.id())
+                        .or_insert_with(|| {
+                            let mut words = String::new();
+                            block_words(*e, &mut words);
+                            words.trim_end().to_string()
+                        })
+                        .clone()
                 })
                 .unwrap_or_default(),
         };
@@ -378,12 +404,19 @@ pub fn page_anchors(html: &str, base_url: &str) -> Vec<Anchor> {
 }
 
 fn block_words(node: ego_tree::NodeRef<'_, scraper::Node>, out: &mut String) {
-    for child in node.children() {
+    let mut stack = vec![node.children()];
+    while let Some(children) = stack.last_mut() {
+        let Some(child) = children.next() else {
+            stack.pop();
+            continue;
+        };
+        if out.len() >= ANCHOR_CONTEXT_CHARS {
+            return;
+        }
         match child.value() {
-            _ if out.len() >= ANCHOR_CONTEXT_CHARS => return,
             scraper::Node::Text(text) => push_words(out, text),
             scraper::Node::Element(e) if matches!(e.name(), "ul" | "ol" | "dl" | "table") => {}
-            _ => block_words(child, out),
+            _ => stack.push(child.children()),
         }
     }
 }
@@ -417,6 +450,12 @@ fn push_words(out: &mut String, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deeply_nested_anchor_context_does_not_overflow_the_stack() {
+        let html = format!("<p>{}<a href=\"/x\">x</a></p>", "<span>".repeat(200_000));
+        assert_eq!(page_anchors(&html, "https://e.com/").len(), 1);
+    }
 
     #[test]
     fn page_links_takes_every_visible_anchor() {
@@ -753,6 +792,7 @@ mod tests {
 
         let options = ExtractionOptions {
             include_raw_html: true,
+            cancel: None,
             ..Default::default()
         };
         let result = extract_with_options(html, None, &options).unwrap();

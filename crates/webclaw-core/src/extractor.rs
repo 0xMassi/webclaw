@@ -1,7 +1,7 @@
 /// Readability-style content extraction.
 /// Strips noise (nav, ads, sidebars), scores remaining nodes by text density
 /// and structural signals, then converts the best candidate to markdown.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock as Lazy;
 
 use ego_tree::NodeId;
@@ -13,12 +13,18 @@ use crate::markdown;
 use crate::noise;
 use crate::types::{Content, ExtractionOptions, Link};
 
+const MAX_RECOVERY_HEADINGS: usize = 100;
+const MAX_EYEBROW_SIBLINGS: usize = 8;
+const MAX_ANCHOR_CANDIDATES: usize = 200;
+const MAX_FOOTER_HEADINGS: usize = 50;
+const MAX_FOOTER_LINKS: usize = 500;
+const MAX_NOSCRIPT_FALLBACKS: usize = 5;
+
 static CANDIDATE_SELECTOR: Lazy<Selector> =
     Lazy::new(|| Selector::parse("article, main, [role='main'], div, section, td").unwrap());
 static BODY_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("body").unwrap());
 static H1_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("h1").unwrap());
 static H2_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("h2").unwrap());
-static P_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("p").unwrap());
 static A_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("a").unwrap());
 static ANNOUNCEMENT_SELECTOR: Lazy<Selector> =
     Lazy::new(|| Selector::parse("[role='region'][aria-label]").unwrap());
@@ -100,7 +106,7 @@ fn convert_selected(
         return result;
     }
     let selector = Selector::parse("noscript").unwrap();
-    for fallback in element.select(&selector) {
+    for fallback in element.select(&selector).take(MAX_NOSCRIPT_FALLBACKS) {
         if exclude.contains(&fallback.id()) || noise::is_noise_descendant(fallback) {
             continue;
         }
@@ -109,8 +115,6 @@ fn convert_selected(
         } else {
             fallback.inner_html()
         };
-        // Decode in the original ancestry so selectors such as `main .omit`
-        // and `noscript > .omit` keep their meaning. Fragment parsing alone loses it.
         let mut decoded = doc.clone();
         for child in fallback.children() {
             decoded.tree.get_mut(child.id()).unwrap().detach();
@@ -137,7 +141,6 @@ fn convert_selected(
         decoded.tree.get_mut(fragment_id).unwrap().detach();
         decoded.tree.get_mut(wrapper_id).unwrap().detach();
         let decoded_exclude = build_exclude_set(&decoded, &options.exclude_selectors);
-        // After matching selectors, make this fallback an ordinary content container.
         if let scraper::node::Node::Element(element) =
             decoded.tree.get_mut(fallback.id()).unwrap().value()
         {
@@ -504,30 +507,22 @@ fn recover_hero_paragraph(h1: ElementRef<'_>, markdown: &mut String) {
 /// noise class like "header". If adjacent content from the same parent section
 /// IS in the markdown, the heading should be there too.
 fn recover_section_headings(doc: &Html, markdown: &mut String) {
-    for h2 in doc.select(&H2_SELECTOR) {
+    for h2 in doc.select(&H2_SELECTOR).take(MAX_RECOVERY_HEADINGS) {
         let h2_text = h2.text().collect::<String>().trim().to_string();
         if h2_text.is_empty() || find_content_position(markdown, &h2_text).is_some() {
             continue;
         }
 
-        // Don't recover headings inside structural noise tags (nav, aside, footer,
-        // header). These are genuine noise — not false-positive class matches like
-        // <div class="section-header"> inside a content section.
         if is_inside_structural_noise(h2) {
             continue;
         }
 
-        // Walk up to the nearest section/div parent, then check if any sibling
-        // content from that parent made it into the markdown.
         let anchor = find_sibling_anchor_text(h2, markdown);
         if let Some(anchor) = anchor {
             debug!(
                 heading = h2_text.as_str(),
                 "recovered stripped section heading"
             );
-            // Insert the heading before the anchor's content block.
-            // Walk backwards past short orphan lines (stat numbers etc.)
-            // that likely belong to the same section.
             if let Some(pos) = find_content_position(markdown, &anchor) {
                 let line_start = markdown[..pos].rfind('\n').map_or(0, |p| p + 1);
                 let insert_pos = walk_back_past_orphans(markdown, line_start);
@@ -537,52 +532,35 @@ fn recover_section_headings(doc: &Html, markdown: &mut String) {
         }
     }
 
-    // Also recover <p> "eyebrow" text (short taglines above section headings).
-    // These are typically inside the same noise-stripped wrapper as the <h2>.
-    // Eyebrows are short (e.g., "/the web access layer for agents") — skip full paragraphs.
-    for h2 in doc.select(&H2_SELECTOR) {
+    let mut plain_md = strip_md_formatting(markdown);
+    for h2 in doc.select(&H2_SELECTOR).take(MAX_RECOVERY_HEADINGS) {
         let h2_text = h2.text().collect::<String>().trim().to_string();
         if h2_text.is_empty() || find_content_position(markdown, &h2_text).is_none() {
             continue;
         }
 
-        // Look for a preceding <p> sibling inside the same parent
-        if let Some(parent) = h2.parent().and_then(ElementRef::wrap) {
-            for child in parent.children() {
-                if let Some(child_el) = ElementRef::wrap(child) {
-                    // Stop when we reach the h2 itself
-                    if child_el == h2 {
-                        break;
-                    }
-                    if child_el.value().name() == "p" {
-                        let p_text = child_el.text().collect::<String>().trim().to_string();
-                        // Only short text qualifies as an eyebrow — full paragraphs
-                        // are regular content, not taglines.
-                        if p_text.is_empty() || p_text.len() > 80 {
-                            continue;
-                        }
-                        // Skip decorative route-style labels (e.g., "/proof is in
-                        // the numbers", "/press room") — common design pattern, not content.
-                        if p_text.starts_with('/') {
-                            continue;
-                        }
-                        // Check against a stripped version of the markdown to handle
-                        // formatting like **bold** that breaks plain-text matching.
-                        let plain_md = strip_md_formatting(markdown);
-                        if plain_md.contains(&p_text) {
-                            continue;
-                        }
-                        {
-                            // Insert the eyebrow text at the start of the heading's line
-                            if let Some(pos) = find_content_position(markdown, &h2_text) {
-                                let line_start = markdown[..pos].rfind('\n').map_or(0, |p| p + 1);
-                                let eyebrow_md = format!("*{p_text}*\n\n");
-                                markdown.insert_str(line_start, &eyebrow_md);
-                                debug!(eyebrow = p_text.as_str(), "recovered eyebrow text");
-                            }
-                        }
-                    }
-                }
+        let mut preceding: Vec<_> = h2
+            .prev_siblings()
+            .filter_map(ElementRef::wrap)
+            .take(MAX_EYEBROW_SIBLINGS)
+            .collect();
+        preceding.reverse();
+        for child_el in preceding {
+            if child_el.value().name() != "p" {
+                continue;
+            }
+            let p_text = child_el.text().collect::<String>().trim().to_string();
+            if p_text.is_empty() || p_text.len() > 80 || p_text.starts_with('/') {
+                continue;
+            }
+            if plain_md.contains(&p_text) {
+                continue;
+            }
+            if let Some(pos) = find_content_position(markdown, &h2_text) {
+                let line_start = markdown[..pos].rfind('\n').map_or(0, |p| p + 1);
+                markdown.insert_str(line_start, &format!("*{p_text}*\n\n"));
+                plain_md = strip_md_formatting(markdown);
+                debug!(eyebrow = p_text.as_str(), "recovered eyebrow text");
             }
         }
     }
@@ -593,29 +571,24 @@ fn recover_section_headings(doc: &Html, markdown: &mut String) {
 fn find_sibling_anchor_text(heading: ElementRef<'_>, markdown: &str) -> Option<String> {
     let heading_text = heading.text().collect::<String>();
 
-    // Walk up to find the containing section or significant parent
     let mut node = heading.parent();
     while let Some(parent) = node {
         if let Some(parent_el) = ElementRef::wrap(parent) {
             let tag = parent_el.value().name();
             if tag == "section" || tag == "article" || tag == "main" || tag == "body" {
-                // Search descendant <p> and <h3> elements for text in the markdown.
-                // Using specific elements avoids the multiline blob issue from
-                // concatenating all text nodes of a large container.
-                for descendant in parent_el.descendants() {
-                    if let Some(el) = ElementRef::wrap(descendant) {
-                        let dtag = el.value().name();
-                        if dtag != "p" && dtag != "h3" && dtag != "h4" {
-                            continue;
-                        }
-                        // Normalize whitespace to match how the markdown converter collapses it
+                let candidates = parent_el
+                    .descendants()
+                    .filter_map(ElementRef::wrap)
+                    .filter(|el| matches!(el.value().name(), "p" | "h3" | "h4"))
+                    .take(MAX_ANCHOR_CANDIDATES);
+                for el in candidates {
+                    {
                         let el_text: String = el
                             .text()
                             .collect::<String>()
                             .split_whitespace()
                             .collect::<Vec<_>>()
                             .join(" ");
-                        // Skip if this text is part of the heading itself
                         if el_text.is_empty() || heading_text.contains(&el_text) {
                             continue;
                         }
@@ -643,18 +616,15 @@ fn recover_footer_cta(
     links: &mut Vec<Link>,
 ) {
     for footer in doc.select(&FOOTER_SELECTOR) {
-        // Look for h2 headings in the footer (CTA headings like "Power your AI...")
-        for h2 in footer.select(&H2_SELECTOR) {
+        for h2 in footer.select(&H2_SELECTOR).take(MAX_FOOTER_HEADINGS) {
             let h2_text = h2.text().collect::<String>().trim().to_string();
             if h2_text.is_empty() || markdown.contains(&h2_text) {
                 continue;
             }
-            // Skip meta headings (screen-reader-only "Footer", "Navigation")
             let h2_lower = h2_text.to_lowercase();
             if h2_lower == "footer" || h2_lower == "navigation" || h2_lower == "site map" {
                 continue;
             }
-            // Skip screen-reader-only headings (sr-only, visually-hidden)
             if let Some(class) = h2.value().attr("class") {
                 let cl = class.to_lowercase();
                 if cl.contains("sr-only")
@@ -669,8 +639,7 @@ fn recover_footer_cta(
             markdown.push_str(&format!("\n\n## {h2_text}\n\n"));
         }
 
-        // Recover links that point to documentation or app URLs
-        for a in footer.select(&A_SELECTOR) {
+        for a in footer.select(&A_SELECTOR).take(MAX_FOOTER_LINKS) {
             let href = match a.value().attr("href") {
                 Some(h) => markdown::resolve_url(h, base_url),
                 None => continue,
@@ -680,7 +649,6 @@ fn recover_footer_cta(
                 continue;
             }
 
-            // Only recover links to docs/app/API — not generic footer nav
             let href_lower = href.to_lowercase();
             let is_valuable_cta = href_lower.contains("docs.")
                 || href_lower.contains("/docs")
@@ -717,20 +685,19 @@ fn recover_footer_sitemap(
     for footer in doc.select(&FOOTER_SELECTOR) {
         let mut categories: Vec<(String, Vec<(String, String)>)> = Vec::new();
 
-        for heading in footer.select(&FOOTER_HEADING_SELECTOR) {
+        for heading in footer
+            .select(&FOOTER_HEADING_SELECTOR)
+            .take(MAX_FOOTER_HEADINGS)
+        {
             let heading_text = heading.text().collect::<String>().trim().to_string();
             if heading_text.is_empty() || heading_text.len() > 50 {
                 continue;
             }
-            // Skip meta headings like "Footer" and headings already in the markdown
             if heading_text.eq_ignore_ascii_case("footer") || markdown.contains(&heading_text) {
                 continue;
             }
 
-            // Find links in the nearest container that holds both heading + link list.
-            // Try parent first, then grandparent (handles wrapper divs).
             let cat_links = collect_sibling_links(heading, base_url);
-            // 2–20 links: too few = not a real category, too many = aggregate container
             if cat_links.len() >= 2 && cat_links.len() <= 20 {
                 categories.push((heading_text, cat_links));
             }
@@ -740,7 +707,6 @@ fn recover_footer_sitemap(
             continue;
         }
 
-        // Build compact sitemap — category name + comma-separated link text
         let mut sitemap = String::from("\n\n---\n\n");
         for (heading, cat_links) in &categories {
             let names: Vec<&str> = cat_links.iter().map(|(t, _)| t.as_str()).collect();
@@ -902,14 +868,19 @@ fn is_inside_structural_noise(el: ElementRef<'_>) -> bool {
 
 /// Score each candidate node and return the best one.
 fn find_best_node(doc: &Html) -> Option<ElementRef<'_>> {
+    let stats = subtree_stats(doc);
+    let _noise = noise::cache_scope();
     let mut best: Option<(ElementRef<'_>, f64)> = None;
 
     for candidate in doc.select(&CANDIDATE_SELECTOR) {
+        if crate::cancel::requested() {
+            return None;
+        }
         if noise::is_noise(candidate) || noise::is_noise_descendant(candidate) {
             continue;
         }
 
-        let score = score_node(candidate);
+        let score = score_node(candidate, &stats);
 
         if score > 0.0 && best.as_ref().is_none_or(|(_, s)| score > *s) {
             best = Some((candidate, score));
@@ -922,34 +893,63 @@ fn find_best_node(doc: &Html) -> Option<ElementRef<'_>> {
     })
 }
 
-fn score_node(el: ElementRef<'_>) -> f64 {
-    let text = el.text().collect::<String>();
-    let text_len = text.len() as f64;
+#[derive(Clone, Copy, Default)]
+struct SubtreeStats {
+    text_len: usize,
+    paragraphs: usize,
+    link_text_len: usize,
+}
 
-    // Very short nodes aren't content
+fn subtree_stats(doc: &Html) -> HashMap<NodeId, SubtreeStats> {
+    let mut stats: HashMap<NodeId, SubtreeStats> = HashMap::new();
+    for edge in doc.tree.root().traverse() {
+        let ego_tree::iter::Edge::Close(node) = edge else {
+            continue;
+        };
+        let Some(element) = node.value().as_element() else {
+            continue;
+        };
+        let mut own = SubtreeStats::default();
+        for child in node.children() {
+            if let Some(text) = child.value().as_text() {
+                own.text_len += text.len();
+            } else if let Some(c) = stats.get(&child.id()) {
+                own.text_len += c.text_len;
+                own.paragraphs += c.paragraphs;
+                own.link_text_len += c.link_text_len;
+            }
+        }
+        match element.name() {
+            "p" => own.paragraphs += 1,
+            "a" => own.link_text_len += own.text_len,
+            _ => {}
+        }
+        stats.insert(node.id(), own);
+    }
+    stats
+}
+
+fn score_node(el: ElementRef<'_>, stats: &HashMap<NodeId, SubtreeStats>) -> f64 {
+    let subtree = stats.get(&el.id()).copied().unwrap_or_default();
+    let tag = el.value().name();
+    let text_len = subtree.text_len as f64;
+
     if text_len < 50.0 {
         return 0.0;
     }
 
-    let mut score = 0.0;
+    let mut score = text_len.ln();
 
-    // Base score: text length (log scale to avoid huge nodes dominating purely by size)
-    score += text_len.ln();
-
-    // Bonus for <article> or <main> — these are strong semantic signals
-    let tag = el.value().name();
     match tag {
         "article" => score += 50.0,
         "main" => score += 50.0,
         _ => {}
     }
 
-    // Bonus for role="main"
     if el.value().attr("role") == Some("main") {
         score += 50.0;
     }
 
-    // Bonus for common content class/id patterns
     if let Some(class) = el.value().attr("class") {
         let cl = class.to_lowercase();
         if cl.contains("content")
@@ -971,39 +971,25 @@ fn score_node(el: ElementRef<'_>) -> f64 {
         }
     }
 
-    // Paragraph density: count <p> children — real content has paragraphs
-    let p_count = el.select(&P_SELECTOR).count() as f64;
-    score += p_count * 3.0;
+    let own_paragraph = usize::from(tag == "p");
+    score += (subtree.paragraphs - own_paragraph) as f64 * 3.0;
 
-    // Link density penalty: nodes that are mostly links (nav, footer) score low.
-    // link_text_len / total_text_len — lower is better for content.
-    let link_text_len: f64 = el
-        .select(&A_SELECTOR)
-        .map(|a| a.text().collect::<String>().len() as f64)
-        .sum();
+    let own_link = if tag == "a" { subtree.text_len } else { 0 };
+    let link_text_len = (subtree.link_text_len - own_link) as f64;
 
-    // Semantic nodes (article, main, role=main) get milder link density penalties.
-    // Documentation pages often have high link density from TOCs inside the main
-    // content container — these are expected, not spam.
     let is_semantic = matches!(tag, "article" | "main") || el.value().attr("role") == Some("main");
 
-    if text_len > 0.0 {
-        let link_density = link_text_len / text_len;
-        if is_semantic {
-            // Semantic nodes: only penalize extreme link density
-            if link_density > 0.7 {
-                score *= 0.3;
-            } else if link_density > 0.5 {
-                score *= 0.5;
-            }
-        } else {
-            // Generic divs: heavy penalty for link-dense content
-            if link_density > 0.5 {
-                score *= 0.1;
-            } else if link_density > 0.3 {
-                score *= 0.5;
-            }
+    let link_density = link_text_len / text_len;
+    if is_semantic {
+        if link_density > 0.7 {
+            score *= 0.3;
+        } else if link_density > 0.5 {
+            score *= 0.5;
         }
+    } else if link_density > 0.5 {
+        score *= 0.1;
+    } else if link_density > 0.3 {
+        score *= 0.5;
     }
 
     score

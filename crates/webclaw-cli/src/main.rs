@@ -1011,6 +1011,7 @@ fn build_extraction_options(cli: &Cli) -> ExtractionOptions {
             .unwrap_or_default(),
         only_main_content: cli.only_main_content,
         include_raw_html: cli.raw_html || matches!(cli.format, OutputFormat::Html),
+        cancel: None,
     }
 }
 

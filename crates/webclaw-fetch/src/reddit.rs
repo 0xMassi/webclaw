@@ -4,6 +4,9 @@
 //! serves its Atom feeds. Every Reddit URL is fetched as its `.rss` feed on
 //! www.reddit.com, which `webclaw-core::reddit` parses.
 
+use crate::client::FetchResult;
+use crate::error::FetchError;
+
 pub fn is_reddit_url(url: &str) -> bool {
     webclaw_core::reddit::is_reddit_url(url)
 }
@@ -43,8 +46,39 @@ pub fn to_feed_url(url: &str) -> String {
 
 /// True when the feed did not carry the page: Reddit answers with an empty
 /// "Not Found" feed, a 404 or a 429 for feeds it no longer serves.
-pub fn feed_refused(resp: &crate::client::FetchResult) -> bool {
+pub fn feed_refused(resp: &FetchResult) -> bool {
     resp.status != 200 || !resp.html.contains("<entry")
+}
+
+pub(crate) async fn fetch<F, Fut>(url: &str, get: F) -> Result<FetchResult, FetchError>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<FetchResult, FetchError>>,
+{
+    let feed = get(to_feed_url(url)).await?;
+    let mut resp = if feed_refused(&feed) {
+        match page(url, &get).await {
+            Err(_) if feed.status == 200 => feed,
+            shown => shown?,
+        }
+    } else {
+        feed
+    };
+    resp.url = url.to_string();
+    Ok(resp)
+}
+
+async fn page<F, Fut>(url: &str, get: &F) -> Result<FetchResult, FetchError>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<FetchResult, FetchError>>,
+{
+    let page = to_page_url(url);
+    let resp = get(page.clone()).await?;
+    match challenge_url(&resp.html, &page) {
+        Some(answer) => get(answer).await,
+        None => Ok(resp),
+    }
 }
 
 /// The www.reddit.com page for any Reddit URL, without a `.json` or `.rss`
@@ -93,6 +127,80 @@ pub fn to_comments_url(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn response(status: u16, html: &str) -> FetchResult {
+        FetchResult {
+            html: html.to_string(),
+            document_bytes: None,
+            status,
+            url: String::new(),
+            headers: http::HeaderMap::new(),
+            elapsed: std::time::Duration::ZERO,
+        }
+    }
+
+    async fn fetch_with(url: &str, site: &[(&str, FetchResult)]) -> FetchResult {
+        fetch(url, |asked: String| {
+            let found = site.iter().find(|(at, _)| *at == asked).map(|(_, r)| r.clone());
+            async move { found.ok_or_else(|| FetchError::Build(format!("unexpected fetch {asked}"))) }
+        })
+        .await
+        .unwrap()
+    }
+
+    const SUB: &str = "https://www.reddit.com/r/PlugInSolarUK/";
+    const SUB_FEED: &str = "https://www.reddit.com/r/PlugInSolarUK/.rss";
+    const SHELL: &str = r#"<html><head><script>(async e=>e+e)("ab12");</script></head><body><form hidden method="GET" action="/r/PlugInSolarUK/"><input type="hidden" name="solution" /><input type="hidden" name="jsc_token" value="t1"/></form></body></html>"#;
+    const ANSWER: &str = "https://www.reddit.com/r/PlugInSolarUK/?solution=ab12ab12&jsc_token=t1";
+
+    #[tokio::test]
+    async fn a_refused_feed_reports_the_page_block_not_its_own_404() {
+        let resp = fetch_with(
+            SUB,
+            &[
+                (SUB_FEED, response(404, "<feed></feed>")),
+                (SUB, response(200, SHELL)),
+                (ANSWER, response(403, "<html>blocked</html>")),
+            ],
+        )
+        .await;
+        assert_eq!((resp.status, resp.url.as_str()), (403, SUB));
+    }
+
+    #[tokio::test]
+    async fn a_refused_feed_falls_back_to_the_answered_page() {
+        let page = r#"<html><shreddit-post permalink="/r/PlugInSolarUK/comments/a/x/"></shreddit-post></html>"#;
+        let resp = fetch_with(
+            SUB,
+            &[
+                (SUB_FEED, response(429, "")),
+                (SUB, response(200, SHELL)),
+                (ANSWER, response(200, page)),
+            ],
+        )
+        .await;
+        assert_eq!((resp.status, resp.html.as_str()), (200, page));
+    }
+
+    #[tokio::test]
+    async fn a_missing_page_stays_missing() {
+        let resp = fetch_with(
+            SUB,
+            &[
+                (SUB_FEED, response(404, "<feed></feed>")),
+                (SUB, response(404, "<html>not found</html>")),
+            ],
+        )
+        .await;
+        assert_eq!(resp.status, 404);
+    }
+
+    #[tokio::test]
+    async fn a_served_feed_is_the_answer() {
+        let feed = "<feed><entry></entry></feed>";
+        let resp = fetch_with(SUB, &[(SUB_FEED, response(200, feed))]).await;
+        assert_eq!((resp.status, resp.html.as_str()), (200, feed));
+    }
 
     #[test]
     fn page_urls_drop_api_suffixes_and_move_to_www() {

@@ -352,6 +352,8 @@ pub fn page_anchors(html: &str, base_url: &str) -> Vec<Anchor> {
     let mut anchors = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut targets = std::collections::HashSet::new();
+    let mut contexts: std::collections::HashMap<ego_tree::NodeId, String> =
+        std::collections::HashMap::new();
     for (n, a) in doc.select(&ANCHORS).enumerate() {
         let Some(mut url) = a
             .value()
@@ -383,9 +385,14 @@ pub fn page_anchors(html: &str, base_url: &str) -> Vec<Anchor> {
                 .filter_map(scraper::ElementRef::wrap)
                 .find(|e| BLOCKS.contains(&e.value().name()))
                 .map(|e| {
-                    let mut words = String::new();
-                    block_words(*e, &mut words);
-                    words.trim_end().to_string()
+                    contexts
+                        .entry(e.id())
+                        .or_insert_with(|| {
+                            let mut words = String::new();
+                            block_words(*e, &mut words);
+                            words.trim_end().to_string()
+                        })
+                        .clone()
                 })
                 .unwrap_or_default(),
         };
@@ -397,15 +404,19 @@ pub fn page_anchors(html: &str, base_url: &str) -> Vec<Anchor> {
 }
 
 fn block_words(node: ego_tree::NodeRef<'_, scraper::Node>, out: &mut String) {
-    let mut stack: Vec<_> = node.children().rev().collect();
-    while let Some(child) = stack.pop() {
+    let mut stack = vec![node.children()];
+    while let Some(children) = stack.last_mut() {
+        let Some(child) = children.next() else {
+            stack.pop();
+            continue;
+        };
         if out.len() >= ANCHOR_CONTEXT_CHARS {
             return;
         }
         match child.value() {
             scraper::Node::Text(text) => push_words(out, text),
             scraper::Node::Element(e) if matches!(e.name(), "ul" | "ol" | "dl" | "table") => {}
-            _ => stack.extend(child.children().rev()),
+            _ => stack.push(child.children()),
         }
     }
 }

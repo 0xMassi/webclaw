@@ -854,7 +854,9 @@ fn is_inside_structural_noise(el: ElementRef<'_>) -> bool {
             {
                 return true;
             }
-            // Also check role-based structural noise
+            if crate::noise::is_consent(parent_el) {
+                return true;
+            }
             if let Some(role) = parent_el.value().attr("role")
                 && (role == "navigation" || role == "contentinfo")
             {

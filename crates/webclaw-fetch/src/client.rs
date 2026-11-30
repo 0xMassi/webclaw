@@ -157,10 +157,10 @@ fn extract_fetched(
             .to_string();
         return Err(FetchError::Binary(mime));
     }
-    if let Some(pretty) = json_body(&fetched.headers, &fetched.html) {
+    if let Some(json) = json_body(&fetched.headers, &fetched.html) {
         return Ok(text_extraction_result(
-            format!("```json\n{pretty}\n```"),
-            pretty,
+            format!("```json\n{json}\n```"),
+            json,
             &fetched.url,
         ));
     }
@@ -218,8 +218,9 @@ fn json_body(headers: &http::HeaderMap, body: &str) -> Option<String> {
     if mime != "application/json" && !mime.ends_with("+json") {
         return None;
     }
-    let value: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
-    serde_json::to_string_pretty(&value).ok()
+    let body = body.trim();
+    serde_json::from_str::<serde::de::IgnoredAny>(body).ok()?;
+    Some(body.to_string())
 }
 
 /// Result for a single URL in a batch fetch operation.
@@ -1619,7 +1620,7 @@ mod tests {
 
     #[test]
     fn json_bodies_come_back_as_json() {
-        let body = r#"[{"id":7,"description":"<table><tr><td><p>cell<\/p><\/td><\/tr>"}]"#;
+        let body = r#"[{"id":18446744073709551617,"price":1.10,"description":"<table><tr><td><p>cell<\/p><\/td><\/tr>"}]"#;
         let mut response = resp_with_body(body.as_bytes().to_vec());
         response.headers.insert(
             "content-type",
@@ -1628,7 +1629,12 @@ mod tests {
         let fetched = response_to_result(response, Instant::now()).unwrap();
         let result = fetched.extract_with_options(&Default::default()).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&result.content.plain_text).unwrap();
-        assert_eq!(parsed[0]["id"], 7);
+        assert!(
+            result
+                .content
+                .plain_text
+                .contains(r#""id":18446744073709551617,"price":1.10"#)
+        );
         assert_eq!(
             parsed[0]["description"],
             "<table><tr><td><p>cell</p></td></tr>"

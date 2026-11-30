@@ -69,7 +69,7 @@ fn node_to_md(
 
     // Guard against deeply nested DOM trees (e.g., Express.co.uk live blogs).
     if depth > MAX_DOM_DEPTH {
-        return collect_text(element);
+        return collect_text_excluding(element, exclude);
     }
 
     if noise::is_noise(element) || noise::is_noise_descendant(element) {
@@ -445,6 +445,23 @@ fn is_opening_punctuation(c: char) -> bool {
 }
 
 /// Collect raw text content (no markdown formatting).
+fn collect_text_excluding(element: ElementRef<'_>, exclude: &HashSet<NodeId>) -> String {
+    let mut out = String::new();
+    let mut stack = vec![element.children()];
+    while let Some(children) = stack.last_mut() {
+        let Some(child) = children.next() else {
+            stack.pop();
+            continue;
+        };
+        match child.value() {
+            Node::Text(text) => out.push_str(text),
+            Node::Element(_) if !exclude.contains(&child.id()) => stack.push(child.children()),
+            _ => {}
+        }
+    }
+    out
+}
+
 fn collect_text(element: ElementRef<'_>) -> String {
     element.text().collect::<String>()
 }
@@ -508,7 +525,7 @@ fn list_items(
     dom_depth: usize,
 ) -> String {
     if dom_depth > MAX_DOM_DEPTH || crate::cancel::requested() {
-        return collect_text(list_el);
+        return collect_text_excluding(list_el, exclude);
     }
     let indent = "  ".repeat(depth.min(MAX_LIST_INDENT));
     let mut out = String::new();
@@ -1214,6 +1231,27 @@ mod tests {
         let (md, _, _) = convert_html(&html, None);
         assert_eq!(md.matches("innermost").count(), 1);
         assert_eq!(md.matches("level15").count(), 1);
+    }
+
+    #[test]
+    fn deep_list_fallback_keeps_exclusions() {
+        let html = format!(
+            "{}<span class=\"omit\">OMITTED</span> kept{}",
+            "<ul><li>".repeat(MAX_DOM_DEPTH + 5),
+            "</li></ul>".repeat(MAX_DOM_DEPTH + 5)
+        );
+        let doc = Html::parse_document(&html);
+        let exclude: HashSet<NodeId> = doc
+            .select(&scraper::Selector::parse(".omit").unwrap())
+            .map(|e| e.id())
+            .collect();
+        let body = doc
+            .select(&scraper::Selector::parse("body").unwrap())
+            .next()
+            .unwrap();
+        let (md, plain, _) = convert(body, None, &exclude);
+        assert!(md.contains("kept"));
+        assert!(!md.contains("OMITTED") && !plain.contains("OMITTED"));
     }
 
     #[test]

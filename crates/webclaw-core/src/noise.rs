@@ -4,6 +4,7 @@
 /// navigation, sidebars, footers, ads, cookie banners, modals, etc.
 /// Used by both the extractor (candidate filtering) and the markdown
 /// converter (output-time stripping).
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use ego_tree::NodeId;
@@ -119,27 +120,18 @@ const COOKIE_CONSENT_ID_PREFIXES: &[&str] = &[
 pub fn is_noise(el: ElementRef<'_>) -> bool {
     let tag = el.value().name();
 
-    // Never treat <body> or <html> as noise.
     if tag == "body" || tag == "html" {
         return false;
     }
 
-    // Tag-based noise (script, style, nav, etc.)
     if NOISE_TAGS.contains(&tag) {
         return !(matches!(tag, "header" | "nav" | "aside" | "footer") && holds_main_landmark(el));
     }
 
-    // <form> heuristic: ASP.NET wraps the entire page body in a single <form>.
-    // These page-wrapping forms contain hundreds of words of real content.
-    // Small forms (login, search, newsletter) are noise.
     if tag == "form" {
-        let text_len = el.text().collect::<String>().len();
-        // A form with substantial text (>500 chars) is likely a page wrapper, not noise.
-        // Small forms (login/search/subscribe) rarely exceed a few hundred chars.
-        if text_len < 500 {
+        if !text_exceeds(el, 499) {
             return true;
         }
-        // Also check noise classes/IDs — a big form with class="login-form" is still noise
         if let Some(class) = el.value().attr("class") {
             let cl = class.to_lowercase();
             if cl.contains("login")
@@ -155,21 +147,16 @@ pub fn is_noise(el: ElementRef<'_>) -> bool {
         return false;
     }
 
-    // ARIA role-based noise
     if let Some(role) = el.value().attr("role")
         && NOISE_ROLES.contains(&role)
     {
         return !holds_main_landmark(el);
     }
 
-    // Exact class token matching — split class attribute into tokens,
-    // check each against the noise list. "free-modal-container" splits into
-    // ["free-modal-container"] which does NOT match "modal".
     if let Some(class) = el.value().attr("class") {
         let mut class_matched = false;
         for token in class.split_whitespace() {
             let lower = token.to_lowercase();
-            // mdBook uses `a.header` for the text of a heading's permalink.
             if lower == "header"
                 && tag == "a"
                 && el
@@ -195,8 +182,6 @@ pub fn is_noise(el: ElementRef<'_>) -> bool {
                 class_matched = true;
                 break;
             }
-            // Structural elements use compound names (FooterLinks, Header-nav, etc.)
-            // These are always noise regardless of compound form.
             if lower.starts_with("footer")
                 || lower.starts_with("header-")
                 || lower.starts_with("nav-")
@@ -210,31 +195,15 @@ pub fn is_noise(el: ElementRef<'_>) -> bool {
         }
 
         if class_matched {
-            // Safety valve: malformed HTML can leave noise containers unclosed,
-            // causing them to absorb the entire page content. A real header/nav/
-            // footer rarely exceeds a few thousand characters of text. If a
-            // noise-class element has massive text content, it's almost certainly
-            // a broken wrapper — treat it as content, not noise.
-            let text_len = el.text().collect::<String>().len();
-            if text_len > 5000 || holds_main_landmark(el) {
-                return false;
-            }
-            return true;
+            return !(text_exceeds(el, 5000) || holds_main_landmark(el));
         }
     }
 
-    // Exact ID matching
     if let Some(id) = el.value().attr("id") {
         let id_lower = id.to_lowercase();
         if NOISE_IDS.contains(&id_lower.as_str()) && !is_structural_id(&id_lower) {
-            // Same safety valve for ID-matched noise elements
-            let text_len = el.text().collect::<String>().len();
-            if text_len > 5000 || holds_main_landmark(el) {
-                return false;
-            }
-            return true;
+            return !(text_exceeds(el, 5000) || holds_main_landmark(el));
         }
-        // Cookie consent platform IDs (prefix match — these generate huge overlays)
         for prefix in COOKIE_CONSENT_ID_PREFIXES {
             if id_lower.starts_with(prefix) {
                 return true;
@@ -378,16 +347,67 @@ fn text_exceeds(el: ElementRef<'_>, limit: usize) -> bool {
 
 /// Check if an element is inside a noise container.
 pub fn is_noise_descendant(el: ElementRef<'_>) -> bool {
+    if CACHE.with(|cache| cache.borrow().is_none()) {
+        return el.ancestors().filter_map(ElementRef::wrap).any(is_noise);
+    }
+    let mut pending = Vec::new();
+    let mut inside = false;
     let mut node = el.parent();
     while let Some(parent) = node {
-        if let Some(parent_el) = ElementRef::wrap(parent)
-            && is_noise(parent_el)
+        if let Some(known) =
+            CACHE.with(|cache| cache.borrow().as_ref()?.inside.get(&parent.id()).copied())
         {
-            return true;
+            inside = known;
+            break;
         }
+        pending.push(parent);
         node = parent.parent();
     }
-    false
+    for ancestor in pending.into_iter().rev() {
+        inside = inside || ElementRef::wrap(ancestor).is_some_and(cached_is_noise);
+        CACHE.with(|cache| {
+            if let Some(cache) = cache.borrow_mut().as_mut() {
+                cache.inside.insert(ancestor.id(), inside);
+            }
+        });
+    }
+    inside
+}
+
+#[derive(Default)]
+struct NoiseCache {
+    noise: HashMap<NodeId, bool>,
+    inside: HashMap<NodeId, bool>,
+}
+
+thread_local! {
+    static CACHE: RefCell<Option<NoiseCache>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct CacheScope(Option<NoiseCache>);
+
+impl Drop for CacheScope {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        CACHE.with(|cache| *cache.borrow_mut() = previous);
+    }
+}
+
+pub(crate) fn cache_scope() -> CacheScope {
+    CacheScope(CACHE.with(|cache| cache.replace(Some(NoiseCache::default()))))
+}
+
+fn cached_is_noise(el: ElementRef<'_>) -> bool {
+    if let Some(known) = CACHE.with(|cache| cache.borrow().as_ref()?.noise.get(&el.id()).copied()) {
+        return known;
+    }
+    let noise = is_noise(el);
+    CACHE.with(|cache| {
+        if let Some(cache) = cache.borrow_mut().as_mut() {
+            cache.noise.insert(el.id(), noise);
+        }
+    });
+    noise
 }
 
 /// IDs like "modal-portal", "nav-root", "header-container" are structural

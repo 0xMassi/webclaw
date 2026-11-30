@@ -21,6 +21,7 @@ static A_HREF_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("a[href]")
 /// overflowing the default ~1 MB stack on Windows.  When we hit this limit
 /// we fall back to plain-text collection (which uses an iterator, not recursion).
 const MAX_DOM_DEPTH: usize = 200;
+const MAX_LIST_INDENT: usize = 10;
 
 /// Collected assets found during conversion.
 pub struct ConvertedAssets {
@@ -42,7 +43,10 @@ pub fn convert(
         code_blocks: Vec::new(),
     };
 
-    let md = node_to_md(element, base_url, &mut assets, 0, exclude, 0);
+    let md = {
+        let _noise = noise::cache_scope();
+        node_to_md(element, base_url, &mut assets, 0, exclude, 0)
+    };
     let plain = strip_markdown(&md);
     let md = collapse_whitespace(&md);
     let plain = collapse_whitespace(&plain);
@@ -59,7 +63,7 @@ fn node_to_md(
     exclude: &HashSet<NodeId>,
     depth: usize,
 ) -> String {
-    if exclude.contains(&element.id()) {
+    if crate::cancel::requested() || exclude.contains(&element.id()) {
         return String::new();
     }
 
@@ -313,6 +317,9 @@ fn children_to_md(
     depth: usize,
 ) -> String {
     let mut out = String::new();
+    if crate::cancel::requested() {
+        return out;
+    }
     for child in element.children() {
         match child.value() {
             Node::Element(_) => {
@@ -347,6 +354,9 @@ fn inline_text(
     depth: usize,
 ) -> String {
     let mut out = String::new();
+    if crate::cancel::requested() {
+        return out;
+    }
     for child in element.children() {
         match child.value() {
             Node::Element(_) => {
@@ -497,7 +507,10 @@ fn list_items(
     exclude: &HashSet<NodeId>,
     dom_depth: usize,
 ) -> String {
-    let indent = "  ".repeat(depth);
+    if dom_depth > MAX_DOM_DEPTH || crate::cancel::requested() {
+        return collect_text(list_el);
+    }
+    let indent = "  ".repeat(depth.min(MAX_LIST_INDENT));
     let mut out = String::new();
     let mut index = 1;
 
@@ -1201,6 +1214,19 @@ mod tests {
         let (md, _, _) = convert_html(&html, None);
         assert_eq!(md.matches("innermost").count(), 1);
         assert_eq!(md.matches("level15").count(), 1);
+    }
+
+    #[test]
+    fn unclosed_lists_stay_bounded() {
+        for tag in ["ul", "ol"] {
+            let html = format!("<{tag}><li><p>x<\\/p><\\/li><\\/{tag}>").repeat(6000);
+            let (md, _, _) = convert_html(&html, None);
+            assert!(
+                md.len() < 200_000,
+                "{tag} markdown grew to {} bytes",
+                md.len()
+            );
+        }
     }
 
     #[test]

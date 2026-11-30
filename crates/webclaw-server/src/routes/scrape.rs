@@ -60,6 +60,7 @@ pub async fn scrape(
         exclude_selectors: req.exclude_selectors,
         only_main_content: req.only_main_content,
         include_raw_html: formats.iter().any(|f| f == "html"),
+        cancel: None,
     };
 
     let extraction = state

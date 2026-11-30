@@ -51,6 +51,7 @@ fn main() {
                 },
                 ExtractionOptions {
                     include_raw_html: true,
+                    cancel: None,
                     ..Default::default()
                 },
                 ExtractionOptions {

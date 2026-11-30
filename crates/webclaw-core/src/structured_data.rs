@@ -42,15 +42,11 @@ pub fn extract_json_ld(html: &str) -> Vec<Value> {
     let mut results = Vec::new();
     let needle = "application/ld+json";
 
-    // Walk through the HTML finding <script type="application/ld+json"> blocks.
-    // Using simple string scanning instead of a full HTML parser — these blocks
-    // are self-contained and reliably structured.
     let mut search_from = 0;
     while let Some(tag_start) = html[search_from..].find("<script") {
         let abs_start = search_from + tag_start;
         let tag_region = &html[abs_start..];
 
-        // Find the end of the opening tag
         let Some(tag_end_offset) = tag_region.find('>') else {
             search_from = abs_start + 7;
             continue;
@@ -58,24 +54,19 @@ pub fn extract_json_ld(html: &str) -> Vec<Value> {
 
         let opening_tag = &tag_region[..tag_end_offset];
 
-        // Check if this is a JSON-LD script
         if !opening_tag.to_lowercase().contains(needle) {
             search_from = abs_start + tag_end_offset + 1;
             continue;
         }
 
-        // Find the closing </script>
         let content_start = abs_start + tag_end_offset + 1;
         let remaining = &html[content_start..];
-        // Match on the original bytes: lowercasing the remaining page copies it
-        // for every block and can change UTF-8 offsets (for example, İ -> i̇).
         let Some((close_offset, _)) = remaining.match_indices('<').find(|(offset, _)| {
             remaining[*offset..]
                 .get(..9)
                 .is_some_and(|tag| tag.eq_ignore_ascii_case("</script>"))
         }) else {
-            search_from = content_start;
-            continue;
+            break;
         };
 
         let json_str = remaining[..close_offset].trim();
@@ -85,9 +76,6 @@ pub fn extract_json_ld(html: &str) -> Vec<Value> {
             continue;
         }
 
-        // Try parsing as-is first, then retry with sanitized newlines.
-        // Many sites (e.g. Bluesky) emit JSON-LD with raw newlines inside
-        // string values which is technically invalid JSON.
         let parsed = serde_json::from_str::<Value>(json_str).or_else(|_| {
             let sanitized = sanitize_json_newlines(json_str);
             serde_json::from_str::<Value>(&sanitized)

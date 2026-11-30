@@ -65,6 +65,7 @@ pub async fn batch(
         exclude_selectors: req.exclude_selectors,
         only_main_content: req.only_main_content,
         include_raw_html: false,
+        cancel: None,
     };
 
     if req.stream {

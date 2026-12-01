@@ -354,13 +354,17 @@ impl WebclawMcp {
             config.render = render_from_env(&config);
         }
 
-        let fetch_client = match webclaw_fetch::FetchClient::new(config.clone()) {
+        let cloud = CloudClient::from_env();
+        let mut fetch_client = match webclaw_fetch::FetchClient::new(config.clone()) {
             Ok(client) => client,
             Err(e) => {
                 error!("failed to build FetchClient: {e}");
                 std::process::exit(1);
             }
         };
+        if let Some(c) = &cloud {
+            fetch_client = fetch_client.with_cloud(c.clone());
+        }
 
         let chain = webclaw_llm::ProviderChain::default().await;
         let llm_chain = if chain.is_empty() {
@@ -371,7 +375,6 @@ impl WebclawMcp {
             Some(Arc::new(chain))
         };
 
-        let cloud = CloudClient::from_env();
         if cloud.is_some() {
             info!("cloud API fallback enabled (WEBCLAW_API_KEY set)");
         } else {
@@ -656,12 +659,12 @@ impl WebclawMcp {
             browser: webclaw_fetch::BrowserProfile::Firefox,
             ..self.fetch_config.clone()
         };
-        let client = Arc::new(
-            webclaw_fetch::FetchClient::new(config)
-                .map_err(|e| format!("Failed to build firefox client: {e}"))?,
-        );
-        // If a concurrent call raced us here, OnceLock keeps the first
-        // winner and drops ours — that's fine, the ref-count just cleans up.
+        let mut client = webclaw_fetch::FetchClient::new(config)
+            .map_err(|e| format!("Failed to build firefox client: {e}"))?;
+        if let Some(c) = &self.cloud {
+            client = client.with_cloud(c.clone());
+        }
+        let client = Arc::new(client);
         let _ = self.firefox_client.set(client.clone());
         Ok(self.firefox_client.get().cloned().unwrap_or(client))
     }
@@ -1994,6 +1997,21 @@ mod tests {
             webclaw_fetch::cloud::CloudClient::with_key_and_base("test-key", base),
             served,
         )
+    }
+
+    #[cfg(not(feature = "browser"))]
+    #[test]
+    fn vertical_scrape_client_carries_the_cloud_client() {
+        let cloud =
+            webclaw_fetch::cloud::CloudClient::with_key_and_base("k", "http://127.0.0.1:9/v1");
+        assert!(
+            mcp(Some(cloud))
+                .firefox_or_build()
+                .unwrap()
+                .cloud()
+                .is_some()
+        );
+        assert!(mcp(None).firefox_or_build().unwrap().cloud().is_none());
     }
 
     #[cfg(not(feature = "browser"))]

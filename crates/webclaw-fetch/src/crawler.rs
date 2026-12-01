@@ -984,6 +984,12 @@ impl Crawler {
             "http" | "https" => {}
             _ => return None,
         }
+        if !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.host_str().is_none_or(str::is_empty)
+        {
+            return None;
+        }
 
         if !self.config.allow_external_links {
             let link_origin = origin_key(&as_https(&parsed));
@@ -2682,6 +2688,27 @@ mod tests {
         // Empty pattern only matches empty string
         assert!(glob_match("", ""));
         assert!(!glob_match("", "/foo"));
+    }
+
+    #[test]
+    fn links_with_userinfo_are_skipped() {
+        let crawler = Crawler::new("https://example.org/", CrawlConfig::default()).unwrap();
+        let visited = HashSet::new();
+        assert!(
+            crawler
+                .qualify_link("http://:accessibility@example.org", &visited)
+                .is_none()
+        );
+        assert!(
+            crawler
+                .qualify_link("https://user@example.org/a", &visited)
+                .is_none()
+        );
+        assert!(
+            crawler
+                .qualify_link("https://example.org/a", &visited)
+                .is_some()
+        );
     }
 
     #[test]

@@ -644,6 +644,14 @@ pub async fn smart_fetch(
         include_raw_html: false,
         cancel: None,
     };
+    if fetch_result.document_bytes.is_some() {
+        let extraction =
+            tokio::task::spawn_blocking(move || fetch_result.extract_with_options(&options))
+                .await
+                .map_err(|e| format!("Extraction failed: {e}"))?
+                .map_err(|e| format!("Extraction failed: {e}"))?;
+        return Ok(SmartFetchResult::Local(Box::new(extraction)));
+    }
     let mut extraction =
         webclaw_core::extract_with_options(&fetch_result.html, Some(&fetch_result.url), &options)
             .map_err(|e| format!("Extraction failed: {e}"))?;
@@ -1084,6 +1092,73 @@ mod tests {
                 elapsed: std::time::Duration::ZERO,
             })
         }
+    }
+
+    fn tiny_pdf(text: &str) -> Vec<u8> {
+        let stream = format!("BT /F1 12 Tf 72 700 Td ({text}) Tj ET");
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend(format!("{} 0 obj\n{body}\nendobj\n", i + 1).bytes());
+        }
+        let xref = pdf.len();
+        pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+        for off in offsets {
+            pdf.extend(format!("{off:010} 00000 n \n").bytes());
+        }
+        pdf.extend(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .bytes(),
+        );
+        pdf
+    }
+
+    struct PdfDocument;
+
+    #[async_trait::async_trait]
+    impl crate::fetcher::Fetcher for PdfDocument {
+        async fn fetch(
+            &self,
+            url: &str,
+        ) -> Result<crate::client::FetchResult, crate::error::FetchError> {
+            Ok(crate::client::FetchResult {
+                html: String::new(),
+                document_bytes: Some(tiny_pdf("Quarterly report text").into()),
+                status: 200,
+                url: url.to_string(),
+                headers: http::HeaderMap::new(),
+                elapsed: std::time::Duration::ZERO,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn smart_fetch_extracts_pdf_documents() {
+        let result = smart_fetch(
+            &PdfDocument,
+            None,
+            "https://example.com/r.pdf",
+            &[],
+            &[],
+            false,
+            &["markdown"],
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, SmartFetchResult::Local(e) if e.content.markdown.contains("Quarterly report text"))
+        );
     }
 
     struct ScriptBuiltPage;

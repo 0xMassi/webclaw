@@ -1391,8 +1391,23 @@ pub(crate) fn path_allowed(
     exclude: &[String],
 ) -> bool {
     prefix.is_none_or(|p| path.starts_with(p))
-        && (include.is_empty() || include.iter().any(|pat| glob_match(pat, path)))
-        && !exclude.iter().any(|pat| glob_match(pat, path))
+        && (include.is_empty() || include.iter().any(|pat| pattern_match(pat, path)))
+        && !exclude.iter().any(|pat| pattern_match(pat, path))
+}
+
+fn pattern_match(pattern: &str, path: &str) -> bool {
+    if !pattern.contains(['*', '?']) {
+        return path.contains(pattern);
+    }
+    if pattern.starts_with('*') && !pattern.starts_with("**") {
+        let tail = if pattern.ends_with('*') && !pattern.ends_with("**") {
+            "*"
+        } else {
+            ""
+        };
+        return glob_match(&format!("*{pattern}{tail}"), path);
+    }
+    glob_match(pattern, path)
 }
 
 /// Simple glob matching for URL paths. Supports:
@@ -2667,6 +2682,17 @@ mod tests {
         // Empty pattern only matches empty string
         assert!(glob_match("", ""));
         assert!(!glob_match("", "/foo"));
+    }
+
+    #[test]
+    fn bare_and_floating_patterns_match_deep_paths() {
+        let path = "/exams/x/reasonable-adjustments/ra-for-all-exams";
+        assert!(pattern_match("/reasonable-adjustments", path));
+        assert!(pattern_match("*reasonable-adjustments*", path));
+        assert!(!pattern_match("*reasonable-adjustments*", "/exams/x"));
+        assert!(pattern_match("/docs/**", "/docs/a/b"));
+        assert!(!pattern_match("/docs/**", "/blog/docs/a"));
+        assert!(!pattern_match("/api/*", "/api/users/123"));
     }
 
     #[test]

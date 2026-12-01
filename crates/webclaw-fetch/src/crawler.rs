@@ -1426,63 +1426,37 @@ fn pattern_match(pattern: &str, path: &str) -> bool {
 /// - `/api/**` matches `/api/users`, `/api/users/123`, `/api/a/b/c`
 /// - `/docs/*/intro` matches `/docs/v2/intro`
 fn glob_match(pattern: &str, path: &str) -> bool {
-    glob_match_inner(pattern.as_bytes(), path.as_bytes())
+    let (pat, text) = (pattern.as_bytes(), path.as_bytes());
+    let mut memo = vec![None; (pat.len() + 1) * (text.len() + 1)];
+    glob_at(pat, text, 0, 0, &mut memo)
 }
 
-fn glob_match_inner(pat: &[u8], text: &[u8]) -> bool {
-    let mut pi = 0;
-    let mut ti = 0;
-    let mut star_pi = usize::MAX;
-    let mut star_ti = 0;
-
-    while ti < text.len() {
-        if pi < pat.len() && pat[pi] == b'*' && pi + 1 < pat.len() && pat[pi + 1] == b'*' {
-            // `**` -- match everything including slashes
-            // Skip all consecutive `*`
-            while pi < pat.len() && pat[pi] == b'*' {
-                pi += 1;
-            }
-            // Skip trailing `/` after `**`
-            if pi < pat.len() && pat[pi] == b'/' {
-                pi += 1;
-            }
-            if pi >= pat.len() {
-                return true; // `**` at end matches everything
-            }
-            // Try matching the rest of pattern against every suffix of text
-            for start in ti..=text.len() {
-                if glob_match_inner(&pat[pi..], &text[start..]) {
-                    return true;
-                }
-            }
-            return false;
-        } else if pi < pat.len() && pat[pi] == b'*' {
-            // `*` -- match any chars except `/`
-            star_pi = pi;
-            star_ti = ti;
-            pi += 1;
-        } else if pi < pat.len() && (pat[pi] == text[ti] || pat[pi] == b'?') {
-            pi += 1;
-            ti += 1;
-        } else if star_pi != usize::MAX {
-            // Backtrack: `*` absorbs one more char (but not `/`)
-            if text[star_ti] == b'/' {
-                return false;
-            }
-            star_ti += 1;
-            ti = star_ti;
-            pi = star_pi + 1;
-        } else {
-            return false;
+fn glob_at(pat: &[u8], text: &[u8], p: usize, t: usize, memo: &mut [Option<bool>]) -> bool {
+    let key = p * (text.len() + 1) + t;
+    if let Some(hit) = memo[key] {
+        return hit;
+    }
+    let hit = if t == text.len() {
+        pat[p..].iter().all(|&c| c == b'*')
+    } else if pat.get(p) == Some(&b'*') && pat.get(p + 1) == Some(&b'*') {
+        let mut q = p;
+        while pat.get(q) == Some(&b'*') {
+            q += 1;
         }
-    }
-
-    // Consume trailing `*` or `**` in pattern
-    while pi < pat.len() && pat[pi] == b'*' {
-        pi += 1;
-    }
-
-    pi >= pat.len()
+        if pat.get(q) == Some(&b'/') {
+            q += 1;
+        }
+        q >= pat.len() || (t..=text.len()).any(|s| glob_at(pat, text, q, s, memo))
+    } else if pat.get(p) == Some(&b'*') {
+        glob_at(pat, text, p + 1, t, memo)
+            || (text[t] != b'/' && glob_at(pat, text, p, t + 1, memo))
+    } else if p < pat.len() && (pat[p] == text[t] || pat[p] == b'?') {
+        glob_at(pat, text, p + 1, t + 1, memo)
+    } else {
+        false
+    };
+    memo[key] = Some(hit);
+    hit
 }
 
 #[cfg(test)]
@@ -2624,6 +2598,15 @@ mod tests {
     }
 
     // -- validate_glob tests --
+
+    #[test]
+    fn floating_pattern_with_many_doublestars_finishes() {
+        let path = format!("{}/end", "/a".repeat(200));
+        let started = std::time::Instant::now();
+        assert!(!pattern_match("*a/**/a/**/a/**/a/**/z*", &path));
+        assert!(pattern_match("*a/**/a/**/a/**/a/**/end*", &path));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
 
     #[test]
     fn validate_glob_accepts_reasonable_patterns() {

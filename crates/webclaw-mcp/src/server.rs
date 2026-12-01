@@ -1897,7 +1897,6 @@ fn pick(
 #[cfg(test)]
 mod tests {
     use super::{check_select, citations, slugify};
-    #[cfg(not(feature = "browser"))]
     use serde_json::json;
 
     #[test]

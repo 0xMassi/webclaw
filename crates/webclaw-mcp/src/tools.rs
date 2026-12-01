@@ -330,6 +330,12 @@ pub struct ResearchParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ResearchStatusParams {
+    /// Job id returned by the research tool
+    pub job_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct SearchParams {
     /// Search query
     pub query: String,

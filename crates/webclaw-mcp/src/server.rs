@@ -229,9 +229,6 @@ const MCP_BODY_BYTES: usize = 100_000;
 #[cfg(feature = "browser")]
 const MCP_CAPTURE_BYTES: usize = 1_000_000;
 
-/// Maximum poll iterations for research jobs (~10 minutes at 3s intervals).
-const RESEARCH_MAX_POLLS: u32 = 200;
-
 #[cfg(feature = "browser")]
 const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
 
@@ -1319,9 +1316,9 @@ impl WebclawMcp {
         Ok(serde_json::to_string_pretty(&identity).unwrap_or_default())
     }
 
-    /// Run a deep research investigation on a topic or question. Requires WEBCLAW_API_KEY.
-    /// Saves full result to ~/.webclaw/research/ and returns the file path + key findings.
-    /// Checks cache first — same query returns the cached result without spending credits.
+    /// Start a deep research investigation on a topic or question (the local twin of the hosted webclaw_research). Requires WEBCLAW_API_KEY.
+    /// Returns `{job_id, status: "running"}` at once; call research_status with that job_id every 10-20 seconds until the status is completed or failed, which can take several minutes.
+    /// A query researched before returns the saved result straight away without spending credits.
     #[tool]
     async fn research(
         &self,
@@ -1332,11 +1329,7 @@ impl WebclawMcp {
             .as_ref()
             .ok_or("Research requires WEBCLAW_API_KEY. Get a key at https://webclaw.io")?;
 
-        let research_dir = research_dir();
-        let slug = slugify(&params.query);
-
-        // Check cache first
-        if let Some(cached) = load_cached_research(&research_dir, &slug) {
+        if let Some(cached) = load_cached_research(&research_dir(), &slugify(&params.query)) {
             info!(query = %params.query, "returning cached research");
             return Ok(cached);
         }
@@ -1349,79 +1342,42 @@ impl WebclawMcp {
             body["topic"] = json!(topic);
         }
 
-        // Start the research job
         let start_resp = cloud.post("research", body).await?;
         let job_id = start_resp
             .get("id")
             .and_then(|v| v.as_str())
-            .ok_or("Research API did not return a job ID")?
-            .to_string();
+            .ok_or("Research API did not return a job ID")?;
+        info!(job_id = %job_id, "research job started");
+        Ok(serde_json::to_string_pretty(&json!({
+            "job_id": job_id,
+            "status": "running",
+            "next": "call research_status with this job_id until status is completed or failed",
+        }))
+        .unwrap_or_default())
+    }
 
-        info!(job_id = %job_id, "research job started, polling for completion");
-
-        // Poll until completed or failed
-        for poll in 0..RESEARCH_MAX_POLLS {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-
-            let status_resp = cloud.get(&format!("research/{job_id}")).await?;
-            let status = status_resp
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-
-            match status {
-                "completed" => {
-                    // Save full result to file
-                    let (report_path, json_path) =
-                        save_research(&research_dir, &slug, &status_resp);
-
-                    // Build compact response: file paths + findings (no full report)
-                    let sources_count = status_resp
-                        .get("sources_count")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    let findings_count = status_resp
-                        .get("findings_count")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-
-                    let mut response = json!({
-                        "status": "completed",
-                        "query": params.query,
-                        "report_file": report_path,
-                        "json_file": json_path,
-                        "sources_count": sources_count,
-                        "findings_count": findings_count,
-                    });
-
-                    if let Some(findings) = status_resp.get("findings") {
-                        response["findings"] = findings.clone();
-                    }
-                    if let Some(sources) = status_resp.get("sources") {
-                        response["sources"] = sources.clone();
-                    }
-
-                    return Ok(serde_json::to_string_pretty(&response).unwrap_or_default());
-                }
-                "failed" => {
-                    let error = status_resp
-                        .get("error")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown error");
-                    return Err(format!("Research job failed: {error}"));
-                }
-                _ => {
-                    if poll % 20 == 19 {
-                        info!(job_id = %job_id, poll, "research still in progress...");
-                    }
-                }
-            }
+    /// Check a research job started by research (the local twin of the hosted webclaw_research_status). Requires WEBCLAW_API_KEY.
+    /// While the job runs it returns `{job_id, status}`; poll again in 10-20 seconds.
+    /// Once completed it saves the full report to ~/.webclaw/research/ and returns the file paths, key findings and sources.
+    #[tool]
+    async fn research_status(
+        &self,
+        Parameters(params): Parameters<ResearchStatusParams>,
+    ) -> Result<String, String> {
+        let cloud = self
+            .cloud
+            .as_ref()
+            .ok_or("Research requires WEBCLAW_API_KEY. Get a key at https://webclaw.io")?;
+        let job_id = &params.job_id;
+        if job_id.is_empty()
+            || !job_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(format!("invalid research job id: {job_id}"));
         }
-
-        Err(format!(
-            "Research job {job_id} timed out after ~10 minutes of polling. \
-             Check status manually via the webclaw API: GET /v1/research/{job_id}"
-        ))
+        let status_resp = cloud.get(&format!("research/{job_id}")).await?;
+        research_reply(&research_dir(), job_id, &status_resp)
     }
 
     /// Search the web for a query and return structured results.
@@ -1702,7 +1658,7 @@ impl ServerHandler for WebclawMcp {
             .with_instructions(String::from(
                 "Webclaw MCP server -- web content extraction for AI agents. \
                  Tools: scrape, select, screenshot, crawl, map, batch, extract, summarize, diff, brand, \
-                 research, search, list_extractors, vertical_scrape.",
+                 research, research_status, search, list_extractors, vertical_scrape.",
             ))
     }
 }
@@ -1738,6 +1694,53 @@ fn slugify(query: &str) -> String {
     // char-safe truncation: byte slicing panics if char 60 lands
     // mid-codepoint (multibyte queries, e.g. CJK / accented input).
     s.chars().take(60).collect()
+}
+
+fn research_reply(
+    dir: &std::path::Path,
+    job_id: &str,
+    status_resp: &serde_json::Value,
+) -> Result<String, String> {
+    let status = status_resp
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    match status {
+        "completed" => {
+            let query = status_resp.get("query").and_then(|v| v.as_str());
+            let slug = query.map_or_else(|| job_id.to_string(), slugify);
+            let (report_path, json_path) = save_research(dir, &slug, status_resp);
+            let mut response = json!({
+                "status": "completed",
+                "job_id": job_id,
+                "query": query,
+                "report_file": report_path,
+                "json_file": json_path,
+                "sources_count": status_resp.get("sources_count").and_then(|v| v.as_i64()).unwrap_or(0),
+                "findings_count": status_resp.get("findings_count").and_then(|v| v.as_i64()).unwrap_or(0),
+            });
+            if let Some(findings) = status_resp.get("findings") {
+                response["findings"] = findings.clone();
+            }
+            if let Some(sources) = status_resp.get("sources") {
+                response["sources"] = sources.clone();
+            }
+            Ok(serde_json::to_string_pretty(&response).unwrap_or_default())
+        }
+        "failed" => {
+            let error = status_resp
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown error");
+            Err(format!("Research job failed: {error}"))
+        }
+        _ => Ok(serde_json::to_string_pretty(&json!({
+            "job_id": job_id,
+            "status": status,
+            "next": "still running: call research_status again in 10-20 seconds",
+        }))
+        .unwrap_or_default()),
+    }
 }
 
 /// Check for a cached research result. Returns the compact response if found.
@@ -1991,6 +1994,48 @@ mod tests {
             webclaw_fetch::cloud::CloudClient::with_key_and_base("test-key", base),
             served,
         )
+    }
+
+    #[cfg(not(feature = "browser"))]
+    #[tokio::test]
+    async fn research_returns_the_job_id_without_waiting() {
+        use rmcp::handler::server::wrapper::Parameters;
+        let (cloud, served) = hosted_stub(json!({"id": "job-1", "status": "running"})).await;
+        let out = mcp(Some(cloud))
+            .research(Parameters(
+                serde_json::from_value(json!({"query": "uncached research start probe 5c1e"}))
+                    .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let (request_line, body) = served.await.unwrap();
+        assert_eq!(request_line, "POST /v1/research HTTP/1.1");
+        assert_eq!(body["query"], "uncached research start probe 5c1e");
+        let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(out["job_id"], "job-1");
+        assert_eq!(out["status"], "running");
+    }
+
+    #[test]
+    fn research_reply_saves_a_completed_job_and_passes_through_a_running_one() {
+        let dir = std::env::temp_dir().join(format!("webclaw-research-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let running = super::research_reply(&dir, "job-1", &json!({"status": "running"})).unwrap();
+        assert!(running.contains("\"running\""));
+        let done = super::research_reply(
+            &dir,
+            "job-1",
+            &json!({"status": "completed", "query": "Rust MCP", "report": "# Report", "findings_count": 2}),
+        )
+        .unwrap();
+        let done: serde_json::Value = serde_json::from_str(&done).unwrap();
+        assert_eq!(done["findings_count"], 2);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("rust-mcp.md")).unwrap(),
+            "# Report"
+        );
+        assert!(super::research_reply(&dir, "job-1", &json!({"status": "failed"})).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(not(feature = "browser"))]
@@ -2386,6 +2431,7 @@ mod tests {
                 "list_extractors",
                 "map",
                 "research",
+                "research_status",
                 "scrape",
                 "screenshot",
                 "search",

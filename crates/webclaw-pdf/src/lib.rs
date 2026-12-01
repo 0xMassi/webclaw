@@ -76,7 +76,7 @@ pub fn extract_pdf(bytes: &[u8], mode: PdfMode) -> Result<PdfResult, PdfError> {
 
     debug!(pages = page_count, "PDF document loaded");
 
-    let text = match std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(bytes)) {
+    let text = match std::panic::catch_unwind(|| spaced_text(bytes)) {
         Ok(Ok(text)) => text,
         _ => {
             tracing::warn!("PDF layout extraction failed; trying text-only extraction");
@@ -106,6 +106,105 @@ pub fn extract_pdf(bytes: &[u8], mode: PdfMode) -> Result<PdfResult, PdfError> {
         page_count,
         metadata,
     })
+}
+
+fn spaced_text(bytes: &[u8]) -> Result<String, pdf_extract::OutputError> {
+    let mut doc = Document::load_mem(bytes)?;
+    if doc.is_encrypted() {
+        doc.decrypt("")?;
+    }
+    let mut output = SpacedText::default();
+    pdf_extract::output_doc(&doc, &mut output)?;
+    Ok(output.text)
+}
+
+struct SpacedText {
+    text: String,
+    last_end: f64,
+    last_y: f64,
+    first_char: bool,
+    flip: pdf_extract::Transform,
+}
+
+impl Default for SpacedText {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            last_end: 100_000.,
+            last_y: 0.,
+            first_char: false,
+            flip: pdf_extract::Transform::identity(),
+        }
+    }
+}
+
+impl pdf_extract::OutputDev for SpacedText {
+    fn begin_page(
+        &mut self,
+        _page_num: u32,
+        media_box: &pdf_extract::MediaBox,
+        _art_box: Option<(f64, f64, f64, f64)>,
+    ) -> Result<(), pdf_extract::OutputError> {
+        self.flip =
+            pdf_extract::Transform::row_major(1., 0., 0., -1., 0., media_box.ury - media_box.lly);
+        Ok(())
+    }
+
+    fn end_page(&mut self) -> Result<(), pdf_extract::OutputError> {
+        Ok(())
+    }
+
+    fn output_character(
+        &mut self,
+        trm: &pdf_extract::Transform,
+        width: f64,
+        spacing: f64,
+        font_size: f64,
+        char: &str,
+    ) -> Result<(), pdf_extract::OutputError> {
+        let position = trm.post_transform(&self.flip);
+        let size_x = font_size * (trm.m11 + trm.m21);
+        let size_y = font_size * (trm.m12 + trm.m22);
+        let size = (size_x * size_y).sqrt();
+        let (x, y) = (position.m31, position.m32);
+        if self.first_char {
+            if (y - self.last_y).abs() > size * 1.5 {
+                self.text.push('\n');
+            }
+            if x < self.last_end && (y - self.last_y).abs() > size * 0.5 {
+                self.text.push('\n');
+            }
+            if x > self.last_end + size * 0.1 {
+                self.text.push(' ');
+            }
+        }
+        self.text.push_str(char);
+        self.first_char = false;
+        self.last_y = y;
+        self.last_end = x + width * size + spacing_gap(spacing, font_size, size);
+        Ok(())
+    }
+
+    fn begin_word(&mut self) -> Result<(), pdf_extract::OutputError> {
+        self.first_char = true;
+        Ok(())
+    }
+
+    fn end_word(&mut self) -> Result<(), pdf_extract::OutputError> {
+        Ok(())
+    }
+
+    fn end_line(&mut self) -> Result<(), pdf_extract::OutputError> {
+        Ok(())
+    }
+}
+
+fn spacing_gap(spacing: f64, font_size: f64, size: f64) -> f64 {
+    if spacing > 0. && font_size != 0. {
+        spacing * size / font_size
+    } else {
+        0.
+    }
 }
 
 /// Format a PdfResult as markdown for downstream consumers.
@@ -299,6 +398,33 @@ mod tests {
         let result = extract_pdf(&bytes, PdfMode::Auto).unwrap();
         assert!(result.text.contains("Readable fallback text"));
         assert_eq!(result.page_count, 1);
+    }
+
+    #[test]
+    fn letter_spaced_headings_stay_one_word() {
+        use pdf_extract::{Stream, dictionary};
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font = doc.add_object(
+            dictionary! {"Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"},
+        );
+        let resources = doc.add_object(dictionary! {"Font" => dictionary! {"F1" => font}});
+        let content = doc.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 3 Tc 10 700 Td (P) Tj (U) Tj (B) Tj (L) Tj (I) Tj (S) Tj (H) Tj (E) Tj (D) Tj 0 Tc 0 -40 Td (Body) Tj ( words) Tj ( stay apart) Tj ET"
+                .to_vec(),
+        ));
+        let page = doc.add_object(
+            dictionary! {"Type" => "Page", "Parent" => pages_id, "Contents" => content},
+        );
+        doc.objects.insert(pages_id, dictionary! {"Type" => "Pages", "Kids" => vec![Object::Reference(page)], "Count" => 1, "Resources" => resources, "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()]}.into());
+        let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages_id});
+        doc.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let text = extract_pdf(&bytes, PdfMode::Auto).unwrap().text;
+        assert!(text.contains("PUBLISHED"), "{text}");
+        assert!(text.contains("Body words stay apart"), "{text}");
     }
 
     #[test]

@@ -181,7 +181,7 @@ impl pdf_extract::OutputDev for SpacedText {
         self.text.push_str(char);
         self.first_char = false;
         self.last_y = y;
-        self.last_end = x + width * size + spacing_gap(spacing, font_size, size);
+        self.last_end = x + width * size + spacing_gap(spacing, font_size, size_x);
         Ok(())
     }
 
@@ -199,9 +199,9 @@ impl pdf_extract::OutputDev for SpacedText {
     }
 }
 
-fn spacing_gap(spacing: f64, font_size: f64, size: f64) -> f64 {
+fn spacing_gap(spacing: f64, font_size: f64, size_x: f64) -> f64 {
     if spacing > 0. && font_size != 0. {
-        spacing * size / font_size
+        spacing * size_x / font_size
     } else {
         0.
     }
@@ -400,8 +400,7 @@ mod tests {
         assert_eq!(result.page_count, 1);
     }
 
-    #[test]
-    fn letter_spaced_headings_stay_one_word() {
+    fn text_of(content: &[u8]) -> String {
         use pdf_extract::{Stream, dictionary};
         let mut doc = Document::with_version("1.5");
         let pages_id = doc.new_object_id();
@@ -409,11 +408,7 @@ mod tests {
             dictionary! {"Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"},
         );
         let resources = doc.add_object(dictionary! {"Font" => dictionary! {"F1" => font}});
-        let content = doc.add_object(Stream::new(
-            dictionary! {},
-            b"BT /F1 12 Tf 3 Tc 10 700 Td (P) Tj (U) Tj (B) Tj (L) Tj (I) Tj (S) Tj (H) Tj (E) Tj (D) Tj 0 Tc 0 -40 Td (Body) Tj ( words) Tj ( stay apart) Tj ET"
-                .to_vec(),
-        ));
+        let content = doc.add_object(Stream::new(dictionary! {}, content.to_vec()));
         let page = doc.add_object(
             dictionary! {"Type" => "Page", "Parent" => pages_id, "Contents" => content},
         );
@@ -422,9 +417,20 @@ mod tests {
         doc.trailer.set("Root", catalog);
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
-        let text = extract_pdf(&bytes, PdfMode::Auto).unwrap().text;
+        extract_pdf(&bytes, PdfMode::Auto).unwrap().text
+    }
+
+    #[test]
+    fn letter_spaced_headings_stay_one_word() {
+        let text = text_of(b"BT /F1 12 Tf 3 Tc 10 700 Td (P) Tj (U) Tj (B) Tj (L) Tj (I) Tj (S) Tj (H) Tj (E) Tj (D) Tj 0 Tc 0 -40 Td (Body) Tj ( words) Tj ( stay apart) Tj ET");
         assert!(text.contains("PUBLISHED"), "{text}");
         assert!(text.contains("Body words stay apart"), "{text}");
+    }
+
+    #[test]
+    fn compressed_text_keeps_its_word_gap() {
+        let text = text_of(b"BT /F1 12 Tf 25 Tz 3 Tc 10 700 Td [(I) -500 (am)] TJ ET");
+        assert!(text.contains("I am"), "{text}");
     }
 
     #[test]

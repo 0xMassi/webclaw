@@ -1,0 +1,21 @@
+name: Roadmap
+
+on:
+  push:
+    branches: [main]
+    paths: [ROADMAP.md, scripts/check_roadmap.py]
+  pull_request:
+    paths: [ROADMAP.md, scripts/check_roadmap.py]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Roadmap format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: python3 scripts/check_roadmap.py ROADMAP.md

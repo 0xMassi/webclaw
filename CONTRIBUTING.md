@@ -86,6 +86,7 @@ Body is optional but encouraged for non-trivial changes.
 - Include: Rust version, OS, steps to reproduce, expected vs actual behavior
 - For extraction bugs: include the URL (or HTML snippet) and the output format used
 - Security issues: email directly instead of opening a public issue
+- Feature ideas: add them to [ROADMAP.md](ROADMAP.md) under `## Suggested` in a pull request; once merged they appear on [webclaw.io/roadmap](https://webclaw.io/roadmap)
 
 ## Architecture
 

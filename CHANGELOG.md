@@ -5,10 +5,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.7.6] - 2026-12-02
+
 ### Added
+- **The MCP `research` tool returns a job ID right away.** It used to wait up to ten minutes inside one tool call, so MCP clients timed out and lost the job. `research` now returns `{job_id, status: "running"}`, and the new `research_status` tool reports the job's progress and returns the report once it is done.
 - **A running extraction can be stopped.** `ExtractionOptions::cancel` takes a `webclaw_core::CancelToken`. Call `cancel()` on a clone from any thread and the extraction returns `ExtractError::Cancelled` instead of running to the end. A service can now drop the work of a request whose client already left. `ExtractionOptions` gained this field, so struct literals need `cancel: None` or `..Default::default()`.
 
 ### Fixed
+- **The MCP server reads PDFs and other documents.** `scrape`, `extract` and `summarize` failed with "Extraction failed: no content found" on every local PDF. They now extract the document the same way the CLI does.
+- **The MCP server uses `WEBCLAW_API_KEY` for sites behind bot protection.** The Trustpilot, Amazon, Etsy, eBay and Substack extractors asked for the key even when it was set. They now fall back to the cloud API as `webclaw vertical` does.
+- **Letter-spaced PDF headings come out as words.** A heading set with tracking read "P U BL I S HED : D E C EMBER"; it now reads "PUBLISHED: DECEMBER". Body text is unchanged, and horizontally compressed text keeps its word gaps.
+- **Crawl and map path filters match sections deep in the site.** A pattern without wildcards, such as `/reasonable-adjustments`, or one that starts with `*`, such as `*reasonable-adjustments*`, now matches anywhere in the path. Both used to return zero pages when the section sat several folders deep. Anchored patterns such as `/docs/**` and `/api/*` match as before.
+- **The crawler skips malformed links.** Links such as `http://:name@example.org`, with a username, a password or no host, are no longer queued and fetched.
+- **Reddit pages that refuse the request report the block.** A blocked Reddit page came back as HTTP 404, so callers treated it as missing and never retried another way. It now comes back as the block it is, and a page that is really gone still returns 404. Fallback fetches of `/top/?t=all` and `/search?q=...` also keep their query instead of landing on the default listing.
+- **Seers cookie banners are removed.** With main content on, some pages returned only the Seers consent banner. The banner is now dropped, and its headings no longer come back during heading recovery.
 - **Cancelling an extraction also stops HTML parsing.** With a `CancelToken` in `ExtractionOptions`, the page is parsed in 16 KB pieces and the token is checked between them. A cancelled extraction of a deeply nested page used to finish the whole parse first, which can take minutes. Without a token, parsing is unchanged.
 - **The converter's work on deeply nested or unclosed tags now grows with the page instead of exploding.** Tables, lists, content scoring, the noise filter, heading and footer recovery, `<noscript>` fallbacks and JSON-LD parsing each re-read large parts of the page for every element. A 400 KB body with thousands of unclosed tags, such as a JSON API response that escapes its end tags as `<\/td>`, took minutes and gigabytes of memory, and deeply nested lists or links overflowed the stack. On 302 saved real pages, 295 extract byte-for-byte as before; the other 7 drop text the old recovery steps added by mistake: cookie-consent vendor names turned into `##` headings, and paragraphs copied in italics above a later heading. HTML parsing itself is still slow on extreme nesting (about 1 s for 16,000 unclosed levels); a cancelled extraction now stops it.
 - **JSON responses come back as JSON.** A body served as `application/json` or `+json` is returned as sent, in a fenced block, instead of being parsed as an HTML page.

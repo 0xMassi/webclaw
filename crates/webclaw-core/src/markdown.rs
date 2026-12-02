@@ -9,6 +9,7 @@ use scraper::node::Node;
 use scraper::{ElementRef, Selector};
 use url::Url;
 
+use crate::citations::{LineKind, split_code};
 use crate::noise;
 use crate::types::{CodeBlock, Image, Link};
 
@@ -988,8 +989,26 @@ fn collapse_whitespace(s: &str) -> String {
     result.trim().to_string()
 }
 
-/// Crude markdown stripping for plain_text output.
+/// Strips Markdown formatting from prose while retaining fenced code as text.
 pub(crate) fn strip_markdown(md: &str) -> String {
+    let (lines, _) = split_code(md);
+    let mut plain = Vec::new();
+    let mut prose = String::new();
+    for (line, kind) in lines {
+        match kind {
+            LineKind::Prose => prose.push_str(line),
+            LineKind::Fence => {
+                strip_prose(&prose, &mut plain);
+                prose.clear();
+            }
+            LineKind::Code => plain.extend(line.lines().map(str::to_owned)),
+        }
+    }
+    strip_prose(&prose, &mut plain);
+    plain.join("\n")
+}
+
+fn strip_prose(md: &str, lines: &mut Vec<String>) {
     use regex::Regex;
     use std::sync::LazyLock as Lazy;
 
@@ -1010,15 +1029,7 @@ pub(crate) fn strip_markdown(md: &str) -> String {
     let s = CODE_RE.replace_all(&s, "$1");
     let s = HEADING_RE.replace_all(&s, "");
 
-    // Remove fenced code block markers + strip table syntax
-    let mut lines: Vec<String> = Vec::new();
-    let mut in_fence = false;
     for line in s.lines() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-
         let trimmed = line.trim();
 
         // Skip table separator rows (| --- | --- |)
@@ -1038,8 +1049,6 @@ pub(crate) fn strip_markdown(md: &str) -> String {
 
         lines.push(line.to_string());
     }
-
-    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -1361,6 +1370,17 @@ mod tests {
         assert!(plain.contains("Hello bold link"));
         assert!(!plain.contains("**"));
         assert!(!plain.contains("["));
+    }
+
+    #[test]
+    fn plain_text_keeps_markdown_syntax_inside_code_blocks() {
+        let code = "#!/bin/sh\n# Example\nprintf '%s\\n' '**literal**'\n| --- | --- |";
+        let html = format!(
+            "<p><strong>Before</strong></p><pre><code class=\"language-sh\">{code}</code></pre><p><em>After</em></p>"
+        );
+        let (_, plain, _) = convert_html(&html, None);
+
+        assert_eq!(plain, format!("Before\n\n\n{code}\n\n\nAfter"));
     }
 
     #[test]

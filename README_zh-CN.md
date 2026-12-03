@@ -421,6 +421,21 @@ URL:
       详见<a href="examples/proxy-backed-crawling/#using-coldproxy">代理支持爬取指南</a>，了解如何把 ColdProxy 接入 webclaw。
     </td>
   </tr>
+  <tr>
+    <td align="center">
+      <a href="https://byteful.com/?utm_source=github&utm_medium=github-sponsor&utm_campaign=webclaw_github_sponsorship">
+        <img src="./assets/sponsors/byteful-banner.png" alt="Byteful" width="720" />
+      </a>
+    </td>
+  </tr>
+  <tr>
+    <td>
+      <a href="https://byteful.com/?utm_source=github&utm_medium=github-sponsor&utm_campaign=webclaw_github_sponsorship"><strong>Byteful</strong></a> 作为基础设施合作伙伴支持 webclaw。
+      Byteful 提供合规来源的住宅、移动、ISP 与数据中心代理，以及抓取与 AI 自动化工具。
+      使用优惠码 <code>WEBCLAW10</code>，住宅代理可享 9 折。
+      详见<a href="examples/proxy-backed-crawling/#using-byteful">代理支持爬取指南</a>，了解如何把 Byteful 代理接入 webclaw。
+    </td>
+  </tr>
 </table>
 
 ---

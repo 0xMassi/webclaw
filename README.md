@@ -801,7 +801,7 @@ Please remove secrets, cookies, private tokens, and customer data from logs befo
 
 ---
 
-## Infrastructure Partner
+## Infrastructure Partners
 
 <table>
   <tr>
@@ -820,6 +820,22 @@ Please remove secrets, cookies, private tokens, and customer data from logs befo
       Use code <code>webclaw8Off</code> for 8% off your first payment.
       See the <a href="examples/proxy-backed-crawling/#using-coldproxy">proxy-backed crawling guide</a>
       for a hands-on walkthrough of wiring ColdProxy into webclaw.
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <a href="https://byteful.com/?utm_source=github&utm_medium=github-sponsor&utm_campaign=webclaw_github_sponsorship">
+        <img src="./assets/sponsors/byteful-banner.png" alt="Byteful" width="720" />
+      </a>
+    </td>
+  </tr>
+  <tr>
+    <td>
+      <a href="https://byteful.com/?utm_source=github&utm_medium=github-sponsor&utm_campaign=webclaw_github_sponsorship"><strong>Byteful</strong></a> supports webclaw as an Infrastructure Partner.
+      Byteful supplies ethical residential, mobile, ISP, and datacenter proxies, plus scraping and AI automation tools.
+      Use code <code>WEBCLAW10</code>: 10% off residential proxies.
+      See the <a href="examples/proxy-backed-crawling/#using-byteful">proxy-backed crawling guide</a>
+      for how to plug Byteful proxies into webclaw.
     </td>
   </tr>
 </table>

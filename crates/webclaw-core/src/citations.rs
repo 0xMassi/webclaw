@@ -284,7 +284,8 @@ impl After {
 
 const NONE: usize = usize::MAX;
 
-fn code_spans(b: &[u8]) -> Vec<usize> {
+/// Returns the byte bounds of matched inline code spans, including delimiters.
+pub(crate) fn code_span_ranges(b: &[u8]) -> Vec<(usize, usize)> {
     let mut runs = Vec::new();
     let mut i = 0;
     while i < b.len() {
@@ -302,16 +303,24 @@ fn code_spans(b: &[u8]) -> Vec<usize> {
         }
         seen.insert(runs[r].1, r);
     }
-    let mut end = vec![NONE; b.len()];
+    let mut spans = Vec::new();
     let mut r = 0;
     while r < runs.len() {
         match next[r] {
             NONE => r += 1,
             n => {
-                end[runs[r].0] = runs[n].0 + runs[n].1;
+                spans.push((runs[r].0, runs[n].0 + runs[n].1));
                 r = n + 1;
             }
         }
+    }
+    spans
+}
+
+fn code_spans(b: &[u8]) -> Vec<usize> {
+    let mut end = vec![NONE; b.len()];
+    for (start, close) in code_span_ranges(b) {
+        end[start] = close;
     }
     end
 }

@@ -9,6 +9,7 @@ use scraper::node::Node;
 use scraper::{ElementRef, Selector};
 use url::Url;
 
+use crate::citations::{LineKind, code_span_ranges, split_code};
 use crate::noise;
 use crate::types::{CodeBlock, Image, Link};
 
@@ -47,9 +48,10 @@ pub fn convert(
         let _noise = noise::cache_scope();
         node_to_md(element, base_url, &mut assets, 0, exclude, 0)
     };
-    let plain = strip_markdown(&md);
-    let md = collapse_whitespace(&md);
-    let plain = collapse_whitespace(&plain);
+    let (lines, _) = split_code(&md);
+    let plain = strip_classified_markdown(&lines);
+    let md = collapse_whitespace(lines);
+    let plain = collapse_whitespace(plain.lines().map(|line| (line, LineKind::Prose)));
 
     (md, plain, assets)
 }
@@ -217,12 +219,7 @@ fn node_to_md(
                 // Just return raw text — the pre handler wraps it
                 collect_text(element)
             } else {
-                let text = collect_text(element);
-                if text.is_empty() {
-                    String::new()
-                } else {
-                    format!("`{text}`")
-                }
+                format_inline_code(&collect_text(element))
             }
         }
 
@@ -464,6 +461,22 @@ fn collect_text_excluding(element: ElementRef<'_>, exclude: &HashSet<NodeId>) ->
 
 fn collect_text(element: ElementRef<'_>) -> String {
     element.text().collect::<String>()
+}
+
+/// Serializes inline code using a delimiter longer than any backtick run in its text.
+fn format_inline_code(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+
+    let text = text.replace('\n', " ");
+    let longest_run = text.as_bytes().split(|&b| b != b'`').map(<[u8]>::len).max();
+    let delimiter = "`".repeat(longest_run.unwrap_or_default() + 1);
+    let pad = text.starts_with('`')
+        || text.ends_with('`')
+        || (text.starts_with(' ') && text.ends_with(' ') && !text.trim_matches(' ').is_empty());
+    let padding = if pad { " " } else { "" };
+    format!("{delimiter}{padding}{text}{padding}{delimiter}")
 }
 
 /// Collect text from a preformatted element, preserving all whitespace.
@@ -941,45 +954,20 @@ pub fn resolve_url(href: &str, base_url: Option<&Url>) -> String {
     href.to_string()
 }
 
-/// Collapse excessive whitespace: max 2 consecutive newlines, trim trailing
-/// whitespace from lines. Content inside fenced code blocks (``` ... ```) is
-/// passed through verbatim to preserve indentation and preformatted layout.
-fn collapse_whitespace(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    let mut consecutive_newlines = 0;
-    let mut in_code_fence = false;
+/// Collapses runs of blank prose lines and trims trailing whitespace.
+fn collapse_whitespace<'a>(lines: impl IntoIterator<Item = (&'a str, LineKind)>) -> String {
+    let mut result = String::new();
+    let mut blank_lines = 0;
 
-    for line in s.lines() {
-        // Detect code fence boundaries
-        if line.trim_start().starts_with("```") {
-            in_code_fence = !in_code_fence;
-            consecutive_newlines = 0;
-            if !result.is_empty() && !result.ends_with('\n') {
-                result.push('\n');
-            }
-            result.push_str(line.trim_end());
-            result.push('\n');
-            continue;
-        }
-
-        // Inside code fences: preserve content exactly (only trim trailing whitespace)
-        if in_code_fence {
-            result.push_str(line.trim_end());
-            result.push('\n');
-            continue;
-        }
-
+    for (line, kind) in lines {
         let trimmed = line.trim_end();
-        if trimmed.is_empty() {
-            consecutive_newlines += 1;
-            if consecutive_newlines <= 2 {
+        if matches!(kind, LineKind::Prose) && trimmed.is_empty() {
+            blank_lines += 1;
+            if blank_lines <= 2 {
                 result.push('\n');
             }
         } else {
-            consecutive_newlines = 0;
-            if !result.is_empty() && !result.ends_with('\n') {
-                result.push('\n');
-            }
+            blank_lines = 0;
             result.push_str(trimmed);
             result.push('\n');
         }
@@ -988,8 +976,29 @@ fn collapse_whitespace(s: &str) -> String {
     result.trim().to_string()
 }
 
-/// Crude markdown stripping for plain_text output.
+/// Strips Markdown formatting from prose while retaining fenced code as text.
 pub(crate) fn strip_markdown(md: &str) -> String {
+    strip_classified_markdown(&split_code(md).0)
+}
+
+fn strip_classified_markdown(lines: &[(&str, LineKind)]) -> String {
+    let mut plain = Vec::new();
+    let mut prose = String::new();
+    for (line, kind) in lines {
+        match kind {
+            LineKind::Prose => prose.push_str(line),
+            LineKind::Fence => {
+                strip_prose(&prose, &mut plain);
+                prose.clear();
+            }
+            LineKind::Code => plain.extend(line.lines().map(str::to_owned)),
+        }
+    }
+    strip_prose(&prose, &mut plain);
+    plain.join("\n")
+}
+
+fn strip_prose(md: &str, lines: &mut Vec<String>) {
     use regex::Regex;
     use std::sync::LazyLock as Lazy;
 
@@ -997,7 +1006,6 @@ pub(crate) fn strip_markdown(md: &str) -> String {
     static IMG_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"!\[([^\]]*)\]\([^)]*\)").unwrap());
     static BOLD_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\*\*([^*]+)\*\*").unwrap());
     static ITALIC_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\*([^*]+)\*").unwrap());
-    static CODE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"`([^`]+)`").unwrap());
     static HEADING_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?m)^#{1,6}\s+").unwrap());
     // Table separator rows: | --- | --- | (with optional colons for alignment)
     static TABLE_SEP_RE: Lazy<Regex> =
@@ -1007,18 +1015,10 @@ pub(crate) fn strip_markdown(md: &str) -> String {
     let s = LINK_RE.replace_all(&s, "$1");
     let s = BOLD_RE.replace_all(&s, "$1");
     let s = ITALIC_RE.replace_all(&s, "$1");
-    let s = CODE_RE.replace_all(&s, "$1");
+    let s = strip_inline_code_delimiters(&s);
     let s = HEADING_RE.replace_all(&s, "");
 
-    // Remove fenced code block markers + strip table syntax
-    let mut lines: Vec<String> = Vec::new();
-    let mut in_fence = false;
     for line in s.lines() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-
         let trimmed = line.trim();
 
         // Skip table separator rows (| --- | --- |)
@@ -1038,8 +1038,28 @@ pub(crate) fn strip_markdown(md: &str) -> String {
 
         lines.push(line.to_string());
     }
+}
 
-    lines.join("\n")
+/// Removes matched inline code delimiters and their optional padding.
+fn strip_inline_code_delimiters(markdown: &str) -> String {
+    let mut plain = String::with_capacity(markdown.len());
+    let mut copied = 0;
+    for (start, end) in code_span_ranges(markdown.as_bytes()) {
+        let width = markdown.as_bytes()[start..end]
+            .iter()
+            .take_while(|&&b| b == b'`')
+            .count();
+        let content = &markdown[start + width..end - width];
+        let unpadded = content
+            .strip_prefix(' ')
+            .and_then(|s| s.strip_suffix(' '))
+            .filter(|s| !s.trim_matches(' ').is_empty());
+        plain.push_str(&markdown[copied..start]);
+        plain.push_str(unpadded.unwrap_or(content));
+        copied = end;
+    }
+    plain.push_str(&markdown[copied..]);
+    plain
 }
 
 #[cfg(test)]
@@ -1361,6 +1381,32 @@ mod tests {
         assert!(plain.contains("Hello bold link"));
         assert!(!plain.contains("**"));
         assert!(!plain.contains("["));
+    }
+
+    #[test]
+    fn inline_backticks_do_not_open_a_fence() {
+        let (md, plain, _) =
+            convert_html("<p><code>```</code></p><p><strong>After</strong></p>", None);
+        assert_eq!(plain, "```\n\n\nAfter");
+        assert_eq!(md, "```` ``` ````\n\n\n**After**");
+    }
+
+    #[test]
+    fn inline_code_with_a_backtick_keeps_its_content() {
+        let (md, plain, _) = convert_html("<p>Use <code>café`</code> here.</p>", None);
+        assert_eq!(md, "Use `` café` `` here.");
+        assert_eq!(plain, "Use café` here.");
+    }
+
+    #[test]
+    fn plain_text_keeps_markdown_syntax_inside_code_blocks() {
+        let code = "#!/bin/sh\n# Example\nprintf '%s\\n' '**literal**'\n| --- | --- |";
+        let html = format!(
+            "<p><strong>Before</strong></p><pre><code class=\"language-sh\">{code}</code></pre><p><em>After</em></p>"
+        );
+        let (_, plain, _) = convert_html(&html, None);
+
+        assert_eq!(plain, format!("Before\n\n\n{code}\n\n\nAfter"));
     }
 
     #[test]
@@ -1765,7 +1811,7 @@ mod tests {
     fn collapse_whitespace_skips_code_fences() {
         // Directly test that collapse_whitespace bypasses code block content
         let input = "text\n\n```js\nfunction foo() {\n  const x = 1;\n    if (true) {\n      return;\n    }\n}\n```\n\nmore text";
-        let output = collapse_whitespace(input);
+        let output = collapse_whitespace(split_code(input).0);
         assert!(
             output.contains("  const x = 1;"),
             "collapse_whitespace stripped 2-space indent: {output}"

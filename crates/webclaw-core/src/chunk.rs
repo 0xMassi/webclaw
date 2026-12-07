@@ -228,9 +228,7 @@ fn heading_path(blocks: &[Block<'_>], i: usize) -> Vec<usize> {
 }
 
 fn heading_text(text: &str) -> String {
-    crate::markdown::strip_markdown(text.trim_start_matches('#').trim())
-        .trim()
-        .to_string()
+    crate::markdown::strip_markdown(text).trim().to_string()
 }
 
 fn join(parts: &[Part]) -> String {
@@ -782,6 +780,12 @@ mod tests {
             chunks.iter().map(|c| c.index).collect::<Vec<_>>(),
             (0..chunks.len()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn chunk_heading_paths_keep_titles_that_start_with_fence_markers() {
+        let chunks = chunk("## ~~~ **Changelog**\n\nRelease notes.", 1000, 0);
+        assert_eq!(chunks[0].heading_path, ["~~~ Changelog"]);
     }
 
     #[test]

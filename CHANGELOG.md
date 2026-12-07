@@ -6,8 +6,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 ## [Unreleased]
 
 ### Fixed
+- **Binary files fail fast instead of downloading in full.** Scraping a URL that serves an installer, archive, image or other binary file used to download the whole file before rejecting it, which could take longer than the caller's timeout on large files. webclaw now stops as soon as the response is clearly an image, audio, video or font file, or its first kilobyte holds binary data, with "the target is a binary file (<type>), not a page or document". PDFs, Word, Excel and CSV files are still extracted as before.
 - **PDFs with a slightly off cross-reference offset open.** Some PDFs point their cross-reference table at the line break just before it. These failed with "invalid file trailer"; webclaw now corrects the offset and reads the text.
-
 ## [0.7.6] - 2026-12-02
 
 ### Added

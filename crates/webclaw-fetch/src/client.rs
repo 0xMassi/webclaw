@@ -146,16 +146,8 @@ fn extract_fetched(
             return Ok(result);
         }
     }
-    if is_binary_text(&fetched.html) {
-        let mime = fetched
-            .headers
-            .get("content-type")
-            .and_then(|ct| ct.to_str().ok())
-            .and_then(|ct| ct.split(';').next())
-            .unwrap_or("unknown type")
-            .trim()
-            .to_string();
-        return Err(FetchError::Binary(mime));
+    if !fetched.html.is_empty() {
+        reject_unextractable_binary(&fetched.headers, &fetched.url, fetched.html.as_bytes())?;
     }
     if let Some(json) = json_body(&fetched.headers, &fetched.html) {
         if options
@@ -192,10 +184,6 @@ fn skips_google_consent(url: &url::Url) -> bool {
         host.split('.')
             .any(|label| label == "google" || label == "youtube")
     })
-}
-
-fn is_binary_text(body: &str) -> bool {
-    body.bytes().take(1024).any(|b| b == 0)
 }
 
 fn is_plain_text(headers: &http::HeaderMap, body: &str) -> bool {
@@ -322,6 +310,7 @@ impl Response {
     async fn from_wreq(
         resp: wreq::Response,
         mut attempt: crate::transfer::Attempt,
+        text: bool,
     ) -> Result<Self, FetchError> {
         attempt.transfer.status = Some(resp.status().as_u16());
         if let Some(len) = resp.content_length()
@@ -342,6 +331,7 @@ impl Response {
         // compression bomb is aborted before it is fully buffered in memory.
         // No capacity hint on purpose — see `into_text` and the note below.
         let mut buf: Vec<u8> = Vec::new();
+        let mut sniffed = !text;
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| FetchError::BodyDecode(e.to_string()))?;
@@ -352,6 +342,13 @@ impl Response {
             check_body_ceiling(buf.len(), chunk.len())?;
             note_body_bytes(chunk.len());
             buf.extend_from_slice(&chunk);
+            if !sniffed && buf.len() >= SNIFF_BYTES {
+                sniffed = true;
+                reject_unextractable_binary(&headers, &url, &buf)?;
+            }
+        }
+        if !sniffed && !buf.is_empty() {
+            reject_unextractable_binary(&headers, &url, &buf)?;
         }
 
         attempt.transfer.complete = true;
@@ -755,7 +752,7 @@ impl FetchClient {
             }
             sent
         };
-        let response = self.send(client, url, &sent).await?;
+        let response = self.send(client, url, &sent, true).await?;
         response_to_result(response, start)
     }
 
@@ -882,6 +879,7 @@ impl FetchClient {
         client: &ObservedClient,
         url: &str,
         sent: &[(&str, String)],
+        text: bool,
     ) -> Result<Response, FetchError> {
         let Some(archive) = &self.archive else {
             let mut req = client.get(url);
@@ -889,7 +887,7 @@ impl FetchClient {
                 req = req.header(*k, v.as_str());
             }
             let attempt = crate::transfer::Attempt::new(url, client.proxy.as_deref());
-            return Response::from_wreq(req.send().await?, attempt).await;
+            return Response::from_wreq(req.send().await?, attempt, text).await;
         };
         let mut headers = client.sends.clone().unwrap_or_default();
         for (name, value) in sent {
@@ -912,7 +910,7 @@ impl FetchClient {
                 req = req.redirect(crate::tls::stop_at_redirect(hops < max));
             }
             let resp = req.send().await?;
-            let response = Response::from_wreq(resp, attempt).await?;
+            let response = Response::from_wreq(resp, attempt, text).await?;
             (archive.0)(&crate::warc::Exchange {
                 url: &response.url,
                 request_headers: &headers,
@@ -980,7 +978,7 @@ impl FetchClient {
             }
             let attempt = crate::transfer::Attempt::new(url, client.proxy.as_deref());
             response_to_result(
-                Response::from_wreq(req.send().await?, attempt).await?,
+                Response::from_wreq(req.send().await?, attempt, true).await?,
                 start,
             )
         })
@@ -1005,7 +1003,7 @@ impl FetchClient {
             let parsed_url = crate::url_security::validate_public_http_url(url).await?;
             let url = parsed_url.as_str();
             let client = self.pick_client(url);
-            let response = self.send(client, url, &[]).await?;
+            let response = self.send(client, url, &[], false).await?;
             Ok((response.status(), response.into_body()))
         })
         .await
@@ -1477,6 +1475,52 @@ fn is_retryable_error(err: &FetchError) -> bool {
     matches!(err, FetchError::Request(_) | FetchError::BodyDecode(_))
 }
 
+const SNIFF_BYTES: usize = 1024;
+
+fn reject_unextractable_binary(
+    headers: &http::HeaderMap,
+    url: &str,
+    head: &[u8],
+) -> Result<(), FetchError> {
+    if !is_unextractable_binary(headers, url, head) {
+        return Ok(());
+    }
+    let mime = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|ct| ct.split(';').next())
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or("unknown type");
+    Err(FetchError::Binary(mime.to_string()))
+}
+
+fn is_unextractable_binary(headers: &http::HeaderMap, url: &str, head: &[u8]) -> bool {
+    if is_pdf_content_type(headers)
+        || head.starts_with(b"%PDF-")
+        || crate::document::is_document_content_type(headers, url).is_some()
+    {
+        return false;
+    }
+    let mime = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|ct| ct.split(';').next())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime.starts_with("text/") || ["html", "xml", "json"].iter().any(|t| mime.ends_with(t)) {
+        return false;
+    }
+    if ["image/", "audio/", "video/", "font/"]
+        .iter()
+        .any(|p| mime.starts_with(p))
+    {
+        return true;
+    }
+    head.iter().take(SNIFF_BYTES).any(|&b| b == 0)
+}
+
 fn is_pdf_content_type(headers: &http::HeaderMap) -> bool {
     headers
         .get("content-type")
@@ -1694,6 +1738,95 @@ mod tests {
             matches!(&err, FetchError::Binary(mime) if mime == "application/octet-stream"),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn unextractable_binary_is_detected_from_the_first_bytes() {
+        let typed = |ct: &str| {
+            let mut h = http::HeaderMap::new();
+            h.insert("content-type", ct.parse().unwrap());
+            h
+        };
+        let mut exe = b"MZ\x90\x00\x03\x00\x00\x00".to_vec();
+        exe.resize(1024, 0);
+        let octet = typed("application/octet-stream");
+        assert!(is_unextractable_binary(
+            &octet,
+            "https://example.com/setup.exe",
+            &exe
+        ));
+        assert!(is_unextractable_binary(
+            &typed("image/png"),
+            "https://example.com/a",
+            &exe
+        ));
+        assert!(is_unextractable_binary(
+            &http::HeaderMap::new(),
+            "https://example.com/a",
+            &exe
+        ));
+        assert!(!is_unextractable_binary(
+            &octet,
+            "https://example.com/r",
+            b"%PDF-1.7\x00\x00"
+        ));
+        assert!(!is_unextractable_binary(
+            &octet,
+            "https://example.com/r.xlsx",
+            &exe
+        ));
+        assert!(!is_unextractable_binary(
+            &typed("text/html"),
+            "https://example.com/",
+            &exe
+        ));
+        assert!(!is_unextractable_binary(
+            &octet,
+            "https://example.com/",
+            b"<html><body>hi</body></html>"
+        ));
+        assert!(!is_retryable_error(&FetchError::Binary(
+            "application/octet-stream".into()
+        )));
+    }
+
+    #[test]
+    fn office_formats_without_an_extractor_are_not_exempt_as_xml() {
+        let mut h = http::HeaderMap::new();
+        h.insert(
+            "content-type",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                .parse()
+                .unwrap(),
+        );
+        let mut pptx = b"PK\x03\x04\x14\x00\x06\x00".to_vec();
+        pptx.resize(1024, 0);
+        assert!(is_unextractable_binary(
+            &h,
+            "https://example.com/deck",
+            &pptx
+        ));
+    }
+
+    #[test]
+    fn declared_media_types_are_binary_without_a_nul_byte() {
+        let typed = |ct: &str| {
+            let mut h = http::HeaderMap::new();
+            h.insert("content-type", ct.parse().unwrap());
+            h
+        };
+        let head = [0xFFu8; 1024];
+        for ct in ["image/jpeg", "video/mp4", "audio/mpeg", "font/woff2"] {
+            assert!(
+                is_unextractable_binary(&typed(ct), "https://example.com/a", &head),
+                "{ct}"
+            );
+        }
+        assert!(!is_unextractable_binary(
+            &typed("image/svg+xml"),
+            "https://example.com/a.svg",
+            b"<svg xmlns='http://www.w3.org/2000/svg'></svg>"
+        ));
     }
 
     #[test]
@@ -2165,6 +2298,41 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires local TCP sockets"]
+    async fn binary_body_shorter_than_the_sniff_window_is_rejected() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            let body = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+        });
+        let url = format!("http://{addr}/icon");
+        let attempt = crate::transfer::Attempt::new(&url, None);
+        let response = wreq::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(&url)
+            .send()
+            .await
+            .unwrap();
+        assert!(matches!(
+            Response::from_wreq(response, attempt, true).await,
+            Err(FetchError::Binary(_))
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local TCP sockets"]
     async fn transfer_observer_counts_partial_body_when_stream_fails() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2194,7 +2362,7 @@ mod tests {
                 .send()
                 .await
                 .unwrap();
-            assert!(Response::from_wreq(response, attempt).await.is_err());
+            assert!(Response::from_wreq(response, attempt, true).await.is_err());
         })
         .await;
         server.await.unwrap();

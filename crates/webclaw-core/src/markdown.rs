@@ -51,7 +51,7 @@ pub fn convert(
     let (lines, _) = split_code(&md);
     let plain = strip_classified_markdown(&lines);
     let md = collapse_whitespace(lines);
-    let plain = collapse_whitespace(plain.lines().map(|line| (line, LineKind::Prose)));
+    let plain = collapse_whitespace(plain.iter().map(|(line, kind)| (line.as_str(), *kind)));
 
     (md, plain, assets)
 }
@@ -954,34 +954,53 @@ pub fn resolve_url(href: &str, base_url: Option<&Url>) -> String {
     href.to_string()
 }
 
-/// Collapses runs of blank prose lines and trims trailing whitespace.
+/// Collapses and trims prose whitespace while preserving code lines.
 fn collapse_whitespace<'a>(lines: impl IntoIterator<Item = (&'a str, LineKind)>) -> String {
     let mut result = String::new();
     let mut blank_lines = 0;
+    let mut content_end = 0;
 
     for (line, kind) in lines {
-        let trimmed = line.trim_end();
-        if matches!(kind, LineKind::Prose) && trimmed.is_empty() {
+        let line = if matches!(kind, LineKind::Code) {
+            line.lines().next().unwrap_or_default()
+        } else {
+            line.trim_end()
+        };
+        if matches!(kind, LineKind::Prose) && line.is_empty() {
+            if result.is_empty() {
+                continue;
+            }
             blank_lines += 1;
             if blank_lines <= 2 {
                 result.push('\n');
             }
         } else {
             blank_lines = 0;
-            result.push_str(trimmed);
+            let line = if result.is_empty() && !matches!(kind, LineKind::Code) {
+                line.trim_start()
+            } else {
+                line
+            };
+            result.push_str(line);
+            content_end = result.len();
             result.push('\n');
         }
     }
 
-    result.trim().to_string()
+    result.truncate(content_end);
+    result
 }
 
 /// Strips Markdown formatting from prose while retaining fenced code as text.
 pub(crate) fn strip_markdown(md: &str) -> String {
     strip_classified_markdown(&split_code(md).0)
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
-fn strip_classified_markdown(lines: &[(&str, LineKind)]) -> String {
+fn strip_classified_markdown(lines: &[(&str, LineKind)]) -> Vec<(String, LineKind)> {
     let mut plain = Vec::new();
     let mut prose = String::new();
     for (line, kind) in lines {
@@ -991,14 +1010,16 @@ fn strip_classified_markdown(lines: &[(&str, LineKind)]) -> String {
                 strip_prose(&prose, &mut plain);
                 prose.clear();
             }
-            LineKind::Code => plain.extend(line.lines().map(str::to_owned)),
+            LineKind::Code => {
+                plain.extend(line.lines().map(|line| (line.to_owned(), LineKind::Code)))
+            }
         }
     }
     strip_prose(&prose, &mut plain);
-    plain.join("\n")
+    plain
 }
 
-fn strip_prose(md: &str, lines: &mut Vec<String>) {
+fn strip_prose(md: &str, lines: &mut Vec<(String, LineKind)>) {
     use regex::Regex;
     use std::sync::LazyLock as Lazy;
 
@@ -1032,17 +1053,31 @@ fn strip_prose(md: &str, lines: &mut Vec<String>) {
         if trimmed.len() >= 2 && trimmed.starts_with('|') && trimmed.ends_with('|') {
             let inner = &trimmed[1..trimmed.len() - 1];
             let cells: Vec<&str> = inner.split('|').map(|c| c.trim()).collect();
-            lines.push(cells.join("\t"));
+            lines.push((cells.join("\t"), LineKind::Prose));
             continue;
         }
 
-        lines.push(line.to_string());
+        lines.push((line.to_owned(), LineKind::Prose));
     }
 }
 
 /// Removes matched inline code delimiters and their optional padding.
 fn strip_inline_code_delimiters(markdown: &str) -> String {
+    static PARAGRAPH_BREAK_RE: Lazy<regex::Regex> =
+        Lazy::new(|| regex::Regex::new(r"\r?\n(?:[ \t]*\r?\n)+").unwrap());
+
     let mut plain = String::with_capacity(markdown.len());
+    let mut start = 0;
+    for separator in PARAGRAPH_BREAK_RE.find_iter(markdown) {
+        strip_paragraph_code_delimiters(&markdown[start..separator.start()], &mut plain);
+        plain.push_str(separator.as_str());
+        start = separator.end();
+    }
+    strip_paragraph_code_delimiters(&markdown[start..], &mut plain);
+    plain
+}
+
+fn strip_paragraph_code_delimiters(markdown: &str, plain: &mut String) {
     let mut copied = 0;
     for (start, end) in code_span_ranges(markdown.as_bytes()) {
         let width = markdown.as_bytes()[start..end]
@@ -1059,7 +1094,6 @@ fn strip_inline_code_delimiters(markdown: &str) -> String {
         copied = end;
     }
     plain.push_str(&markdown[copied..]);
-    plain
 }
 
 #[cfg(test)]
@@ -1396,6 +1430,33 @@ mod tests {
         let (md, plain, _) = convert_html("<p>Use <code>café`</code> here.</p>", None);
         assert_eq!(md, "Use `` café` `` here.");
         assert_eq!(plain, "Use café` here.");
+    }
+
+    #[test]
+    fn plain_text_keeps_backticks_from_pairing_across_paragraphs() {
+        let html = "<p>Literal `</p><p>Use <code>name</code> here.</p>";
+        let (_, plain, _) = convert_html(html, None);
+        assert_eq!(plain, "Literal `\n\n\nUse name here.");
+    }
+
+    #[test]
+    fn plain_text_preserves_whitespace_inside_a_standalone_code_block() {
+        let code = "  first  \n\n\n\n\tlast\t";
+        let html = format!("<pre><code>{code}</code></pre>");
+        let (md, plain, _) = convert_html(&html, None);
+        assert_eq!(plain, code);
+        assert_eq!(strip_markdown(&md), code);
+        let result = crate::extract(&format!("<main>{html}</main>"), None).unwrap();
+        assert_eq!(result.content.plain_text, code);
+    }
+
+    #[test]
+    fn plain_text_respects_whitespace_only_paragraph_breaks_and_soft_line_breaks() {
+        let markdown = "Literal `\r\n \t\r\nUse `two\r\nlines` here.";
+        assert_eq!(
+            strip_markdown(markdown),
+            "Literal `\n \t\nUse two\nlines here."
+        );
     }
 
     #[test]

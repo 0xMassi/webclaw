@@ -69,6 +69,7 @@ pub fn to_citations_after(markdown: &str, page_url: Option<&str>, after: usize) 
 type Fence = (u8, usize);
 
 /// Identifies prose, fence delimiters, and code content.
+#[derive(Clone, Copy)]
 pub(crate) enum LineKind {
     /// Contains text outside a code fence.
     Prose,

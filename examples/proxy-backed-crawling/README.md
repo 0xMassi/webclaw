@@ -64,6 +64,26 @@ ColdProxy offers access across 195+ countries. Use the country-specific endpoint
 - **Residential IPv4 / IPv6** — suitable for region-specific testing, localized content validation, public data collection, market monitoring, and regional QA.
 - **Datacenter IPv6** — fastest and most cost-effective; best for high-volume crawling of tolerant endpoints.
 
+## Using Byteful
+
+[Byteful](https://byteful.com/?utm_source=github&utm_medium=github-sponsor&utm_campaign=webclaw_github_sponsorship) is a webclaw infrastructure partner, supplying residential, mobile, ISP, and datacenter proxies. Use code `WEBCLAW10` for 10% off residential proxies.
+
+Copy the host, port, and credentials from your Byteful dashboard, then pass a single endpoint as a URL or a pool in a file:
+
+```bash
+webclaw https://example.com \
+  --proxy "http://USERNAME:PASSWORD@HOST:PORT" \
+  --format markdown
+
+webclaw https://docs.example.com \
+  --crawl \
+  --depth 2 \
+  --proxy-file byteful.txt \
+  --format markdown
+```
+
+`byteful.txt` takes one `HOST:PORT:USERNAME:PASSWORD` entry per line. Residential and mobile proxies suit sites that block datacenter ranges; ISP and datacenter proxies are faster and cheaper for tolerant targets.
+
 ## Single Proxy
 
 ```bash

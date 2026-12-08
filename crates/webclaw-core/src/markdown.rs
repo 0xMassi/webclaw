@@ -448,11 +448,9 @@ fn write_children_to_md(
                     );
                 }
             }
-            Node::Text(text) => {
-                if !text.is_empty() {
-                    out.mark_sibling_boundary();
-                    out.push_str(text);
-                }
+            Node::Text(text) if !text.is_empty() => {
+                out.mark_sibling_boundary();
+                out.push_str(text);
             }
             _ => {}
         }
@@ -480,11 +478,9 @@ fn inline_text(
                     write_node_to_md(child_el, base_url, assets, 0, exclude, depth + 1, &mut raw);
                 }
             }
-            Node::Text(text) => {
-                if !text.is_empty() {
-                    raw.mark_sibling_boundary();
-                    raw.push_str(text);
-                }
+            Node::Text(text) if !text.is_empty() => {
+                raw.mark_sibling_boundary();
+                raw.push_str(text);
             }
             _ => {}
         }

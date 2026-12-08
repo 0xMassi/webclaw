@@ -887,6 +887,17 @@ Please remove secrets, cookies, private tokens, and customer data from logs befo
       </ul>
     </td>
   </tr>
+  <tr>
+    <td width="340" align="center">
+      <a href="https://niuproxy.com/?utm_source=webclaw&amp;utm_medium=webclaw&amp;ref=webclaw">
+        <img src="./assets/sponsors/niuproxy-banner.png" alt="NiuProxy" width="300" />
+      </a>
+    </td>
+    <td>
+      <p><a href="https://niuproxy.com/?utm_source=webclaw&amp;utm_medium=webclaw&amp;ref=webclaw"><strong>NiuProxy</strong></a>: Global proxy solutions across 190+ countries. Rotating Residential Proxy Plus from $0.20/GB (100TB) or $0.25/GB (10TB).</p>
+      <p>Use code <code>webclaw80</code> for 20% off all top-ups.</p>
+    </td>
+  </tr>
 </table>
 
 ---

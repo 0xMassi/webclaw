@@ -73,30 +73,30 @@ pub fn extract(html: &str, url: Option<&str>) -> Result<ExtractionResult, Extrac
 ///
 /// On `wasm32`, threads are unavailable (`std::thread::spawn` panics at
 /// runtime), so extraction runs inline on the caller's stack.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(windows)]
 pub fn extract_with_options(
     html: &str,
     url: Option<&str>,
     options: &ExtractionOptions,
 ) -> Result<ExtractionResult, ExtractError> {
     // The default main-thread stack on Windows is 1 MB, which can overflow
-    // on deeply nested pages.  Spawn a worker thread with 8 MB to be safe.
+    // on deeply nested pages. Use a scoped 8 MB worker thread that borrows
+    // `html` without cloning it.
     const STACK_SIZE: usize = 8 * 1024 * 1024; // 8 MB
 
-    let html = html.to_string();
-    let url = url.map(|u| u.to_string());
-    let options = options.clone();
-
-    std::thread::Builder::new()
-        .stack_size(STACK_SIZE)
-        .spawn(move || extract_with_options_inner(&html, url.as_deref(), &options))
-        .map_err(|_| ExtractError::NoContent)?
-        .join()
-        .unwrap_or(Err(ExtractError::NoContent))
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(STACK_SIZE)
+            .spawn_scoped(scope, || extract_with_options_inner(html, url, options))
+            .map_err(|_| ExtractError::NoContent)?
+            .join()
+            .unwrap_or(Err(ExtractError::NoContent))
+    })
 }
 
-/// WASM has no threads; run extraction directly on the caller's stack.
-#[cfg(target_arch = "wasm32")]
+/// Unix (8 MB default stack) and WASM (no threads) run extraction directly on
+/// the caller's stack with zero thread-spawn or clone overhead.
+#[cfg(not(windows))]
 pub fn extract_with_options(
     html: &str,
     url: Option<&str>,
@@ -255,6 +255,52 @@ fn extract_uncancelled(
                 content.markdown.push_str(&js_text);
                 meta.word_count = extractor::word_count(&content.markdown);
             }
+        }
+    }
+
+    // Minimal-page fallback: if extraction still yielded almost nothing (< 20 words)
+    // on an unscoped page (e.g. a static SPA shell whose only readable copy lives
+    // in <header> or <footer>), recover short visible prose paragraphs/headings
+    // from those containers so HTTP-only callers still get the page's visible copy
+    // while keeping word_count under the browser-render threshold.
+    if !scoped && !has_selectors && !extractor::has_main_content(&doc) && meta.word_count < 20 {
+        let mut recovered = Vec::new();
+        static MINIMAL_FALLBACK_SEL: std::sync::LazyLock<scraper::Selector> =
+            std::sync::LazyLock::new(|| {
+                scraper::Selector::parse("header h1, header p, footer p").unwrap()
+            });
+        for el in doc.select(&MINIMAL_FALLBACK_SEL) {
+            if noise::is_consent(el)
+                || el
+                    .ancestors()
+                    .filter_map(scraper::ElementRef::wrap)
+                    .any(noise::is_consent)
+            {
+                continue;
+            }
+            let text = el
+                .text()
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let wc = extractor::word_count(&text);
+            if (2..=40).contains(&wc)
+                && !content.markdown.contains(&text)
+                && !recovered.contains(&text)
+            {
+                recovered.push(text);
+            }
+            if recovered.len() >= 5 {
+                break;
+            }
+        }
+        if !recovered.is_empty() {
+            if !content.markdown.is_empty() {
+                content.markdown.push_str("\n\n");
+            }
+            content.markdown.push_str(&recovered.join("\n\n"));
+            meta.word_count = extractor::word_count(&content.markdown);
         }
     }
 

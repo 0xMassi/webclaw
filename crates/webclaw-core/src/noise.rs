@@ -111,6 +111,43 @@ const COOKIE_CONSENT_ID_PREFIXES: &[&str] = &[
     "seers-cmp",
 ];
 
+#[inline]
+fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+#[inline]
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let n = needle.len();
+    if n == 0 {
+        return true;
+    }
+    if haystack.len() < n {
+        return false;
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    hb.windows(n).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+#[inline]
+fn has_delimited_ignore_ascii_case(token: &str, needle: &str) -> bool {
+    let n = needle.len();
+    let tb = token.as_bytes();
+    let nb = needle.as_bytes();
+    if tb.len() < n {
+        return false;
+    }
+    for i in 0..=tb.len() - n {
+        if (i == 0 || matches!(tb[i - 1], b'-' | b'_')) && tb[i..i + n].eq_ignore_ascii_case(nb) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Check if an element is noise by tag, role, class, or id.
 ///
 /// Uses EXACT class token matching instead
@@ -133,17 +170,15 @@ pub fn is_noise(el: ElementRef<'_>) -> bool {
         if !text_exceeds(el, 499) {
             return true;
         }
-        if let Some(class) = el.value().attr("class") {
-            let cl = class.to_lowercase();
-            if cl.contains("login")
-                || cl.contains("search")
-                || cl.contains("subscribe")
-                || cl.contains("signup")
-                || cl.contains("newsletter")
-                || cl.contains("contact")
-            {
-                return true;
-            }
+        if let Some(class) = el.value().attr("class")
+            && (contains_ignore_ascii_case(class, "login")
+                || contains_ignore_ascii_case(class, "search")
+                || contains_ignore_ascii_case(class, "subscribe")
+                || contains_ignore_ascii_case(class, "signup")
+                || contains_ignore_ascii_case(class, "newsletter")
+                || contains_ignore_ascii_case(class, "contact"))
+        {
+            return true;
         }
         return false;
     }
@@ -157,8 +192,7 @@ pub fn is_noise(el: ElementRef<'_>) -> bool {
     if let Some(class) = el.value().attr("class") {
         let mut class_matched = false;
         for token in class.split_whitespace() {
-            let lower = token.to_lowercase();
-            if lower == "header"
+            if token.eq_ignore_ascii_case("header")
                 && tag == "a"
                 && el
                     .value()
@@ -176,16 +210,21 @@ pub fn is_noise(el: ElementRef<'_>) -> bool {
             {
                 continue;
             }
-            if lower == "widget" && class.split_whitespace().any(|t| t == "so-panel") {
+            if token.eq_ignore_ascii_case("widget")
+                && class.split_whitespace().any(|t| t == "so-panel")
+            {
                 continue;
             }
-            if NOISE_CLASSES.contains(&lower.as_str()) {
+            if NOISE_CLASSES
+                .iter()
+                .any(|nc| token.eq_ignore_ascii_case(nc))
+            {
                 class_matched = true;
                 break;
             }
-            if lower.starts_with("footer")
-                || lower.starts_with("header-")
-                || lower.starts_with("nav-")
+            if starts_with_ignore_ascii_case(token, "footer")
+                || starts_with_ignore_ascii_case(token, "header-")
+                || starts_with_ignore_ascii_case(token, "nav-")
             {
                 class_matched = true;
                 break;
@@ -200,35 +239,30 @@ pub fn is_noise(el: ElementRef<'_>) -> bool {
         }
     }
 
-    if let Some(id) = el.value().attr("id") {
-        let id_lower = id.to_lowercase();
-        if NOISE_IDS.contains(&id_lower.as_str()) && !is_structural_id(&id_lower) {
-            return !(text_exceeds(el, 5000) || holds_main_landmark(el));
-        }
+    if let Some(id) = el.value().attr("id")
+        && NOISE_IDS.iter().any(|nid| id.eq_ignore_ascii_case(nid))
+        && !is_structural_id(id)
+    {
+        return !(text_exceeds(el, 5000) || holds_main_landmark(el));
     }
 
     is_consent(el)
 }
 
 pub(crate) fn is_consent(el: ElementRef<'_>) -> bool {
-    if let Some(id) = el.value().attr("id") {
-        let id_lower = id.to_lowercase();
-        if COOKIE_CONSENT_ID_PREFIXES
+    if let Some(id) = el.value().attr("id")
+        && COOKIE_CONSENT_ID_PREFIXES
             .iter()
-            .any(|prefix| id_lower.starts_with(prefix))
-        {
-            return true;
-        }
+            .any(|prefix| starts_with_ignore_ascii_case(id, prefix))
+    {
+        return true;
     }
 
     el.value().attr("class").is_some_and(|class| {
-        class.to_lowercase().split_ascii_whitespace().any(|token| {
-            COOKIE_CONSENT_ID_PREFIXES.iter().any(|prefix| {
-                *prefix != "cmp-"
-                    && token
-                        .match_indices(prefix)
-                        .any(|(at, _)| at == 0 || matches!(token.as_bytes()[at - 1], b'-' | b'_'))
-            })
+        class.split_ascii_whitespace().any(|token| {
+            COOKIE_CONSENT_ID_PREFIXES
+                .iter()
+                .any(|prefix| *prefix != "cmp-" && has_delimited_ignore_ascii_case(token, prefix))
         })
     })
 }
@@ -402,7 +436,7 @@ pub(crate) fn cache_scope() -> CacheScope {
     CacheScope(CACHE.with(|cache| cache.replace(Some(NoiseCache::default()))))
 }
 
-fn cached_is_noise(el: ElementRef<'_>) -> bool {
+pub(crate) fn cached_is_noise(el: ElementRef<'_>) -> bool {
     if let Some(known) = CACHE.with(|cache| cache.borrow().as_ref()?.noise.get(&el.id()).copied()) {
         return known;
     }
@@ -420,7 +454,9 @@ fn cached_is_noise(el: ElementRef<'_>) -> bool {
 fn is_structural_id(id: &str) -> bool {
     const STRUCTURAL_SUFFIXES: &[&str] =
         &["portal", "root", "container", "wrapper", "mount", "app"];
-    STRUCTURAL_SUFFIXES.iter().any(|s| id.contains(s))
+    STRUCTURAL_SUFFIXES
+        .iter()
+        .any(|s| contains_ignore_ascii_case(id, s))
 }
 
 // ---------------------------------------------------------------------------

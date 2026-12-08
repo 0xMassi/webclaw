@@ -878,7 +878,7 @@ fn find_best_node(doc: &Html) -> Option<ElementRef<'_>> {
         if crate::cancel::requested() {
             return None;
         }
-        if noise::is_noise(candidate) || noise::is_noise_descendant(candidate) {
+        if noise::cached_is_noise(candidate) || noise::is_noise_descendant(candidate) {
             continue;
         }
 
@@ -997,9 +997,44 @@ fn score_node(el: ElementRef<'_>, stats: &HashMap<NodeId, SubtreeStats>) -> f64 
     score
 }
 
+#[inline]
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x309F // Hiragana
+            | 0x30A0..=0x30FF // Katakana
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xAC00..=0xD7AF // Hangul Syllables
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+    )
+}
+
 /// Count words in text (for word_count metadata).
+///
+/// Whitespace-separated Latin/alphabetic tokens count as one word each, while
+/// CJK/Kana/Hangul characters (which are written without spaces) each count as
+/// one word so non-English pages do not undercount.
 pub fn word_count(text: &str) -> usize {
-    text.split_whitespace().count()
+    let mut count = 0;
+    for token in text.split_whitespace() {
+        let mut in_non_cjk = false;
+        for ch in token.chars() {
+            if is_cjk_char(ch) {
+                if in_non_cjk {
+                    count += 1;
+                    in_non_cjk = false;
+                }
+                count += 1;
+            } else {
+                in_non_cjk = true;
+            }
+        }
+        if in_non_cjk {
+            count += 1;
+        }
+    }
+    count
 }
 
 #[cfg(test)]

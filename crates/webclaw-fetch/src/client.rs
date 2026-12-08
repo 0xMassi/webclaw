@@ -441,6 +441,7 @@ pub struct FetchClient {
     cache: Option<crate::cache::ResponseCache>,
     archive: Option<crate::warc::Archive>,
     redirects: Option<u32>,
+    has_referer: bool,
     #[cfg(feature = "browser")]
     render: Option<crate::render::RenderConfig>,
     #[cfg(feature = "browser")]
@@ -601,6 +602,10 @@ impl FetchClient {
             archive: config.archive.clone(),
             redirects: (config.follow_redirects && config.archive.is_some())
                 .then_some(config.max_redirects),
+            has_referer: config
+                .headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("referer")),
             #[cfg(feature = "browser")]
             render: config.render.clone(),
             #[cfg(feature = "browser")]
@@ -662,6 +667,34 @@ impl FetchClient {
         }
         self.within_budget(Instant::now(), url, async {
             let resp = self.fetch_with_headers(url, extra).await?;
+            // Some publishers/WAFs (e.g. ft.com) return 403 to direct navigations
+            // without a search-engine Referer, while serving the page when a user
+            // arrives from Google. Retry once with a cross-site Referer only when
+            // the caller did not supply one and the 403 is not an anti-bot challenge.
+            let resp = if resp.status == 403
+                && !is_challenge_html(&resp.html)
+                && !crate::cloud::is_bot_protected(&resp.html, &resp.headers)
+                && !self.has_referer
+                && !extra.iter().any(|(k, _)| k.eq_ignore_ascii_case("referer"))
+            {
+                let mut with_referer: Vec<(&str, &str)> = extra
+                    .iter()
+                    .copied()
+                    .filter(|(k, _)| !k.eq_ignore_ascii_case("sec-fetch-site"))
+                    .collect();
+                with_referer.push(("referer", "https://www.google.com/"));
+                with_referer.push(("sec-fetch-site", "cross-site"));
+                debug!(
+                    url,
+                    "HTTP 403 without Referer, retrying with search referer"
+                );
+                match self.fetch_with_headers(url, &with_referer).await {
+                    Ok(next) if next.status < 400 => next,
+                    _ => resp,
+                }
+            } else {
+                resp
+            };
             let resp = match meta_refresh(&resp.html, &resp.url).filter(|_| resp.status < 400) {
                 Some((delay, target)) => {
                     debug!(url, %target, "following a meta refresh");

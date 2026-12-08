@@ -11,13 +11,72 @@
 //! multicast and broadcast addresses and the cloud metadata addresses
 //! stay blocked whatever it lists.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use tokio::net::lookup_host;
 use url::{Host, Url};
 
 use crate::error::FetchError;
+
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const DNS_CACHE_MAX_ENTRIES: usize = 512;
+
+type DnsCache = Mutex<HashMap<String, (Instant, Vec<IpAddr>)>>;
+
+fn dns_cache() -> &'static DnsCache {
+    static CACHE: OnceLock<DnsCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Resolve a hostname and reject any private/internal destination.
+///
+/// Results are cached for [`DNS_CACHE_TTL`] so `validate_public_http_url` and
+/// `wreq`'s `PublicDnsResolver` share a single DNS lookup per host instead of
+/// resolving twice on every request. Blocked or failed lookups are never cached.
+pub(crate) async fn resolve_public_ips(host: &str) -> Result<Vec<IpAddr>, FetchError> {
+    let key = host.to_ascii_lowercase();
+    let now = Instant::now();
+    if let Ok(cache) = dns_cache().lock()
+        && let Some((inserted_at, ips)) = cache.get(&key)
+        && now.duration_since(*inserted_at) < DNS_CACHE_TTL
+        && ips.iter().all(|ip| !is_blocked_ip(*ip))
+    {
+        return Ok(ips.clone());
+    }
+
+    let addrs = lookup_host((host, 0))
+        .await
+        .map_err(|e| FetchError::InvalidUrl(format!("failed to resolve host: {e}")))?;
+
+    let mut public = Vec::new();
+    for addr in addrs {
+        let ip = addr.ip();
+        reject_blocked_ip(ip)?;
+        if !public.contains(&ip) {
+            public.push(ip);
+        }
+    }
+    if public.is_empty() {
+        return Err(FetchError::InvalidUrl(
+            "host did not resolve to any addresses".into(),
+        ));
+    }
+
+    if let Ok(mut cache) = dns_cache().lock() {
+        if cache.len() >= DNS_CACHE_MAX_ENTRIES {
+            cache.retain(|_, (ts, _)| now.duration_since(*ts) < DNS_CACHE_TTL);
+            if cache.len() >= DNS_CACHE_MAX_ENTRIES {
+                cache.clear();
+            }
+        }
+        cache.insert(key, (now, public.clone()));
+    }
+
+    Ok(public)
+}
 
 /// Parse a caller-provided URL and require an HTTP(S) host.
 pub fn validate_http_url(raw: &str) -> Result<Url, FetchError> {
@@ -60,23 +119,9 @@ async fn validate_url_host_is_public(url: &Url) -> Result<(), FetchError> {
         Some(Host::Ipv4(ip)) => reject_blocked_ip(IpAddr::V4(ip)),
         Some(Host::Ipv6(ip)) => reject_blocked_ip(IpAddr::V6(ip)),
         Some(Host::Domain(host)) => {
-            let port = url
-                .port_or_known_default()
+            url.port_or_known_default()
                 .ok_or_else(|| FetchError::InvalidUrl("URL must include a known port".into()))?;
-            let addrs = lookup_host((host, port))
-                .await
-                .map_err(|e| FetchError::InvalidUrl(format!("failed to resolve host: {e}")))?;
-
-            let mut resolved = false;
-            for addr in addrs {
-                resolved = true;
-                reject_blocked_ip(addr.ip())?;
-            }
-            if !resolved {
-                return Err(FetchError::InvalidUrl(
-                    "host did not resolve to any addresses".into(),
-                ));
-            }
+            resolve_public_ips(host).await?;
             Ok(())
         }
         None => Err(FetchError::InvalidUrl("URL must include a host".into())),

@@ -46,7 +46,9 @@ pub fn convert(
 
     let md = {
         let _noise = noise::cache_scope();
-        node_to_md(element, base_url, &mut assets, 0, exclude, 0)
+        let mut buf = MdBuf::with_capacity(4096);
+        write_node_to_md(element, base_url, &mut assets, 0, exclude, 0, &mut buf);
+        buf.into_string()
     };
     let (lines, _) = split_code(&md);
     let plain = strip_classified_markdown(&lines);
@@ -54,6 +56,75 @@ pub fn convert(
     let plain = collapse_whitespace(plain.iter().map(|(line, kind)| (line.as_str(), *kind)));
 
     (md, plain, assets)
+}
+
+/// Single-buffer markdown writer that preserves sibling whitespace-separation
+/// semantics without allocating a new `String` at every DOM node.
+struct MdBuf {
+    buf: String,
+    sep_pending: bool,
+}
+
+impl MdBuf {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: String::with_capacity(cap),
+            sep_pending: false,
+        }
+    }
+
+    #[inline]
+    fn mark_sibling_boundary(&mut self) {
+        if !self.buf.is_empty() {
+            self.sep_pending = true;
+        }
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        if self.sep_pending {
+            if needs_separator(&self.buf, s) {
+                self.buf.push(' ');
+            }
+            self.sep_pending = false;
+        }
+        self.buf.push_str(s);
+    }
+
+    #[inline]
+    fn push(&mut self, ch: char) {
+        let mut tmp = [0u8; 4];
+        self.push_str(ch.encode_utf8(&mut tmp));
+    }
+
+    #[inline]
+    fn push_wrapped(&mut self, open: &str, inner: &str, close: &str) {
+        if self.sep_pending {
+            let need = if matches!(self.buf.chars().next_back(), Some('`' | ')'))
+                && open.bytes().all(|b| matches!(b, b'*' | b'_'))
+                && starts_with_inline_code_suffix(inner)
+            {
+                false
+            } else {
+                needs_separator(&self.buf, open)
+            };
+            if need {
+                self.buf.push(' ');
+            }
+            self.sep_pending = false;
+        }
+        self.buf.push_str(open);
+        self.buf.push_str(inner);
+        self.buf.push_str(close);
+    }
+
+    #[inline]
+    fn into_string(self) -> String {
+        self.buf
+    }
 }
 
 /// Recursive descent through the DOM, emitting markdown for each node.
@@ -65,56 +136,67 @@ fn node_to_md(
     exclude: &HashSet<NodeId>,
     depth: usize,
 ) -> String {
+    let mut buf = MdBuf::with_capacity(64);
+    write_node_to_md(
+        element, base_url, assets, list_depth, exclude, depth, &mut buf,
+    );
+    buf.into_string()
+}
+
+fn write_node_to_md(
+    element: ElementRef<'_>,
+    base_url: Option<&Url>,
+    assets: &mut ConvertedAssets,
+    list_depth: usize,
+    exclude: &HashSet<NodeId>,
+    depth: usize,
+    out: &mut MdBuf,
+) {
     if crate::cancel::requested() || exclude.contains(&element.id()) {
-        return String::new();
+        return;
     }
 
     // Guard against deeply nested DOM trees (e.g., Express.co.uk live blogs).
     if depth > MAX_DOM_DEPTH {
-        return collect_text_excluding(element, exclude);
+        out.push_str(&collect_text_excluding(element, exclude));
+        return;
     }
 
-    if noise::is_noise(element) || noise::is_noise_descendant(element) {
+    let is_noise =
+        noise::cached_is_noise(element) || (depth == 0 && noise::is_noise_descendant(element));
+    if is_noise {
         // Still collect images and links from noise elements — they're useful
         // metadata even though we don't include the noise text in markdown.
         // We strip noise text but preserve link/image references as metadata.
         collect_assets_from_noise(element, base_url, assets);
-        return String::new();
+        return;
     }
 
     let tag = element.value().name();
     match tag {
         // Headings
-        "h1" => format!(
-            "\n\n# {}\n\n",
-            inline_text(element, base_url, assets, exclude, depth)
-        ),
-        "h2" => format!(
-            "\n\n## {}\n\n",
-            inline_text(element, base_url, assets, exclude, depth)
-        ),
-        "h3" => format!(
-            "\n\n### {}\n\n",
-            inline_text(element, base_url, assets, exclude, depth)
-        ),
-        "h4" => format!(
-            "\n\n#### {}\n\n",
-            inline_text(element, base_url, assets, exclude, depth)
-        ),
-        "h5" => format!(
-            "\n\n##### {}\n\n",
-            inline_text(element, base_url, assets, exclude, depth)
-        ),
-        "h6" => format!(
-            "\n\n###### {}\n\n",
-            inline_text(element, base_url, assets, exclude, depth)
-        ),
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            let prefix = match tag {
+                "h1" => "\n\n# ",
+                "h2" => "\n\n## ",
+                "h3" => "\n\n### ",
+                "h4" => "\n\n#### ",
+                "h5" => "\n\n##### ",
+                _ => "\n\n###### ",
+            };
+            let text = inline_text(element, base_url, assets, exclude, depth);
+            out.push_str(prefix);
+            out.push_str(&text);
+            out.push_str("\n\n");
+        }
 
         // Paragraph
-        "p" => format!(
-            "\n\n{}\n\n",
-            inline_text(element, base_url, assets, exclude, depth)
-        ),
+        "p" => {
+            let text = inline_text(element, base_url, assets, exclude, depth);
+            out.push_str("\n\n");
+            out.push_str(&text);
+            out.push_str("\n\n");
+        }
 
         // Links
         "a" => {
@@ -130,11 +212,13 @@ fn node_to_md(
                     text: text.clone(),
                     href: href.clone(),
                 });
-                format!("[{text}]({href})")
+                out.push('[');
+                out.push_str(&text);
+                out.push_str("](");
+                out.push_str(&href);
+                out.push(')');
             } else if !text.is_empty() {
-                text
-            } else {
-                String::new()
+                out.push_str(&text);
             }
         }
 
@@ -177,9 +261,11 @@ fn node_to_md(
                     alt: alt.clone(),
                     src: src.clone(),
                 });
-                format!("![{alt}]({src})")
-            } else {
-                String::new()
+                out.push_str("![");
+                out.push_str(&alt);
+                out.push_str("](");
+                out.push_str(&src);
+                out.push(')');
             }
         }
 
@@ -187,13 +273,13 @@ fn node_to_md(
         // in <b>), treat as a container instead of inline bold.
         "strong" | "b" => {
             if cell_has_block_content(element) {
-                children_to_md(element, base_url, assets, list_depth, exclude, depth)
+                write_children_to_md(element, base_url, assets, list_depth, exclude, depth, out);
             } else {
                 let inner = inline_text(element, base_url, assets, exclude, depth);
                 if inner.trim().is_empty() {
-                    inner
+                    out.push_str(&inner);
                 } else {
-                    format!("**{inner}**")
+                    out.push_wrapped("**", &inner, "**");
                 }
             }
         }
@@ -201,13 +287,13 @@ fn node_to_md(
         // Italic — same block-content check as bold.
         "em" | "i" => {
             if cell_has_block_content(element) {
-                children_to_md(element, base_url, assets, list_depth, exclude, depth)
+                write_children_to_md(element, base_url, assets, list_depth, exclude, depth, out);
             } else {
                 let inner = inline_text(element, base_url, assets, exclude, depth);
                 if inner.trim().is_empty() {
-                    inner
+                    out.push_str(&inner);
                 } else {
-                    format!("*{inner}*")
+                    out.push_wrapped("*", &inner, "*");
                 }
             }
         }
@@ -217,9 +303,9 @@ fn node_to_md(
             // If parent is <pre>, this is handled by the "pre" arm
             if is_inside_pre(element) {
                 // Just return raw text — the pre handler wraps it
-                collect_text(element)
+                out.push_str(&collect_text(element));
             } else {
-                format_inline_code(&collect_text(element))
+                out.push_str(&format_inline_code(&collect_text(element)));
             }
         }
 
@@ -254,53 +340,67 @@ fn node_to_md(
             });
 
             let fence_lang = lang.as_deref().unwrap_or("");
-            format!("\n\n```{fence_lang}\n{code}\n```\n\n")
+            out.push_str("\n\n```");
+            out.push_str(fence_lang);
+            out.push('\n');
+            out.push_str(&code);
+            out.push_str("\n```\n\n");
         }
 
         // Blockquote
         "blockquote" => {
             let inner = children_to_md(element, base_url, assets, list_depth, exclude, depth);
-            let quoted = inner
-                .trim()
-                .lines()
-                .map(|line| format!("> {line}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            format!("\n\n{quoted}\n\n")
+            out.push_str("\n\n");
+            for (i, line) in inner.trim().lines().enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                }
+                out.push_str("> ");
+                out.push_str(line);
+            }
+            out.push_str("\n\n");
         }
 
         // Unordered list
         "ul" => {
             let items = list_items(element, base_url, assets, list_depth, false, exclude, depth);
-            format!("\n\n{items}\n\n")
+            out.push_str("\n\n");
+            out.push_str(&items);
+            out.push_str("\n\n");
         }
 
         // Ordered list
         "ol" => {
             let items = list_items(element, base_url, assets, list_depth, true, exclude, depth);
-            format!("\n\n{items}\n\n")
+            out.push_str("\n\n");
+            out.push_str(&items);
+            out.push_str("\n\n");
         }
 
         // List item — handled by ul/ol parent, but if encountered standalone:
         "li" => {
             let text = inline_text(element, base_url, assets, exclude, depth);
-            format!("- {text}\n")
+            out.push_str("- ");
+            out.push_str(&text);
+            out.push('\n');
         }
 
         // Horizontal rule
-        "hr" => "\n\n---\n\n".to_string(),
+        "hr" => out.push_str("\n\n---\n\n"),
 
         // Line break
-        "br" => "\n".to_string(),
+        "br" => out.push('\n'),
 
         // Table
-        "table" => format!(
-            "\n\n{}\n\n",
-            table_to_md(element, base_url, assets, exclude, depth)
-        ),
+        "table" => {
+            let tbl = table_to_md(element, base_url, assets, exclude, depth);
+            out.push_str("\n\n");
+            out.push_str(&tbl);
+            out.push_str("\n\n");
+        }
 
-        // Divs and other containers — just recurse
-        _ => children_to_md(element, base_url, assets, list_depth, exclude, depth),
+        // Divs and other containers — just recurse into the same buffer
+        _ => write_children_to_md(element, base_url, assets, list_depth, exclude, depth, out),
     }
 }
 
@@ -313,32 +413,50 @@ fn children_to_md(
     exclude: &HashSet<NodeId>,
     depth: usize,
 ) -> String {
-    let mut out = String::new();
+    let mut buf = MdBuf::with_capacity(64);
+    write_children_to_md(
+        element, base_url, assets, list_depth, exclude, depth, &mut buf,
+    );
+    buf.into_string()
+}
+
+fn write_children_to_md(
+    element: ElementRef<'_>,
+    base_url: Option<&Url>,
+    assets: &mut ConvertedAssets,
+    list_depth: usize,
+    exclude: &HashSet<NodeId>,
+    depth: usize,
+    out: &mut MdBuf,
+) {
     if crate::cancel::requested() {
-        return out;
+        return;
     }
     for child in element.children() {
         match child.value() {
             Node::Element(_) => {
                 if let Some(child_el) = ElementRef::wrap(child) {
-                    let chunk =
-                        node_to_md(child_el, base_url, assets, list_depth, exclude, depth + 1);
-                    if !chunk.is_empty() && !out.is_empty() && needs_separator(&out, &chunk) {
-                        out.push(' ');
-                    }
-                    out.push_str(&chunk);
+                    out.mark_sibling_boundary();
+                    write_node_to_md(
+                        child_el,
+                        base_url,
+                        assets,
+                        list_depth,
+                        exclude,
+                        depth + 1,
+                        out,
+                    );
                 }
             }
             Node::Text(text) => {
-                if !text.is_empty() && !out.is_empty() && needs_separator(&out, text) {
-                    out.push(' ');
+                if !text.is_empty() {
+                    out.mark_sibling_boundary();
+                    out.push_str(text);
                 }
-                out.push_str(text);
             }
             _ => {}
         }
     }
-    out
 }
 
 /// Collect inline text — walks children, converting inline elements to markdown.
@@ -350,32 +468,37 @@ fn inline_text(
     exclude: &HashSet<NodeId>,
     depth: usize,
 ) -> String {
-    let mut out = String::new();
+    let mut raw = MdBuf::with_capacity(64);
     if crate::cancel::requested() {
-        return out;
+        return String::new();
     }
     for child in element.children() {
         match child.value() {
             Node::Element(_) => {
                 if let Some(child_el) = ElementRef::wrap(child) {
-                    let chunk = node_to_md(child_el, base_url, assets, 0, exclude, depth + 1);
-                    if !chunk.is_empty() && !out.is_empty() && needs_separator(&out, &chunk) {
-                        out.push(' ');
-                    }
-                    out.push_str(&chunk);
+                    raw.mark_sibling_boundary();
+                    write_node_to_md(child_el, base_url, assets, 0, exclude, depth + 1, &mut raw);
                 }
             }
             Node::Text(text) => {
-                if !text.is_empty() && !out.is_empty() && needs_separator(&out, text) {
-                    out.push(' ');
+                if !text.is_empty() {
+                    raw.mark_sibling_boundary();
+                    raw.push_str(text);
                 }
-                out.push_str(text);
             }
             _ => {}
         }
     }
-    // Collapse internal whitespace for inline content
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    let raw = raw.into_string();
+    // Collapse internal whitespace for inline content without intermediate Vec
+    let mut collapsed = String::with_capacity(raw.len());
+    for (i, word) in raw.split_whitespace().enumerate() {
+        if i > 0 {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(word);
+    }
+    collapsed
 }
 
 /// Check whether a space is needed between two adjacent chunks of output.

@@ -21,7 +21,7 @@ use url::{Host, Url};
 
 use crate::error::FetchError;
 
-const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const DNS_CACHE_TTL: Duration = Duration::from_secs(5);
 const DNS_CACHE_MAX_ENTRIES: usize = 512;
 
 type DnsCache = Mutex<HashMap<String, (Instant, Vec<IpAddr>)>>;
@@ -33,9 +33,10 @@ fn dns_cache() -> &'static DnsCache {
 
 /// Resolve a hostname and reject any private/internal destination.
 ///
-/// Results are cached for [`DNS_CACHE_TTL`] so `validate_public_http_url` and
-/// `wreq`'s `PublicDnsResolver` share a single DNS lookup per host instead of
-/// resolving twice on every request. Blocked or failed lookups are never cached.
+/// Results are cached for [`DNS_CACHE_TTL`] (5s) so `validate_public_http_url`
+/// and `wreq`'s `PublicDnsResolver` share a single DNS lookup per request
+/// without introducing a long DNS-rebinding window. Blocked or failed lookups
+/// are never cached.
 pub(crate) async fn resolve_public_ips(host: &str) -> Result<Vec<IpAddr>, FetchError> {
     let key = host.to_ascii_lowercase();
     let now = Instant::now();
@@ -51,9 +52,14 @@ pub(crate) async fn resolve_public_ips(host: &str) -> Result<Vec<IpAddr>, FetchE
         .await
         .map_err(|e| FetchError::InvalidUrl(format!("failed to resolve host: {e}")))?;
 
+    let public = filter_public_ips(addrs.map(|a| a.ip()))?;
+    cache_insert_ips(key, now, public.clone());
+    Ok(public)
+}
+
+fn filter_public_ips(ips: impl IntoIterator<Item = IpAddr>) -> Result<Vec<IpAddr>, FetchError> {
     let mut public = Vec::new();
-    for addr in addrs {
-        let ip = addr.ip();
+    for ip in ips {
         reject_blocked_ip(ip)?;
         if !public.contains(&ip) {
             public.push(ip);
@@ -64,7 +70,10 @@ pub(crate) async fn resolve_public_ips(host: &str) -> Result<Vec<IpAddr>, FetchE
             "host did not resolve to any addresses".into(),
         ));
     }
+    Ok(public)
+}
 
+fn cache_insert_ips(key: String, now: Instant, ips: Vec<IpAddr>) {
     if let Ok(mut cache) = dns_cache().lock() {
         if cache.len() >= DNS_CACHE_MAX_ENTRIES {
             cache.retain(|_, (ts, _)| now.duration_since(*ts) < DNS_CACHE_TTL);
@@ -72,10 +81,8 @@ pub(crate) async fn resolve_public_ips(host: &str) -> Result<Vec<IpAddr>, FetchE
                 cache.clear();
             }
         }
-        cache.insert(key, (now, public.clone()));
+        cache.insert(key, (now, ips));
     }
-
-    Ok(public)
 }
 
 /// Parse a caller-provided URL and require an HTTP(S) host.
@@ -447,5 +454,47 @@ mod tests {
     #[tokio::test]
     async fn blocks_localhost_domains_after_resolution() {
         assert!(validate_public_http_url("http://localhost/").await.is_err());
+    }
+
+    #[test]
+    fn filter_public_ips_rejects_mixed_and_empty_answers() {
+        let public = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        let private = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        assert!(super::filter_public_ips([]).is_err());
+        assert!(super::filter_public_ips([public, private]).is_err());
+        assert_eq!(
+            super::filter_public_ips([public, public]).unwrap(),
+            vec![public]
+        );
+    }
+
+    #[tokio::test]
+    async fn dns_cache_serves_fresh_hits_and_evicts_expired_or_overflowing_entries() {
+        use std::time::{Duration, Instant};
+
+        let public = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        let now = Instant::now();
+        let host = "dns-cache-unit-test.invalid";
+        super::cache_insert_ips(host.to_string(), now, vec![public]);
+        assert_eq!(super::resolve_public_ips(host).await.unwrap(), vec![public]);
+
+        // Expired entry is not served from cache (and .invalid fails fresh DNS lookup).
+        let expired = now
+            .checked_sub(super::DNS_CACHE_TTL + Duration::from_secs(1))
+            .unwrap();
+        super::cache_insert_ips(host.to_string(), expired, vec![public]);
+        assert!(super::resolve_public_ips(host).await.is_err());
+
+        // Capacity cleanup evicts expired entries before inserting new ones.
+        let mut guard = super::dns_cache().lock().unwrap();
+        guard.clear();
+        for i in 0..super::DNS_CACHE_MAX_ENTRIES {
+            guard.insert(format!("expired-{i}.invalid"), (expired, vec![public]));
+        }
+        drop(guard);
+        super::cache_insert_ips("fresh.invalid".to_string(), now, vec![public]);
+        let guard = super::dns_cache().lock().unwrap();
+        assert_eq!(guard.len(), 1);
+        assert!(guard.contains_key("fresh.invalid"));
     }
 }

@@ -47,7 +47,16 @@ pub fn convert(
     let md = {
         let _noise = noise::cache_scope();
         let mut buf = MdBuf::with_capacity(4096);
-        write_node_to_md(element, base_url, &mut assets, 0, exclude, 0, &mut buf);
+        write_node_to_md(
+            element,
+            base_url,
+            &mut assets,
+            0,
+            exclude,
+            0,
+            false,
+            &mut buf,
+        );
         buf.into_string()
     };
     let (lines, _) = split_code(&md);
@@ -138,11 +147,12 @@ fn node_to_md(
 ) -> String {
     let mut buf = MdBuf::with_capacity(64);
     write_node_to_md(
-        element, base_url, assets, list_depth, exclude, depth, &mut buf,
+        element, base_url, assets, list_depth, exclude, depth, false, &mut buf,
     );
     buf.into_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_node_to_md(
     element: ElementRef<'_>,
     base_url: Option<&Url>,
@@ -150,6 +160,7 @@ fn write_node_to_md(
     list_depth: usize,
     exclude: &HashSet<NodeId>,
     depth: usize,
+    ancestors_checked: bool,
     out: &mut MdBuf,
 ) {
     if crate::cancel::requested() || exclude.contains(&element.id()) {
@@ -162,8 +173,8 @@ fn write_node_to_md(
         return;
     }
 
-    let is_noise =
-        noise::cached_is_noise(element) || (depth == 0 && noise::is_noise_descendant(element));
+    let is_noise = noise::cached_is_noise(element)
+        || (!ancestors_checked && noise::is_noise_descendant(element));
     if is_noise {
         // Still collect images and links from noise elements — they're useful
         // metadata even though we don't include the noise text in markdown.
@@ -273,9 +284,11 @@ fn write_node_to_md(
         // in <b>), treat as a container instead of inline bold.
         "strong" | "b" => {
             if cell_has_block_content(element) {
-                write_children_to_md(element, base_url, assets, list_depth, exclude, depth, out);
+                write_children_to_md(
+                    element, base_url, assets, list_depth, exclude, depth, true, out,
+                );
             } else {
-                let inner = inline_text(element, base_url, assets, exclude, depth);
+                let inner = inline_text_checked(element, base_url, assets, exclude, depth, true);
                 if inner.trim().is_empty() {
                     out.push_str(&inner);
                 } else {
@@ -287,9 +300,11 @@ fn write_node_to_md(
         // Italic — same block-content check as bold.
         "em" | "i" => {
             if cell_has_block_content(element) {
-                write_children_to_md(element, base_url, assets, list_depth, exclude, depth, out);
+                write_children_to_md(
+                    element, base_url, assets, list_depth, exclude, depth, true, out,
+                );
             } else {
-                let inner = inline_text(element, base_url, assets, exclude, depth);
+                let inner = inline_text_checked(element, base_url, assets, exclude, depth, true);
                 if inner.trim().is_empty() {
                     out.push_str(&inner);
                 } else {
@@ -400,7 +415,9 @@ fn write_node_to_md(
         }
 
         // Divs and other containers — just recurse into the same buffer
-        _ => write_children_to_md(element, base_url, assets, list_depth, exclude, depth, out),
+        _ => write_children_to_md(
+            element, base_url, assets, list_depth, exclude, depth, true, out,
+        ),
     }
 }
 
@@ -415,11 +432,12 @@ fn children_to_md(
 ) -> String {
     let mut buf = MdBuf::with_capacity(64);
     write_children_to_md(
-        element, base_url, assets, list_depth, exclude, depth, &mut buf,
+        element, base_url, assets, list_depth, exclude, depth, false, &mut buf,
     );
     buf.into_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_children_to_md(
     element: ElementRef<'_>,
     base_url: Option<&Url>,
@@ -427,6 +445,7 @@ fn write_children_to_md(
     list_depth: usize,
     exclude: &HashSet<NodeId>,
     depth: usize,
+    ancestors_checked: bool,
     out: &mut MdBuf,
 ) {
     if crate::cancel::requested() {
@@ -444,6 +463,7 @@ fn write_children_to_md(
                         list_depth,
                         exclude,
                         depth + 1,
+                        ancestors_checked,
                         out,
                     );
                 }
@@ -466,6 +486,17 @@ fn inline_text(
     exclude: &HashSet<NodeId>,
     depth: usize,
 ) -> String {
+    inline_text_checked(element, base_url, assets, exclude, depth, false)
+}
+
+fn inline_text_checked(
+    element: ElementRef<'_>,
+    base_url: Option<&Url>,
+    assets: &mut ConvertedAssets,
+    exclude: &HashSet<NodeId>,
+    depth: usize,
+    ancestors_checked: bool,
+) -> String {
     let mut raw = MdBuf::with_capacity(64);
     if crate::cancel::requested() {
         return String::new();
@@ -475,7 +506,16 @@ fn inline_text(
             Node::Element(_) => {
                 if let Some(child_el) = ElementRef::wrap(child) {
                     raw.mark_sibling_boundary();
-                    write_node_to_md(child_el, base_url, assets, 0, exclude, depth + 1, &mut raw);
+                    write_node_to_md(
+                        child_el,
+                        base_url,
+                        assets,
+                        0,
+                        exclude,
+                        depth + 1,
+                        ancestors_checked,
+                        &mut raw,
+                    );
                 }
             }
             Node::Text(text) if !text.is_empty() => {

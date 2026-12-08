@@ -270,7 +270,12 @@ fn extract_uncancelled(
                 scraper::Selector::parse("header h1, header p, footer p").unwrap()
             });
         for el in doc.select(&MINIMAL_FALLBACK_SEL) {
-            if noise::is_consent(el) {
+            if noise::is_consent(el)
+                || el
+                    .ancestors()
+                    .filter_map(scraper::ElementRef::wrap)
+                    .any(noise::is_consent)
+            {
                 continue;
             }
             let text = el

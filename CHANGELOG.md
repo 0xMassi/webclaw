@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.7.7] - 2026-12-08
+
 ### Changed
 - **Updated default browser TLS profiles with browser-accurate header ordering.** `webclaw-fetch` now preserves browser header wire order across all profiles and updates the default Chrome, Firefox, and Safari profiles to current browser versions.
 - **SSRF DNS checks share a short-TTL validated IP cache.** `url_security::validate_public_http_url` and `wreq`'s `PublicDnsResolver` now share one SSRF-validated lookup per host instead of resolving DNS twice on every request.

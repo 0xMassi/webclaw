@@ -500,6 +500,17 @@ URL:
       </ul>
     </td>
   </tr>
+  <tr>
+    <td width="340" align="center">
+      <a href="https://niuproxy.com/?utm_source=webclaw&amp;utm_medium=webclaw&amp;ref=webclaw">
+        <img src="./assets/sponsors/niuproxy-banner.png" alt="NiuProxy" width="300" />
+      </a>
+    </td>
+    <td>
+      <p><a href="https://niuproxy.com/?utm_source=webclaw&amp;utm_medium=webclaw&amp;ref=webclaw"><strong>NiuProxy</strong></a>: 覆盖 190+ 国家和地区的全球代理解决方案。轮换住宅代理 Plus 低至 $0.20/GB（100TB）或 $0.25/GB（10TB）。</p>
+      <p>使用优惠码 <code>webclaw80</code>，所有充值享 20% 折扣。</p>
+    </td>
+  </tr>
 </table>
 
 ---

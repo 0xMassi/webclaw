@@ -503,7 +503,7 @@ URL:
   <tr>
     <td width="340" align="center">
       <a href="https://niuproxy.com/?utm_source=webclaw&amp;utm_medium=webclaw&amp;ref=webclaw">
-        <img src="./assets/sponsors/niuproxy-banner.png" alt="NiuProxy" width="300" />
+        <img src="./assets/sponsors/niuproxy-banner-20261209.png" alt="NiuProxy" width="300" />
       </a>
     </td>
     <td>

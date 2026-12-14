@@ -45,6 +45,12 @@ pub trait Fetcher: Send + Sync {
     /// Extractors branch on response status and body shape.
     async fn fetch(&self, url: &str) -> Result<FetchResult, FetchError>;
 
+    /// Fetch a thread from its original permalink. Managed fetchers already
+    /// handle feed selection and page fallback as part of their normal fetch.
+    async fn fetch_reddit_thread(&self, url: &str) -> Result<FetchResult, FetchError> {
+        self.fetch(url).await
+    }
+
     /// Fetch with additional request headers. Needed for endpoints
     /// that authenticate via a specific header (Instagram's
     /// `x-ig-app-id`, for example). Default implementation routes to
@@ -128,6 +134,10 @@ impl<T: Fetcher + ?Sized> Fetcher for &T {
         (**self).fetch(url).await
     }
 
+    async fn fetch_reddit_thread(&self, url: &str) -> Result<FetchResult, FetchError> {
+        (**self).fetch_reddit_thread(url).await
+    }
+
     async fn fetch_with_headers(
         &self,
         url: &str,
@@ -173,6 +183,10 @@ impl<T: Fetcher + ?Sized> Fetcher for &T {
 impl<T: Fetcher + ?Sized> Fetcher for std::sync::Arc<T> {
     async fn fetch(&self, url: &str) -> Result<FetchResult, FetchError> {
         (**self).fetch(url).await
+    }
+
+    async fn fetch_reddit_thread(&self, url: &str) -> Result<FetchResult, FetchError> {
+        (**self).fetch_reddit_thread(url).await
     }
 
     async fn fetch_with_headers(

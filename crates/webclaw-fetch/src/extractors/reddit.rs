@@ -1,9 +1,5 @@
-//! Reddit thread structured extractor over the thread's Atom feed.
-//!
-//! Fetches the feed `crate::reddit::to_feed_url` names and delegates parsing
-//! to `webclaw_core::reddit`, then fills comment scores from the thread's
-//! server-rendered comment tree when Reddit serves it. Returns a typed JSON
-//! value with `{ url, post, comments }` structure.
+//! Fetch a Reddit thread by its original permalink, preserving the post and
+//! visible comments. Feed results can be supplemented with comment scores.
 
 use serde_json::Value;
 
@@ -27,26 +23,17 @@ pub fn matches(url: &str) -> bool {
 }
 
 pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchError> {
-    let mut resp = client.fetch(&crate::reddit::to_feed_url(url)).await?;
-    if crate::reddit::feed_refused(&resp) && !webclaw_core::reddit::is_page_html(&resp.html) {
-        let page = crate::reddit::to_page_url(url);
-        resp = client.fetch(&page).await?;
-        if let Some(answer) = crate::reddit::challenge_url(&resp.html, &page) {
-            resp = client.fetch(&answer).await?;
-        }
-    }
-    if resp.status != 200 {
-        return Err(FetchError::Build(format!(
-            "reddit: unexpected status {}",
-            resp.status
-        )));
-    }
+    // Passing the shortened feed URL here would lose the slug before
+    // the fetcher can fall back to the full page.
+    let resp = client.fetch_reddit_thread(url).await?;
+    FetchError::check_status(resp.status)?;
 
     let mut thread =
         webclaw_core::reddit::try_extract_thread(&resp.html, url).ok_or_else(|| {
-            FetchError::BodyDecode("reddit: no thread in the feed — is this a thread URL?".into())
+            FetchError::BodyDecode("reddit: response did not contain the requested thread".into())
         })?;
-    if thread.comments.iter().all(|c| c.score.is_none())
+    if !thread.comments.is_empty()
+        && thread.comments.iter().all(|c| c.score.is_none())
         && let Some(tree) = crate::reddit::to_comments_url(url)
         && let Ok(scored) = client.fetch(&tree).await
         && scored.status == 200
@@ -80,6 +67,7 @@ mod tests {
             let (file, status) = if url.contains("/svc/shreddit/") {
                 ("thread-scored-comments.html", self.tree_status)
             } else {
+                assert_eq!(url, THREAD);
                 ("thread-scored.atom", 200)
             };
             Ok(crate::client::FetchResult {

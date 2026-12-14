@@ -1,8 +1,6 @@
 //! Reddit URL helpers for the fetch layer.
 //!
-//! Reddit answers logged-out HTML and `.json` requests with a block page, but
-//! serves its Atom feeds. Every Reddit URL is fetched as its `.rss` feed on
-//! www.reddit.com, which `webclaw-core::reddit` parses.
+//! Use the Atom feed when available and keep the original permalink for HTML.
 
 use crate::client::FetchResult;
 use crate::error::FetchError;
@@ -17,6 +15,12 @@ pub fn to_feed_url(url: &str) -> String {
     let Ok(mut parsed) = url::Url::parse(url) else {
         return url.to_string();
     };
+    // Normalize before splitting so both /id.json and /id/.json work.
+    let path = parsed.path().trim_end_matches('/');
+    if let Some(base) = path.strip_suffix(".json") {
+        let base = base.to_owned();
+        parsed.set_path(&base);
+    }
     let segments: Vec<String> = parsed
         .path_segments()
         .into_iter()
@@ -55,14 +59,12 @@ where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = Result<FetchResult, FetchError>>,
 {
-    let feed = get(to_feed_url(url)).await?;
-    let mut resp = if feed_refused(&feed) {
-        match page(url, &get).await {
-            Err(_) if feed.status == 200 => feed,
-            shown => shown?,
-        }
-    } else {
-        feed
+    let mut resp = match get(to_feed_url(url)).await {
+        Ok(feed) if !feed_refused(&feed) => feed,
+        // A feed is optional. A transport failure there does not establish
+        // whether the original page is available.
+        Ok(_) | Err(FetchError::Request(_)) => page(url, &get).await?,
+        Err(error) => return Err(error),
     };
     resp.url = url.to_string();
     Ok(resp)
@@ -88,9 +90,11 @@ pub fn to_page_url(url: &str) -> String {
         return url.to_string();
     };
     let path = parsed.path().to_string();
-    let path = path
-        .trim_end_matches(".json")
-        .trim_end_matches(".rss")
+    let clean = path.trim_end_matches('/');
+    let path = clean
+        .strip_suffix(".json")
+        .or_else(|| clean.strip_suffix(".rss"))
+        .unwrap_or(&path)
         .trim_end_matches("/.");
     let path = if path.is_empty() { "/" } else { path };
     parsed.set_path(path);
@@ -113,7 +117,7 @@ pub fn challenge_url(html: &str, page_url: &str) -> Option<String> {
 /// Reddit's server-rendered comment tree for a `/r/<sub>/comments/<id>` URL.
 /// It carries the comment scores the feed leaves out.
 pub fn to_comments_url(url: &str) -> Option<String> {
-    let parsed = url::Url::parse(url).ok()?;
+    let parsed = url::Url::parse(&to_page_url(url)).ok()?;
     let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
     let i = segments.iter().position(|s| *s == "comments")?;
     match (&segments[..i], segments.get(i + 1)) {
@@ -146,6 +150,20 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_missing_thread_feed_keeps_the_full_permalink() {
+        let url = "https://www.reddit.com/r/rust/comments/abc/hello/";
+        let feed_url = "https://www.reddit.com/r/rust/comments/abc/.rss?limit=500";
+        let html = r#"<shreddit-post post-title="Hello" id="t3_abc"></shreddit-post>"#;
+        let shown = fetch_with(
+            url,
+            &[(feed_url, response(404, "")), (url, response(200, html))],
+        )
+        .await;
+        assert_eq!(shown.html, html);
+        assert_eq!(shown.url, url);
     }
 
     const SUB: &str = "https://www.reddit.com/r/PlugInSolarUK/";
@@ -224,6 +242,18 @@ mod tests {
         assert!(is_challenge_answer(
             "https://www.reddit.com/r/rust/?solution=a&jsc_token=b"
         ));
+    }
+
+    #[test]
+    fn json_suffixes_keep_the_same_feed_and_thread_id() {
+        for path in ["r/rust", "r/rust/comments/abc", "search", "r/rust/top"] {
+            let url = format!("https://www.reddit.com/{path}");
+            for suffix in [".json", "/.json", ".json/"] {
+                let input = format!("{url}{suffix}?sort=new");
+                assert_eq!(to_feed_url(&input), to_feed_url(&format!("{url}?sort=new")));
+                assert_eq!(to_comments_url(&input), to_comments_url(&url));
+            }
+        }
     }
 
     #[test]

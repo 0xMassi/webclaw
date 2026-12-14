@@ -1323,6 +1323,10 @@ impl FetchClient {
 
 #[async_trait::async_trait]
 impl crate::fetcher::Fetcher for FetchClient {
+    async fn fetch_reddit_thread(&self, url: &str) -> Result<FetchResult, FetchError> {
+        self.fetch_smart(url).await
+    }
+
     async fn fetch(&self, url: &str) -> Result<FetchResult, FetchError> {
         FetchClient::fetch(self, url).await
     }

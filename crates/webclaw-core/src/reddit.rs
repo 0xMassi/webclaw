@@ -77,13 +77,25 @@ pub fn apply_comment_scores(thread: &mut RedditThread, comment_tree: &str) {
 /// Parse a comment thread from its Atom feed. `None` when `url` is not a
 /// thread or `feed` is not a Reddit Atom feed.
 pub fn try_extract_thread(feed: &str, url: &str) -> Option<RedditThread> {
-    if !url.contains("/comments/") {
-        return None;
-    }
-    if is_page_html(feed) {
-        return thread_from_html(&Html::parse_document(feed), url);
-    }
-    thread_from_feed(&parse_feed(feed)?, url)
+    let id = thread_id(url)?;
+    let thread = if is_page_html(feed) {
+        thread_from_html(&Html::parse_document(feed), url)?
+    } else {
+        thread_from_feed(&parse_feed(feed)?, url)?
+    };
+    let post = thread.post.as_ref()?;
+    let actual = post.id.as_deref().or_else(|| thread_id(&post.permalink))?;
+    (actual.eq_ignore_ascii_case(id) && !post.title.trim().is_empty()).then_some(thread)
+}
+
+fn thread_id(url: &str) -> Option<&str> {
+    let path = url.split(['?', '#']).next()?;
+    let id = path.split_once("/comments/")?.1.split('/').next()?;
+    let id = id
+        .strip_suffix(".json")
+        .or_else(|| id.strip_suffix(".rss"))
+        .unwrap_or(id);
+    (!id.is_empty()).then_some(id)
 }
 
 /// Reddit gates logged-out page views behind a script that doubles a seed
@@ -186,7 +198,12 @@ fn thread_from_html(doc: &Html, url: &str) -> Option<RedditThread> {
                 .select(&COMMENT_BODY)
                 .find(|b| b.value().attr("id") == Some(own.as_str()))
                 .map(md_to_markdown)
-                .unwrap_or_default();
+                .filter(|text| !text.trim().is_empty())
+                .or_else(|| {
+                    c.value()
+                        .attr("is-comment-deleted")
+                        .map(|_| "[deleted]".to_string())
+                })?;
             let author = attr(c, "author").unwrap_or_else(|| "[deleted]".to_string());
             Some(RedditComment {
                 id: Some(id.trim_start_matches("t1_").to_string()),
@@ -210,7 +227,7 @@ fn thread_from_html(doc: &Html, url: &str) -> Option<RedditThread> {
     })
 }
 
-fn listing_from_html(doc: &Html) -> Option<(Option<String>, String)> {
+fn listing_from_html(doc: &Html, url: &str) -> Option<ExtractionResult> {
     static POST: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
         Selector::parse("shreddit-post[post-title]").expect("valid selector")
     });
@@ -249,45 +266,53 @@ fn listing_from_html(doc: &Html) -> Option<(Option<String>, String)> {
             out.push_str(&format!("[Link]({link})\n\n"));
         }
     }
-    Some((title, collapse_blank_lines(out.trim_end())))
+    let mut listing = result(collapse_blank_lines(out.trim_end()), url, title, None, None);
+    listing.content.links = posts
+        .into_iter()
+        .map(|p| crate::Link {
+            text: p.title,
+            href: p.permalink,
+        })
+        .collect();
+    Some(listing)
 }
 
 /// Entry point for `webclaw-core`'s extraction fast path: a thread or a
 /// listing (subreddit, search, user) from its Atom feed.
 pub fn try_extract(feed: &str, url: &str) -> Option<ExtractionResult> {
+    if thread_id(url).is_some() {
+        let thread = try_extract_thread(feed, url)?;
+        let post = thread.post.as_ref()?;
+        let mut extracted = result(
+            to_markdown(&thread),
+            url,
+            Some(post.title.clone()),
+            Some(post.author.clone()),
+            post.subreddit.clone(),
+        );
+        extracted.content.links.push(crate::Link {
+            text: post.title.clone(),
+            href: post.permalink.clone(),
+        });
+        return Some(extracted);
+    }
     if is_page_html(feed) {
-        let doc = Html::parse_document(feed);
-        if url.contains("/comments/") {
-            let thread = thread_from_html(&doc, url)?;
-            let post = thread.post.as_ref();
-            let (title, author, site) = (
-                post.map(|p| p.title.clone()),
-                post.map(|p| p.author.clone()),
-                post.and_then(|p| p.subreddit.clone()),
-            );
-            return Some(result(to_markdown(&thread), url, title, author, site));
-        }
-        let (title, md) = listing_from_html(&doc)?;
-        return Some(result(md, url, title, None, None));
+        return listing_from_html(&Html::parse_document(feed), url);
     }
     let feed = parse_feed(feed)?;
-    if url.contains("/comments/") {
-        let thread = thread_from_feed(&feed, url)?;
-        let (title, author, site_name) = thread
-            .post
-            .as_ref()
-            .map(|p| {
-                (
-                    Some(p.title.clone()),
-                    Some(p.author.clone()),
-                    p.subreddit.clone(),
-                )
-            })
-            .unwrap_or_default();
-        return Some(result(to_markdown(&thread), url, title, author, site_name));
+    if feed.entries.is_empty() {
+        return None;
     }
-    let title = feed.title.clone();
-    Some(result(listing_markdown(&feed), url, title, None, None))
+    let mut listing = result(listing_markdown(&feed), url, feed.title, None, None);
+    listing.content.links = feed
+        .entries
+        .into_iter()
+        .map(|e| crate::Link {
+            text: e.title,
+            href: e.link,
+        })
+        .collect();
+    Some(listing)
 }
 
 struct Feed {
@@ -855,6 +880,39 @@ mod tests {
             listing.content.markdown
         );
         assert!(listing.content.markdown.contains("25 pts · 2 comments"));
+    }
+
+    #[test]
+    fn deleted_comment_is_distinct_from_an_unloaded_body() {
+        let url = "https://www.reddit.com/r/rust/comments/abc/poison/";
+        let html = format!(
+            r#"{PAGE_THREAD}<shreddit-comment thingid="t1_gone" is-comment-deleted></shreddit-comment><shreddit-comment thingid="t1_unloaded"></shreddit-comment>"#
+        );
+        let thread = try_extract_thread(&html, url).unwrap();
+        assert_eq!(thread.comments.len(), 3);
+        assert_eq!(thread.comments[2].body, "[deleted]");
+    }
+
+    #[test]
+    fn thread_requires_the_requested_post_and_rejects_empty_feeds() {
+        let wrong = "https://www.reddit.com/r/rust/comments/other/";
+        assert!(try_extract(PAGE_THREAD, wrong).is_none());
+        assert!(try_extract_thread(&fixture("thread-small.atom"), wrong).is_none());
+        let slug = "https://old.reddit.com/r/rust/comments/abc.json?sort=new";
+        let result = try_extract(PAGE_THREAD, slug).unwrap();
+        assert_eq!(
+            result.content.links[0].href,
+            "https://www.reddit.com/r/rust/comments/abc/poison/"
+        );
+        assert!(
+            try_extract(
+                "<feed><title>Not Found</title></feed>",
+                "https://www.reddit.com/search/?q=rust"
+            )
+            .is_none()
+        );
+        let listing = try_extract(PAGE_THREAD, "https://www.reddit.com/r/rust/").unwrap();
+        assert_eq!(listing.content.links[0].href, result.content.links[0].href);
     }
 
     #[test]

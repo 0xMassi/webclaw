@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.7.8] - 2026-12-14
+
+### Fixed
+- Reddit thread extraction now preserves full permalinks when a feed is unavailable, normalizes JSON links, and checks that the returned post matches the requested thread. Deleted comments are marked more consistently.
+
 ## [0.7.7] - 2026-12-08
 
 ### Changed

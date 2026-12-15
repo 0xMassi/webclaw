@@ -96,7 +96,7 @@ async fn main() -> anyhow::Result<()> {
     if let Some(reason) = refuse_to_start(
         args.host,
         args.api_key.as_deref(),
-        std::env::var_os("WEBCLAW_ALLOW_OPEN_PUBLIC").is_some(),
+        open_public_allowed(std::env::var("WEBCLAW_ALLOW_OPEN_PUBLIC").ok().as_deref()),
     ) {
         anyhow::bail!(reason);
     }
@@ -244,6 +244,10 @@ async fn limit_work_until(
         }
     });
     Response::from_parts(parts, Body::from_stream(guarded))
+}
+
+fn open_public_allowed(value: Option<&str>) -> bool {
+    value == Some("1")
 }
 
 fn refuse_to_start(host: IpAddr, api_key: Option<&str>, allow_open: bool) -> Option<String> {
@@ -417,6 +421,14 @@ mod tests {
         assert!(refuse_to_start("::1".parse().unwrap(), None, false).is_none());
         assert!(refuse_to_start(lan, None, true).is_none());
         assert!(refuse_to_start(lan, Some("k"), false).is_none());
+    }
+
+    #[test]
+    fn open_public_override_needs_the_value_1() {
+        assert!(open_public_allowed(Some("1")));
+        for value in [None, Some(""), Some("0"), Some("false"), Some("no")] {
+            assert!(!open_public_allowed(value), "{value:?}");
+        }
     }
 
     #[test]

@@ -48,8 +48,7 @@ pub fn extract_json_ld(html: &str) -> Vec<Value> {
         let tag_region = &html[abs_start..];
 
         let Some(tag_end_offset) = tag_region.find('>') else {
-            search_from = abs_start + 7;
-            continue;
+            break;
         };
 
         let opening_tag = &tag_region[..tag_end_offset];
@@ -349,6 +348,14 @@ fn extract_balanced(text: &str, open: u8, close: u8) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unclosed_script_tags_scan_in_linear_time() {
+        let html = "<script".repeat(200_000);
+        let start = std::time::Instant::now();
+        assert!(extract_json_ld(&html).is_empty());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
 
     #[test]
     fn extracts_single_json_ld() {

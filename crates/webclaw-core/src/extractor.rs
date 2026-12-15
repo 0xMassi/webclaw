@@ -420,19 +420,22 @@ fn recover_announcements(
     markdown: &mut String,
     links: &mut Vec<Link>,
 ) {
-    for el in doc.select(&ANNOUNCEMENT_SELECTOR) {
-        let label = el.value().attr("aria-label").unwrap_or("");
-        if !label.to_lowercase().contains("announcement") {
-            continue;
-        }
-
+    let mut recovered = String::new();
+    let announcements = doc
+        .select(&ANNOUNCEMENT_SELECTOR)
+        .filter(|el| {
+            el.value()
+                .attr("aria-label")
+                .is_some_and(|l| l.to_lowercase().contains("announcement"))
+        })
+        .take(MAX_ANNOUNCEMENTS);
+    for el in announcements {
         let text = el.text().collect::<String>();
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if text.is_empty() || markdown.contains(&text) {
+        if text.is_empty() || markdown.contains(&text) || recovered.contains(&text) {
             continue;
         }
 
-        // Build markdown for the announcement, including any links
         let mut announcement = format!("> **{text}**");
         for a in el.select(&A_SELECTOR) {
             let link_text = a.text().collect::<String>().trim().to_string();
@@ -451,9 +454,14 @@ fn recover_announcements(
         announcement.push_str("\n\n");
 
         debug!("recovered announcement banner");
-        *markdown = format!("{announcement}{markdown}");
+        recovered.insert_str(0, &announcement);
+    }
+    if !recovered.is_empty() {
+        markdown.insert_str(0, &recovered);
     }
 }
+
+const MAX_ANNOUNCEMENTS: usize = 8;
 
 /// Recover the hero paragraph (mission/tagline) that's near the H1 but inside
 /// a noise-stripped container like `<header>`. Walk siblings/cousins of the H1
@@ -799,45 +807,30 @@ fn strip_md_formatting(md: &str) -> String {
     md.replace("**", "").replace('*', "")
 }
 
-/// Find `needle` in `markdown` only at a position that isn't inside image/link
-/// alt text (`![...](...)`). Returns the byte offset or None.
 fn find_content_position(markdown: &str, needle: &str) -> Option<usize> {
+    let bytes = markdown.as_bytes();
+    let last_link_close = markdown.rfind("](");
+    let (mut scanned, mut last_bang, mut last_paren) = (0, None, None);
     let mut search_from = 0;
     while let Some(pos) = markdown[search_from..].find(needle) {
         let abs_pos = search_from + pos;
-        if !is_inside_image_syntax(markdown, abs_pos) {
+        for i in scanned..abs_pos {
+            if bytes[i] == b')' {
+                last_paren = Some(i);
+            }
+            if i > 0 && bytes[i - 1] == b'!' && bytes[i] == b'[' {
+                last_bang = Some(i);
+            }
+        }
+        scanned = abs_pos;
+        let inside_image = last_bang.is_some_and(|b| last_paren.is_none_or(|p| b > p))
+            && last_link_close.is_some_and(|c| c >= abs_pos);
+        if !inside_image {
             return Some(abs_pos);
         }
-        // Advance past the rejected match. `abs_pos + needle.len()` is always a
-        // valid UTF-8 char boundary (end of the matched substring); `abs_pos + 1`
-        // is not, and panics on the next slice when the match starts on a
-        // multi-byte char (Cyrillic, CJK, accented Latin, emoji). See issue #16.
         search_from = abs_pos + needle.len();
     }
     None
-}
-
-/// Check if a position in markdown falls inside `![...](...)` image syntax.
-fn is_inside_image_syntax(markdown: &str, pos: usize) -> bool {
-    // Walk backwards from pos to find the nearest unmatched `![`
-    let before = &markdown[..pos];
-    // Find the last `![` that hasn't been closed by `](`
-    let mut i = before.len();
-    while i > 0 {
-        i -= 1;
-        if i > 0 && before.as_bytes()[i - 1] == b'!' && before.as_bytes()[i] == b'[' {
-            // Found `![` — check if there's a matching `](` after pos
-            let after = &markdown[pos..];
-            if after.contains("](") {
-                return true;
-            }
-        }
-        // If we hit a `)` that closes a previous image, stop searching
-        if before.as_bytes()[i] == b')' {
-            break;
-        }
-    }
-    false
 }
 
 /// Check if an element is inside a structural noise tag (nav, aside, footer, header).
@@ -1224,6 +1217,14 @@ mod tests {
         // 2-byte char. With the fix it should return None cleanly.
         let markdown = "Наша история ![foo needle bar](a.png) Ещё текст ![needle](b.png) Конец 'Ч'";
         assert_eq!(find_content_position(markdown, "needle"), None);
+    }
+
+    #[test]
+    fn find_content_position_is_linear_in_rejected_matches() {
+        let markdown = format!("![{}](x.png)", "needle ".repeat(60_000));
+        let start = std::time::Instant::now();
+        assert_eq!(find_content_position(&markdown, "needle"), None);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 
     /// Helper: extract with default options (backward-compatible).

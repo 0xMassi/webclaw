@@ -298,6 +298,7 @@ pub(crate) fn strip_hidden(doc: &mut Html) {
 }
 
 fn collect_hidden(root: ElementRef<'_>, doomed: &mut Vec<NodeId>) {
+    let mut text_lens: Option<HashMap<NodeId, usize>> = None;
     let mut stack = vec![(root, false, false)];
     while let Some((el, hidden, in_kept)) = stack.pop() {
         for child in el.children() {
@@ -312,43 +313,99 @@ fn collect_hidden(root: ElementRef<'_>, doomed: &mut Vec<NodeId>) {
                 stack.push((child_el, false, in_kept));
                 continue;
             }
-            let small = || !text_exceeds(child_el, HIDDEN_TEXT_CEILING);
             let style = v.attr("style");
             let not_rendered = v.name() == "template"
                 || v.attr("hidden")
                     .is_some_and(|h| !h.eq_ignore_ascii_case("until-found"))
                     && !v.attr("id").is_some_and(is_streamed_segment_id)
                 || style.and_then(|s| style_value(s, "display")).as_deref() == Some("none");
-            let kept = not_rendered && small() && !in_kept && holds_data_table(child_el);
-            if not_rendered && !kept && small() {
-                doomed.push(child.id());
+            let mut is_small = || {
+                let lens = text_lens.get_or_insert_with(|| subtree_text_lens(root));
+                lens.get(&child.id()).copied().unwrap_or(0) <= HIDDEN_TEXT_CEILING
+            };
+            if not_rendered {
+                let small = is_small();
+                let kept = small && !in_kept && holds_data_table(child_el);
+                if small && !kept {
+                    doomed.push(child.id());
+                    continue;
+                }
+                let child_hidden = match style.and_then(|s| style_value(s, "visibility")).as_deref()
+                {
+                    Some("hidden" | "collapse") => small,
+                    Some("visible") => false,
+                    _ => hidden,
+                };
+                stack.push((child_el, child_hidden, in_kept || kept));
                 continue;
             }
             let child_hidden = match style.and_then(|s| style_value(s, "visibility")).as_deref() {
-                Some("hidden" | "collapse") => small(),
+                Some("hidden" | "collapse") => is_small(),
                 Some("visible") => false,
                 _ => hidden,
             };
-            stack.push((child_el, child_hidden, in_kept || kept));
+            stack.push((child_el, child_hidden, in_kept));
         }
     }
 }
 
+fn subtree_text_lens(root: ElementRef<'_>) -> HashMap<NodeId, usize> {
+    let mut order = Vec::new();
+    let mut stack = vec![root];
+    while let Some(el) = stack.pop() {
+        order.push(el);
+        for child in el.children() {
+            if let Some(child_el) = ElementRef::wrap(child) {
+                stack.push(child_el);
+            }
+        }
+    }
+    let mut lens: HashMap<NodeId, usize> = HashMap::with_capacity(order.len());
+    for el in order.into_iter().rev() {
+        let mut total = 0usize;
+        for child in el.children() {
+            match child.value() {
+                Node::Text(t) => total = total.saturating_add(t.len()),
+                Node::Element(_) => {
+                    if let Some(&n) = lens.get(&child.id()) {
+                        total = total.saturating_add(n);
+                    }
+                }
+                _ => {}
+            }
+        }
+        lens.insert(el.id(), total);
+    }
+    lens
+}
+
 fn holds_data_table(el: ElementRef<'_>) -> bool {
     let mut rows_per_table: HashMap<NodeId, usize> = HashMap::new();
-    el.descendants()
-        .filter_map(ElementRef::wrap)
-        .filter(|row| row.value().name() == "tr" && filled_cells(*row).nth(1).is_some())
-        .filter_map(|row| {
-            row.ancestors()
-                .filter_map(ElementRef::wrap)
-                .find(|a| a.value().name() == "table")
-        })
-        .any(|table| {
-            let rows = rows_per_table.entry(table.id()).or_default();
+    let mut stack = vec![(el, None)];
+    while let Some((node, current_table)) = stack.pop() {
+        let name = node.value().name();
+        let next_table = if name == "table" {
+            Some(node.id())
+        } else {
+            current_table
+        };
+        if name == "tr"
+            && let Some(table_id) = current_table
+            && filled_cells(node).nth(1).is_some()
+        {
+            let rows = rows_per_table.entry(table_id).or_default();
             *rows += 1;
-            *rows >= 3
-        })
+            if *rows >= 3 {
+                return true;
+            }
+        }
+        for child in node.children() {
+            if let Some(child_el) = ElementRef::wrap(child) {
+                stack.push((child_el, next_table));
+            }
+        }
+    }
+    false
 }
 
 fn filled_cells(row: ElementRef<'_>) -> impl Iterator<Item = ElementRef<'_>> {
@@ -1021,5 +1078,25 @@ mod hidden_tests {
         let page_header = r#"<html><body><header><a href="/">Logo</a><p>Site tagline that should not appear in the article output.</p></header><main><p>Calculate the right measurements for design across devices, from screen dimensions to density buckets.</p></main></body></html>"#;
         let md = crate::extract(page_header, None).unwrap().content.markdown;
         assert!(!md.contains("tagline"), "{md}");
+    }
+
+    #[test]
+    fn deeply_nested_large_hidden_containers_run_in_linear_time() {
+        let depth = 4_000;
+        let payload = "visible ".repeat(1_000);
+        let html = format!(
+            "<html><body>{}<p>{payload}</p>{}</body></html>",
+            "<div hidden>".repeat(depth),
+            "</div>".repeat(depth),
+        );
+        let mut doc = scraper::Html::parse_document(&html);
+        let started = std::time::Instant::now();
+        super::strip_hidden(&mut doc);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "strip_hidden took {:?}",
+            started.elapsed()
+        );
+        assert!(doc.root_element().text().any(|t| t.contains("visible")));
     }
 }

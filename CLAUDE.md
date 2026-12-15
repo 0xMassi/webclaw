@@ -91,7 +91,10 @@ Three binaries: `webclaw` (CLI), `webclaw-mcp` (MCP server), `webclaw-server` (R
   (returns 501 when unset).
 - Constant-time bearer-token auth via `subtle::ConstantTimeEq` when
   `--api-key` / `WEBCLAW_API_KEY` is set; otherwise open mode
-- Hard caps: crawl ≤ 500 pages, batch ≤ 100 URLs, 20 concurrent
+- Hard caps: crawl ≤ 500 pages (`0` means 500) and depth ≤ 10, batch ≤ 100
+  URLs, 20 requests at once (`WEBCLAW_MAX_CONCURRENCY`), 300 s per request.
+  Refuses to start open (no key) on a non-loopback address unless
+  `WEBCLAW_ALLOW_OPEN_PUBLIC=1`, and refuses an empty `WEBCLAW_API_KEY`
 - Does NOT include: anti-bot bypass, JS rendering, async jobs,
   multi-tenant auth, billing, proxy rotation, research/watch/
   agent-scrape. Those live behind api.webclaw.io and are closed-source.

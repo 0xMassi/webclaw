@@ -856,13 +856,13 @@ impl WebclawMcp {
         }
         let config = webclaw_fetch::CrawlConfig {
             fetch,
-            max_depth: params.depth.unwrap_or(2) as usize,
+            max_depth: (params.depth.unwrap_or(2) as usize).min(10),
             max_pages: match params.max_pages {
-                Some(0) => None,
+                Some(0) => Some(500),
                 Some(n) => Some(n),
                 None => Some(50),
             },
-            concurrency: params.concurrency.unwrap_or(5),
+            concurrency: params.concurrency.unwrap_or(5).clamp(1, 20),
             use_sitemap: params.use_sitemap.unwrap_or(false),
             respect_robots: !params.ignore_robots.unwrap_or(false),
             query: params.query.clone(),
@@ -1064,7 +1064,7 @@ impl WebclawMcp {
         }
         let format = params.format.as_deref().unwrap_or("markdown");
         let cite_links = citations(params.citations, format, false, "batch")?;
-        let concurrency = params.concurrency.unwrap_or(5);
+        let concurrency = params.concurrency.unwrap_or(5).clamp(1, 20);
         let url_refs: Vec<&str> = params.urls.iter().map(String::as_str).collect();
 
         let mut results = self

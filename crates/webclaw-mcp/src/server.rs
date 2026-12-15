@@ -859,7 +859,7 @@ impl WebclawMcp {
             max_depth: (params.depth.unwrap_or(2) as usize).min(10),
             max_pages: match params.max_pages {
                 Some(0) => Some(500),
-                Some(n) => Some(n),
+                Some(n) => Some(n.min(500)),
                 None => Some(50),
             },
             concurrency: params.concurrency.unwrap_or(5).clamp(1, 20),

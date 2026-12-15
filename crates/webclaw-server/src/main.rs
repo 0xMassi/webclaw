@@ -202,19 +202,28 @@ async fn limit_work_until(
     if body.size_hint().exact().is_some() {
         return Response::from_parts(parts, body);
     }
-    let guarded = futures_util::stream::unfold(
-        (
-            body.into_data_stream(),
-            permit,
-            Box::pin(tokio::time::sleep_until(deadline)),
-        ),
-        |(mut stream, permit, mut deadline)| async move {
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    tokio::spawn(async move {
+        let _permit = permit;
+        let mut stream = body.into_data_stream();
+        let expired = tokio::time::sleep_until(deadline);
+        tokio::pin!(expired);
+        loop {
+            let chunk = tokio::select! {
+                chunk = stream.next() => chunk,
+                _ = tx.closed() => None,
+                _ = &mut expired => None,
+            };
+            let Some(chunk) = chunk else { break };
             tokio::select! {
-                chunk = stream.next() => chunk.map(|chunk| (chunk, (stream, permit, deadline))),
-                _ = &mut deadline => None,
+                sent = tx.send(chunk) => if sent.is_err() { break },
+                _ = &mut expired => break,
             }
-        },
-    );
+        }
+    });
+    let guarded = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|chunk| (chunk, rx))
+    });
     Response::from_parts(parts, Body::from_stream(guarded))
 }
 
@@ -243,6 +252,17 @@ mod tests {
         let permits = Arc::new(tokio::sync::Semaphore::new(permits));
         Router::new()
             .route("/stream", get(endless))
+            .route(
+                "/flood",
+                get(|| async {
+                    Body::from_stream(futures_util::stream::repeat_with(|| {
+                        Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(vec![
+                            b'x';
+                            65536
+                        ]))
+                    }))
+                }),
+            )
             .route("/plain", get(|| async { "ok" }))
             .layer(from_fn_with_state(
                 (permits, timeout),
@@ -311,6 +331,18 @@ mod tests {
             .await
             .expect("permit released at the deadline");
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn client_that_stops_reading_loses_its_permit_at_the_deadline() {
+        let addr = serve(limited_app(1, Duration::from_secs(2))).await;
+        let (stalled, head) = open(addr, "/flood").await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let (_, head) = tokio::time::timeout(Duration::from_secs(8), open(addr, "/plain"))
+            .await
+            .expect("permit released at the deadline although the client never read");
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        drop(stalled);
     }
 
     #[test]

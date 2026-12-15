@@ -63,7 +63,6 @@
 {"id": "home02", "category": "homepage", "url": "https://anthropic.com", "facts": ["Opus", "Claude", "Glasswing", "Perseverance", "NASA"]}
 {"id": "home03", "category": "homepage", "url": "https://www.notion.com", "facts": ["agents", "Forbes", "Figma", "Ramp", "Cursor"]}
 {"id": "home04", "category": "homepage", "url": "https://stripe.com", "facts": ["Hertz", "URBN", "Instacart", "99.999", "1.9"]}
-{"id": "home05", "category": "homepage", "url": "https://tavily.com", "facts": ["search", "extract", "crawl", "research", "developers"]}
 {"id": "home06", "category": "homepage", "url": "https://www.shopify.com", "facts": ["Plus", "merchants", "retail", "brands", "checkout"]}
 {"id": "home07", "category": "homepage", "url": "https://docs.python.org/3/", "facts": ["tutorial", "library", "reference", "setup", "distribution"]}
 {"id": "home08", "category": "homepage", "url": "https://react.dev", "facts": ["Components", "JSX", "Hooks", "Learn", "Reference"]}

@@ -6,7 +6,6 @@
     "https://anthropic.com":                                      ["Opus", "Claude", "Glasswing", "Perseverance", "NASA"],
     "https://www.notion.com":                                     ["agents", "Forbes", "Figma", "Ramp", "Cursor"],
     "https://stripe.com":                                         ["Hertz", "URBN", "Instacart", "99.999", "1.9"],
-    "https://tavily.com":                                         ["search", "extract", "crawl", "research", "developers"],
     "https://www.shopify.com":                                    ["Plus", "merchants", "retail", "brands", "checkout"],
     "https://docs.python.org/3/":                                 ["tutorial", "library", "reference", "setup", "distribution"],
     "https://react.dev":                                          ["Components", "JSX", "Hooks", "Learn", "Reference"],

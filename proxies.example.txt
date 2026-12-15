@@ -1,6 +1,6 @@
 # Webclaw Proxy List
-# Copy this file to proxies.txt and add your proxies.
-# webclaw auto-loads proxies.txt when it exists — no config needed.
+# Copy this file to proxies.txt and add your proxies, then point webclaw at it
+# with --proxy-file proxies.txt or WEBCLAW_PROXY_FILE=/path/to/proxies.txt.
 #
 # Format: host:port:user:pass (one per line)
 # Lines starting with # are ignored.

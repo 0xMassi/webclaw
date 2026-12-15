@@ -262,9 +262,8 @@ webclaw --proxy http://user:pass@proxy.example.com:8080 https://example.com
 # Proxy rotation from file (one per line: host:port:user:pass)
 webclaw --proxy-file proxies.txt https://example.com
 
-# Auto-load proxies.txt from current directory
-echo "proxy1.com:8080:user:pass" > proxies.txt
-webclaw https://example.com  # Automatically detects and uses proxies.txt
+# Or through the environment (also read by the MCP server)
+WEBCLAW_PROXY_FILE=proxies.txt webclaw https://example.com
 ```
 
 ## MCP Server (AI Agent Integration)

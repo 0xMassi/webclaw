@@ -393,17 +393,15 @@ setup_mcp() {
 
     # Merge webclaw into mcpServers
     local updated
-    updated=$(echo "$existing" | python3 -c "
+    updated=$(echo "$existing" | python3 -c '
 import sys, json
 config = json.load(sys.stdin)
-if 'mcpServers' not in config:
-    config['mcpServers'] = {}
-config['mcpServers']['webclaw'] = {
-    'command': '$mcp_binary',
-    'env': {'WEBCLAW_ENV_FILE': '$ENV_FILE'}
+config.setdefault("mcpServers", {})["webclaw"] = {
+    "command": sys.argv[1],
+    "env": {"WEBCLAW_ENV_FILE": sys.argv[2]},
 }
 print(json.dumps(config, indent=2))
-")
+' "$mcp_binary" "$ENV_FILE")
 
     echo "$updated" > "$config_path"
     success "MCP server configured in Claude Desktop."

@@ -152,16 +152,35 @@ fn unrendered_notice(_result: &SmartFetchResult) -> Option<&'static str> {
     None
 }
 
+const SESSION_ACCESS_ENV: &str = "WEBCLAW_ALLOW_SESSION_ACCESS";
+
+fn session_access_allowed() -> bool {
+    std::env::var_os(SESSION_ACCESS_ENV).is_some_and(|v| v == "1")
+}
+
 #[cfg(feature = "browser")]
 fn parse_actions(
     actions: Option<&[serde_json::Value]>,
+    persistent: bool,
+    allowed: bool,
 ) -> Result<Vec<webclaw_fetch::render::Action>, String> {
-    match actions {
-        None | Some([]) => Ok(Vec::new()),
+    let actions = match actions {
+        None | Some([]) => Vec::new(),
         Some(actions) => webclaw_fetch::render::parse_actions(
             &serde_json::to_string(actions).map_err(|e| e.to_string())?,
-        ),
+        )?,
+    };
+    if persistent
+        && !allowed
+        && actions
+            .iter()
+            .any(|a| matches!(a, webclaw_fetch::render::Action::ExecuteJavascript { .. }))
+    {
+        return Err(format!(
+            "executeJavascript would run in the persistent browser profile's logged-in sessions; the operator must set {SESSION_ACCESS_ENV}=1 to allow it"
+        ));
     }
+    Ok(actions)
 }
 
 fn citations(on: Option<bool>, format: &str, chunk: bool, tool: &str) -> Result<bool, String> {
@@ -407,6 +426,14 @@ impl WebclawMcp {
     }
 
     #[cfg(feature = "browser")]
+    fn persistent(&self) -> bool {
+        self.fetch_config
+            .render
+            .as_ref()
+            .is_some_and(|r| r.pool.persistent())
+    }
+
+    #[cfg(feature = "browser")]
     async fn take_screenshot(
         &self,
         url: &str,
@@ -414,7 +441,7 @@ impl WebclawMcp {
         capture: Capture,
         actions: Option<&[serde_json::Value]>,
     ) -> Result<CallToolResult, String> {
-        let actions = parse_actions(actions)?;
+        let actions = parse_actions(actions, self.persistent(), session_access_allowed())?;
         let render = self
             .fetch_config
             .render
@@ -493,7 +520,11 @@ impl WebclawMcp {
         params: &ScrapeParams,
         sizes: Option<(usize, usize)>,
     ) -> Result<String, String> {
-        let actions = parse_actions(params.actions.as_deref())?;
+        let actions = parse_actions(
+            params.actions.as_deref(),
+            self.persistent(),
+            session_access_allowed(),
+        )?;
         if sizes.is_some()
             && actions
                 .iter()
@@ -722,6 +753,11 @@ impl WebclawMcp {
             && (params.capture_types.is_some() || params.capture_credentials.is_some())
         {
             return Err("capture_types and capture_credentials need capture_network".into());
+        }
+        if params.capture_credentials == Some(true) && !session_access_allowed() {
+            return Err(format!(
+                "capture_credentials returns Authorization and API-key headers; the operator must set {SESSION_ACCESS_ENV}=1 to allow it"
+            ));
         }
         #[cfg(feature = "browser")]
         if params.actions.as_ref().is_some_and(|a| !a.is_empty())
@@ -1898,6 +1934,17 @@ fn pick(
 mod tests {
     use super::{check_select, citations, slugify};
     use serde_json::json;
+
+    #[cfg(feature = "browser")]
+    #[test]
+    fn javascript_in_a_persistent_profile_needs_the_operator_opt_in() {
+        let js = [json!({"type": "executeJavascript", "code": "document.cookie"})];
+        let click = [json!({"type": "click", "selector": "a"})];
+        assert!(super::parse_actions(Some(&js), true, false).is_err());
+        assert!(super::parse_actions(Some(&js), true, true).is_ok());
+        assert!(super::parse_actions(Some(&js), false, false).is_ok());
+        assert!(super::parse_actions(Some(&click), true, false).is_ok());
+    }
 
     #[test]
     fn only_a_build_without_a_browser_flags_an_unrendered_page() {

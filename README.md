@@ -718,6 +718,7 @@ webclaw/
 | `WEBCLAW_RENDER` | MCP server rendering: `auto` (default), `always` or `never`; needs a `browser` build |
 | `WEBCLAW_CDP_URL` | MCP server renders with the browser at this DevTools endpoint instead of launching Chrome |
 | `WEBCLAW_BROWSER_PROFILE` | MCP server keeps its browser's cookies and storage in this directory between runs; see `--browser-profile` |
+| `WEBCLAW_ALLOW_SESSION_ACCESS` | Set to `1` to let MCP clients run `executeJavascript` steps in the persistent browser profile and request `capture_credentials`; both are refused otherwise |
 | `WEBCLAW_CHROME` | Chrome executable to launch for rendering |
 | `WEBCLAW_MCP_TOKEN` | Bearer token `webclaw-mcp --http` requires from every client |
 

@@ -14,8 +14,9 @@ use chromiumoxide::cdp::browser_protocol::fetch::{
 };
 use chromiumoxide::cdp::browser_protocol::io::{CloseParams, ReadParams};
 use chromiumoxide::cdp::browser_protocol::network::{
-    CookieParam, ErrorReason, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent,
-    EventResponseReceived, GetCookiesParams, GetResponseBodyParams, ResourceType, SetCookieParams,
+    BlockPattern, CookieParam, ErrorReason, EventLoadingFailed, EventLoadingFinished,
+    EventRequestWillBeSent, EventResponseReceived, GetCookiesParams, GetResponseBodyParams,
+    ResourceType, SetBlockedUrLsParams, SetCookieParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
     CaptureScreenshotFormat, CaptureSnapshotFormat, CaptureSnapshotParams, PrintToPdfParams,
@@ -1507,6 +1508,7 @@ impl Renderer {
                 .map_err(|e| FetchError::Build(format!("rendering {url}: {e}"))),
             None => Ok(()),
         };
+        let _ = page.execute(blocked_non_http_urls()).await;
         let outcome = tokio::time::timeout(limit, async {
             page.goto(url.as_str()).await.map_err(browser_error)?;
             solved(&page).await?;
@@ -1542,13 +1544,11 @@ impl Renderer {
                             .into(),
                     ));
                 }
-                if final_url.starts_with("http") {
-                    crate::url_security::validate_public_http_url(&final_url)
-                        .await
-                        .map_err(|e| {
-                            FetchError::Build(format!("the actions led to {final_url}: {e}"))
-                        })?;
-                }
+                crate::url_security::validate_public_http_url(&final_url)
+                    .await
+                    .map_err(|e| {
+                        FetchError::Build(format!("the actions led to {final_url}: {e}"))
+                    })?;
             }
             if options.solve && !private {
                 self.keep_clearance(&page, &final_url).await;
@@ -2355,6 +2355,17 @@ fn private_address(
         .filter(|ip| crate::url_security::is_blocked_ip(*ip))
 }
 
+fn blocked_non_http_urls() -> SetBlockedUrLsParams {
+    SetBlockedUrLsParams::builder()
+        .url_patterns([
+            BlockPattern::new("ws://*:*/*", true),
+            BlockPattern::new("wss://*:*/*", true),
+            BlockPattern::new("file:///*", true),
+            BlockPattern::new("ftp://*:*/*", true),
+        ])
+        .build()
+}
+
 async fn is_public(url: &str) -> bool {
     let Ok(parsed) = Url::parse(url) else {
         return false;
@@ -2363,8 +2374,9 @@ async fn is_public(url: &str) -> bool {
         "http" | "https" => crate::url_security::validate_public_http_url(url)
             .await
             .is_ok(),
-        "ws" | "wss" | "file" => false,
-        _ => true,
+        "about" => parsed.as_str() == "about:blank",
+        "data" => true,
+        _ => false,
     }
 }
 
@@ -2772,22 +2784,49 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
-    async fn request_guard_fails_closed_on_socket_and_file_schemes() {
+    async fn request_guard_fails_closed_on_non_http_schemes() {
         for url in [
             "ws://127.0.0.1:9222/devtools",
-            "wss://example.com/socket",
+            "wss://1.1.1.1/socket",
+            "WS://1.1.1.1/socket",
             "file:///etc/passwd",
+            "ftp://1.1.1.1/archive.tar.gz",
+            "javascript:alert(1)",
+            "chrome://settings",
+            "devtools://devtools/bundled/inspector.html",
+            "chrome-extension://abcdef/page.html",
+            "view-source:https://1.1.1.1/",
+            "blob:https://1.1.1.1/x",
+            "about:settings",
+            "about:srcdoc",
             "http://127.0.0.1/",
+            "https://169.254.169.254/latest/meta-data/",
+            "http://[::1]/",
             "not a url",
         ] {
             assert!(!super::is_public(url).await, "{url}");
         }
         for url in [
-            "data:text/plain,hi",
+            "http://1.1.1.1/",
+            "https://1.1.1.1/path",
             "about:blank",
-            "blob:https://example.com/x",
+            "data:text/plain,hi",
         ] {
             assert!(super::is_public(url).await, "{url}");
+        }
+    }
+
+    #[test]
+    fn blocked_url_patterns_cover_non_http_network_schemes() {
+        let params = super::blocked_non_http_urls();
+        let patterns = params.url_patterns.expect("url patterns");
+        for scheme in ["ws://", "wss://", "file://", "ftp://"] {
+            assert!(
+                patterns
+                    .iter()
+                    .any(|p| p.block && p.url_pattern.starts_with(scheme)),
+                "missing block pattern for {scheme}"
+            );
         }
     }
 

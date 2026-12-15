@@ -539,7 +539,7 @@ pub fn to_markdown(thread: &RedditThread) -> String {
     if !thread.comments.is_empty() {
         out.push_str("## Comments\n\n");
         for c in &thread.comments {
-            render_comment(c, &mut out);
+            render_comment(c, &mut out, 0);
         }
     }
 
@@ -569,9 +569,10 @@ fn listing_markdown(feed: &Feed) -> String {
     collapse_blank_lines(out.trim_end())
 }
 
-fn render_comment(c: &RedditComment, out: &mut String) {
-    let q = "> ".repeat(c.depth);
-    let blank = ">".repeat(c.depth);
+fn render_comment(c: &RedditComment, out: &mut String, nest: usize) {
+    let depth = c.depth.min(MAX_DEPTH);
+    let q = "> ".repeat(depth);
+    let blank = ">".repeat(depth);
     let mut line = vec![if c.is_op {
         format!("**u/{} [OP]**", c.author)
     } else {
@@ -589,8 +590,11 @@ fn render_comment(c: &RedditComment, out: &mut String) {
         out.push('\n');
     }
     out.push('\n');
+    if nest >= MAX_DEPTH {
+        return;
+    }
     for reply in &c.replies {
-        render_comment(reply, out);
+        render_comment(reply, out, nest + 1);
     }
 }
 

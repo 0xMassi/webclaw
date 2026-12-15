@@ -2,7 +2,7 @@ services:
   webclaw:
     build: .
     ports:
-      - "${WEBCLAW_PORT:-3000}:3000"
+      - "127.0.0.1:${WEBCLAW_PORT:-3000}:3000"
     env_file:
       - .env
     environment:

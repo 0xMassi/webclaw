@@ -223,13 +223,13 @@ pub struct ScreenshotParams {
 pub struct CrawlParams {
     /// Seed URL to start crawling from
     pub url: String,
-    /// Maximum link depth to follow (default: 2)
+    /// Maximum link depth to follow (default: 2, at most 10)
     #[serde(default, deserialize_with = "deser_opt_u32_or_str")]
     pub depth: Option<u32>,
-    /// Maximum number of pages to crawl (default: 50)
+    /// Maximum number of pages to crawl (default: 50, at most 500; 0 means 500)
     #[serde(default, deserialize_with = "deser_opt_usize_or_str")]
     pub max_pages: Option<usize>,
-    /// Number of concurrent requests (default: 5)
+    /// Number of concurrent requests (default: 5, at most 20)
     #[serde(default, deserialize_with = "deser_opt_usize_or_str")]
     pub concurrency: Option<usize>,
     /// Seed the frontier from sitemap discovery before crawling
@@ -277,7 +277,7 @@ pub struct BatchParams {
     pub urls: Vec<String>,
     /// Output format: "markdown" (default), "llm", "text"
     pub format: Option<String>,
-    /// Number of concurrent requests (default: 5)
+    /// Number of concurrent requests (default: 5, at most 20)
     #[serde(default, deserialize_with = "deser_opt_usize_or_str")]
     pub concurrency: Option<usize>,
     /// Move link and image URLs out of the markdown into a numbered Links list after each page: `[text](url)` becomes `text[^1]` and a URL used twice on a page keeps one number. Numbers keep counting from page to page. Works with the markdown format

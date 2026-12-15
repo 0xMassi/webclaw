@@ -241,8 +241,12 @@ EOF
 
 # --- Proxy ---
 EOF
+    if [[ "$proxy_file" == *"'"* ]]; then
+        warn "Proxy file path contains a single quote; set WEBCLAW_PROXY_FILE in $ENV_FILE by hand."
+        proxy_file=""
+    fi
     if [[ -n "$proxy_file" ]]; then
-        echo "WEBCLAW_PROXY_FILE=$proxy_file" >> "$ENV_FILE"
+        echo "WEBCLAW_PROXY_FILE='$proxy_file'" >> "$ENV_FILE"
     else
         echo "# WEBCLAW_PROXY_FILE=/path/to/proxies.txt" >> "$ENV_FILE"
     fi
@@ -455,10 +459,10 @@ print_summary() {
     printf "${BOLD}${GREEN}  Setup Complete${RESET}\n"
     echo
     printf "  ${BOLD}CLI:${RESET}\n"
-    printf "    %s https://example.com --format llm\n" "$webclaw"
+    printf "    %q https://example.com --format llm\n" "$webclaw"
     echo
     printf "  ${BOLD}REST API:${RESET}\n"
-    printf "    (set -a; . \"%s\"; set +a; exec %s)\n" "$ENV_FILE" "$server"
+    printf "    (set -a; . %q; set +a; exec %q)\n" "$ENV_FILE" "$server"
     printf "    curl http://localhost:%s/health\n" "$port"
     echo
     printf "  ${BOLD}MCP Server:${RESET}\n"
@@ -466,7 +470,7 @@ print_summary() {
     echo
     printf "  ${BOLD}Config:${RESET}  %s\n" "$ENV_FILE"
     if [[ "$ENV_FILE" != "$DEFAULT_ENV_FILE" ]]; then
-        printf "    ${DIM}The CLI reads it only with:${RESET} export WEBCLAW_ENV_FILE=\"%s\"\n" "$ENV_FILE"
+        printf "    ${DIM}The CLI reads it only with:${RESET} export WEBCLAW_ENV_FILE=%q\n" "$ENV_FILE"
     fi
     printf "  ${BOLD}Docs:${RESET}    %s/README.md\n" "$SCRIPT_DIR"
     echo

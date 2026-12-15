@@ -181,10 +181,16 @@ fn flate_layers(dict: &Dictionary) -> usize {
 struct CountedRead<R> {
     inner: R,
     count: std::rc::Rc<std::cell::Cell<u64>>,
+    limit: u64,
 }
 
 impl<R: Read> Read for CountedRead<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.count.get() > self.limit {
+            return Err(std::io::Error::other(
+                "Flate layer passed the inflation cap",
+            ));
+        }
         let n = self.inner.read(buf)?;
         self.count.set(self.count.get().saturating_add(n as u64));
         Ok(n)
@@ -200,6 +206,7 @@ fn stacked_flate_size(input: &[u8], layers: usize, limit: u64) -> u64 {
         reader = Box::new(CountedRead {
             inner: flate2::read::ZlibDecoder::new(reader),
             count: std::rc::Rc::clone(count),
+            limit,
         });
     }
     let largest = || counts.iter().map(|c| c.get()).max().unwrap_or(0);
@@ -991,6 +998,19 @@ mod tests {
         assert!(
             matches!(result, Err(PdfError::InvalidPdf(ref msg)) if msg.contains("filters")),
             "{result:?}"
+        );
+    }
+
+    #[test]
+    fn stacked_flate_decoding_stops_at_the_layer_budget() {
+        let middle = zlib_of_empty_stored_blocks(20 * 1024 * 1024 / 5, b' ');
+        let encoded = zlib(&middle);
+        let limit = 1024 * 1024;
+        let measured = stacked_flate_size(&encoded, 2, limit);
+        assert!(measured > limit, "{measured}");
+        assert!(
+            measured < limit + 256 * 1024,
+            "decoded {measured} bytes past a {limit}-byte budget"
         );
     }
 

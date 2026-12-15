@@ -218,6 +218,13 @@ configure_env() {
         info "Generated auth key: $auth_key"
     fi
 
+    for value in "$ollama_model" "$openai_key" "$anthropic_key" "$server_port" "$auth_key"; do
+        if [[ "$value" == *"'"* ]]; then
+            error "Values cannot contain a single quote; config not written."
+            return 1
+        fi
+    done
+
     local env_dir
     env_dir="$(dirname "$ENV_FILE")"
     [[ -d "$env_dir" ]] || install -d -m 700 "$env_dir"
@@ -227,14 +234,14 @@ configure_env() {
 
 # --- LLM Providers ---
 OLLAMA_HOST=http://localhost:11434
-OLLAMA_MODEL=$ollama_model
+OLLAMA_MODEL='$ollama_model'
 EOF
 
     if [[ -n "$openai_key" ]]; then
-        echo "OPENAI_API_KEY=$openai_key" >> "$ENV_FILE"
+        echo "OPENAI_API_KEY='$openai_key'" >> "$ENV_FILE"
     fi
     if [[ -n "$anthropic_key" ]]; then
-        echo "ANTHROPIC_API_KEY=$anthropic_key" >> "$ENV_FILE"
+        echo "ANTHROPIC_API_KEY='$anthropic_key'" >> "$ENV_FILE"
     fi
 
     cat >> "$ENV_FILE" <<EOF
@@ -254,9 +261,9 @@ EOF
     cat >> "$ENV_FILE" <<EOF
 
 # --- Server ---
-WEBCLAW_PORT=$server_port
+WEBCLAW_PORT='$server_port'
 WEBCLAW_HOST=0.0.0.0
-WEBCLAW_API_KEY=$auth_key
+WEBCLAW_API_KEY='$auth_key'
 
 # --- Logging ---
 WEBCLAW_LOG=info
@@ -323,7 +330,7 @@ setup_ollama() {
 
     # Pull model
     local model
-    model=$(grep '^OLLAMA_MODEL=' "$ENV_FILE" 2>/dev/null | cut -d= -f2 || echo "qwen3:8b")
+    model=$(grep '^OLLAMA_MODEL=' "$ENV_FILE" 2>/dev/null | cut -d= -f2 | tr -d "'" || echo "qwen3:8b")
 
     local has_model
     has_model=$(curl -sf http://localhost:11434/api/tags | python3 -c "import sys,json; models=[m['name'] for m in json.load(sys.stdin).get('models',[])]; print('yes' if any('$model' in m for m in models) else 'no')" 2>/dev/null || echo "no")
@@ -451,7 +458,7 @@ print_summary() {
     local server="$SCRIPT_DIR/target/release/webclaw-server"
     local mcp="$SCRIPT_DIR/target/release/webclaw-mcp"
     local port
-    port=$(grep '^WEBCLAW_PORT=' "$ENV_FILE" 2>/dev/null | cut -d= -f2 || echo "3000")
+    port=$(grep '^WEBCLAW_PORT=' "$ENV_FILE" 2>/dev/null | cut -d= -f2 | tr -d "'" || echo "3000")
 
     echo
     printf "${BOLD}${GREEN}  Setup Complete${RESET}\n"

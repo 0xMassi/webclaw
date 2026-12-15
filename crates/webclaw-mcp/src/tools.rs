@@ -165,7 +165,7 @@ pub struct ScrapeParams {
     pub capture_network: Option<String>,
     /// With `capture_network`, the resource types to keep: a comma list such as "xhr,fetch" (the default), "document", "script", or "all"
     pub capture_types: Option<String>,
-    /// With `capture_network`, also keep request headers that carry credentials, such as Authorization or API keys (default: false)
+    /// With `capture_network`, also keep request headers that carry credentials, such as Authorization or API keys (default: false). Refused unless the server's operator set WEBCLAW_ALLOW_SESSION_ACCESS=1
     #[serde(default, deserialize_with = "deser_opt_bool_or_str")]
     pub capture_credentials: Option<bool>,
 }

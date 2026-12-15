@@ -50,8 +50,26 @@ pub use types::{
 };
 pub use xpath::{select_xpath, select_xpath_records};
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use scraper::Html;
 use url::Url;
+
+static INLINE_JS_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Enable or disable inline QuickJS evaluation during HTML extraction.
+///
+/// Enabled by default when the `quickjs` feature is compiled in; server builds
+/// should disable it unless operators explicitly opt in.
+pub fn set_inline_js_enabled(enabled: bool) {
+    INLINE_JS_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns whether inline QuickJS evaluation is active for this process.
+pub fn inline_js_enabled() -> bool {
+    cfg!(all(feature = "quickjs", not(target_arch = "wasm32")))
+        && INLINE_JS_ENABLED.load(Ordering::Relaxed)
+}
 
 /// Extract structured content from raw HTML.
 ///
@@ -130,7 +148,6 @@ fn extract_uncancelled(
         return Err(ExtractError::NoContent);
     }
 
-    // Explicit DOM selection must also constrain recovery and specialized parsers.
     let has_selectors =
         !options.include_selectors.is_empty() || !options.exclude_selectors.is_empty();
 
@@ -145,9 +162,6 @@ fn extract_uncancelled(
         }
     }
 
-    // YouTube fast path: if the URL is a YouTube video page, try extracting
-    // structured metadata from ytInitialPlayerResponse before DOM scoring.
-    // This gives LLMs a clean, structured view of video metadata.
     if let Some(u) = url
         && !has_selectors
         && !options.only_main_content
@@ -194,25 +208,16 @@ fn extract_uncancelled(
         .map(|u| Url::parse(u).map_err(|_| ExtractError::InvalidUrl(u.to_string())))
         .transpose()?;
 
-    // Metadata from <head>
     let mut meta = metadata::extract(&doc, url);
 
-    // Main content extraction (Readability-style scoring + markdown conversion)
     let mut content = extractor::extract_content(&doc, base_url.as_ref(), options);
-    // Use the higher of plain_text and markdown word counts.
-    // Some pages (headings + links) have content in markdown but empty plain_text.
     let pt_wc = extractor::word_count(&content.plain_text);
     let md_wc = extractor::word_count(&content.markdown);
     meta.word_count = pt_wc.max(md_wc);
 
-    // Never widen a selected main region, even when it is empty or very short.
     let scoped = !options.include_selectors.is_empty()
         || (options.only_main_content && extractor::has_main_content(&doc));
 
-    // Strategy 2: if scored extraction is sparse (<200 words) AND the page has
-    // significantly more visible text, retry with include_selectors: ["body"].
-    // This bypasses the readability scorer entirely — catches blogs, pricing
-    // pages, and modern sites where no single element scores well.
     if meta.word_count < 200 && !scoped {
         let body_opts = ExtractionOptions {
             include_selectors: vec!["body".to_string()],
@@ -224,15 +229,12 @@ fn extract_uncancelled(
         let body_content = extractor::extract_content(&doc, base_url.as_ref(), &body_opts);
         let body_wc = extractor::word_count(&body_content.plain_text)
             .max(extractor::word_count(&body_content.markdown));
-        // Use body extraction if it captures significantly more content (>2x)
         if body_wc > meta.word_count * 2 && body_wc > 50 {
             content = body_content;
             meta.word_count = body_wc;
         }
     }
 
-    // Fallback: if DOM extraction was sparse, try JSON data islands
-    // (React SPAs, Next.js, Contentful CMS embed page data in <script> tags)
     if !scoped
         && !has_selectors
         && let Some(island_md) = data_island::try_extract(&doc, meta.word_count, &content.markdown)
@@ -242,11 +244,8 @@ fn extract_uncancelled(
         meta.word_count = extractor::word_count(&content.markdown);
     }
 
-    // QuickJS: execute inline <script> tags to capture JS-assigned data blobs
-    // (e.g., window.__PRELOADED_STATE__, self.__next_f). This supplements the
-    // static JSON data island extraction above with runtime-evaluated data.
     #[cfg(all(feature = "quickjs", not(target_arch = "wasm32")))]
-    if !scoped && !has_selectors && js_eval::has_js_candidate_data(html) {
+    if !scoped && !has_selectors && inline_js_enabled() && js_eval::has_js_candidate_data(html) {
         let blobs = js_eval::extract_js_data_from_doc(&doc);
         if !blobs.is_empty() {
             let js_text = js_eval::extract_readable_text(&blobs);
@@ -258,11 +257,6 @@ fn extract_uncancelled(
         }
     }
 
-    // Minimal-page fallback: if extraction still yielded almost nothing (< 20 words)
-    // on an unscoped page (e.g. a static SPA shell whose only readable copy lives
-    // in <header> or <footer>), recover short visible prose paragraphs/headings
-    // from those containers so HTTP-only callers still get the page's visible copy
-    // while keeping word_count under the browser-render threshold.
     if !scoped && !has_selectors && !extractor::has_main_content(&doc) && meta.word_count < 20 {
         let mut recovered = Vec::new();
         static MINIMAL_FALLBACK_SEL: std::sync::LazyLock<scraper::Selector> =
@@ -304,10 +298,8 @@ fn extract_uncancelled(
         }
     }
 
-    // Derive both text formats from the final content, including recovered sections.
     content.plain_text = markdown::strip_markdown(&content.markdown);
 
-    // Domain detection from URL patterns and DOM heuristics
     let domain_type = domain::detect(url, html);
     let domain_data = Some(DomainData { domain_type });
 
@@ -1000,5 +992,39 @@ mod tests {
             inner.content.markdown, threaded.content.markdown,
             "wasm path and threaded path must produce identical content"
         );
+    }
+
+    #[test]
+    fn inline_js_toggle_gates_quickjs_evaluation() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_inline_js_enabled(true);
+            }
+        }
+        let _reset = Reset;
+        let html = r#"<html><body><p>Static copy.</p><script>
+            window.__PRELOADED_STATE__ = {
+                article: { description: "Dynamic script payload that should only appear when inline JS is allowed." }
+            };
+        </script></body></html>"#;
+
+        set_inline_js_enabled(false);
+        assert!(!inline_js_enabled());
+        let disabled = extract(html, None).unwrap();
+        assert!(!disabled.content.markdown.contains("Dynamic script payload"));
+
+        set_inline_js_enabled(true);
+        let enabled = extract(html, None).unwrap();
+        #[cfg(all(feature = "quickjs", not(target_arch = "wasm32")))]
+        {
+            assert!(inline_js_enabled());
+            assert!(enabled.content.markdown.contains("Dynamic script payload"));
+        }
+        #[cfg(not(all(feature = "quickjs", not(target_arch = "wasm32"))))]
+        {
+            assert!(!inline_js_enabled());
+            assert!(!enabled.content.markdown.contains("Dynamic script payload"));
+        }
     }
 }

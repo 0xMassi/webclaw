@@ -9,8 +9,8 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/0xMassi/webclaw"
 
 [workspace.dependencies]
-webclaw-core = { path = "crates/webclaw-core" }
-webclaw-fetch = { path = "crates/webclaw-fetch" }
+webclaw-core = { path = "crates/webclaw-core", default-features = false }
+webclaw-fetch = { path = "crates/webclaw-fetch", default-features = false }
 webclaw-llm = { path = "crates/webclaw-llm" }
 webclaw-pdf = { path = "crates/webclaw-pdf" }
 tokio = { version = "1", features = ["full"] }

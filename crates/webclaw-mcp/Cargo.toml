@@ -26,4 +26,6 @@ url = "2"
 dirs = "6.0.0"
 
 [features]
+default = ["quickjs"]
+quickjs = ["webclaw-core/quickjs", "webclaw-fetch/quickjs"]
 browser = ["webclaw-fetch/browser"]

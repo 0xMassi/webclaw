@@ -34,9 +34,25 @@ Over HTTP every request needs `Authorization: Bearer <token>` with the token in
 WEBCLAW_MCP_TOKEN, because anyone who reaches the server can make this machine
 fetch any URL. --no-auth turns that off.";
 
+fn load_env_file() {
+    let explicit = std::env::var_os("WEBCLAW_ENV_FILE").map(std::path::PathBuf::from);
+    let Some(path) = explicit
+        .clone()
+        .or_else(|| dirs::home_dir().map(|home| home.join(".webclaw").join(".env")))
+    else {
+        return;
+    };
+    match dotenvy::from_path(&path) {
+        Err(e) if explicit.is_some() || !e.not_found() => {
+            eprintln!("warning: could not load {}: {e}", path.display());
+        }
+        _ => {}
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    dotenvy::dotenv().ok();
+    load_env_file();
 
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())

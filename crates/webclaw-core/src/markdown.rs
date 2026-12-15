@@ -820,7 +820,6 @@ fn table_to_md(
     exclude: &HashSet<NodeId>,
     depth: usize,
 ) -> String {
-    // Collect all <td>/<th> cells grouped by row, and detect layout tables
     let mut raw_rows: Vec<Vec<ElementRef<'_>>> = Vec::new();
     let mut has_header = false;
     let mut is_layout = false;
@@ -859,7 +858,6 @@ fn table_to_md(
         return String::new();
     }
 
-    // Layout table: render each cell as a standalone block section
     if is_layout {
         let mut out = String::new();
         for row in &raw_rows {
@@ -877,7 +875,6 @@ fn table_to_md(
         return out;
     }
 
-    // Data table: render as markdown table
     let mut rows: Vec<Vec<String>> = raw_rows
         .iter()
         .map(|row| {
@@ -887,13 +884,26 @@ fn table_to_md(
         })
         .collect();
 
-    // Find max column count
     let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
     if cols == 0 {
         return String::new();
     }
 
-    // Normalize row lengths
+    if rows.len().saturating_mul(cols) > crate::tables::MAX_SLOTS {
+        return rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|c| c.trim())
+                    .filter(|c| !c.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
     for row in &mut rows {
         while row.len() < cols {
             row.push(String::new());
@@ -902,18 +912,15 @@ fn table_to_md(
 
     let mut out = String::new();
 
-    // Header row
     let header = &rows[0];
     out.push_str("| ");
     out.push_str(&header.join(" | "));
     out.push_str(" |\n");
 
-    // Separator
     out.push_str("| ");
     out.push_str(&(0..cols).map(|_| "---").collect::<Vec<_>>().join(" | "));
     out.push_str(" |\n");
 
-    // Data rows (skip first if it was a header)
     let start = if has_header { 1 } else { 0 };
     for row in &rows[start..] {
         out.push_str("| ");
@@ -1265,6 +1272,19 @@ mod tests {
         let root = doc.root_element();
         let base_url = base.and_then(|u| Url::parse(u).ok());
         convert(root, base_url.as_ref(), &HashSet::new())
+    }
+
+    #[test]
+    fn wide_and_tall_table_renders_as_plain_text() {
+        let mut html = String::from("<table><tr>");
+        html.push_str(&"<th>h</th>".repeat(2000));
+        html.push_str("</tr>");
+        html.push_str(&"<tr><td>v</td></tr>".repeat(2000));
+        html.push_str("</table>");
+        let (md, _, _) = convert_html(&html, None);
+        assert!(!md.contains("---"));
+        assert!(md.len() < html.len());
+        assert!(md.contains('v'));
     }
 
     #[test]

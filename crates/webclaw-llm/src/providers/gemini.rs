@@ -135,10 +135,6 @@ impl LlmProvider for GeminiProvider {
             &request.model
         };
 
-        // The model goes in the URL path (Gemini's API requires it there, unlike
-        // OpenAI/Anthropic which take it in the body), so reject anything that
-        // isn't a plain model identifier to prevent path/query injection from a
-        // caller-supplied `request.model`.
         if !is_safe_model_name(model) {
             return Err(LlmError::ProviderError(format!(
                 "invalid gemini model name: {model:?}"
@@ -147,8 +143,6 @@ impl LlmProvider for GeminiProvider {
 
         let body = self.request_body(request);
 
-        // API-key auth goes in the header, never the URL, so the key can't leak
-        // into request logs, proxies, or referrer headers.
         let url = format!("{}/models/{model}:generateContent", self.base_url);
         let resp = self
             .client
@@ -161,18 +155,14 @@ impl LlmProvider for GeminiProvider {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            let safe_text = text.chars().take(500).collect::<String>();
+            let safe_text = super::error_snippet(resp).await;
             return Err(LlmError::ProviderError(format!(
                 "gemini returned {status}: {safe_text}"
             )));
         }
 
-        // Cap response body size to defend against adversarial payloads.
         let json = super::response_json_capped(resp).await?;
 
-        // Gemini response: {"candidates":[{"content":{"parts":[{"text":"..."}]}}]}.
-        // A candidate may carry multiple text parts; concatenate them in order.
         let text = json["candidates"][0]["content"]["parts"]
             .as_array()
             .map(|parts| {
@@ -184,11 +174,6 @@ impl LlmProvider for GeminiProvider {
             .unwrap_or_default();
 
         if text.is_empty() {
-            // No usable text. Surface Gemini's finishReason (or a prompt-level
-            // block reason) so MAX_TOKENS — e.g. a "thinking" model that spent
-            // its whole maxOutputTokens budget on reasoning — and SAFETY blocks
-            // are visible in logs/telemetry instead of masquerading as a parse
-            // failure. The chain falls through to the next provider on any Err.
             let reason = json["candidates"][0]["finishReason"]
                 .as_str()
                 .or_else(|| json["promptFeedback"]["blockReason"].as_str())

@@ -152,16 +152,35 @@ fn unrendered_notice(_result: &SmartFetchResult) -> Option<&'static str> {
     None
 }
 
+const SESSION_ACCESS_ENV: &str = "WEBCLAW_ALLOW_SESSION_ACCESS";
+
+fn session_access_allowed() -> bool {
+    std::env::var_os(SESSION_ACCESS_ENV).is_some_and(|v| v == "1")
+}
+
 #[cfg(feature = "browser")]
 fn parse_actions(
     actions: Option<&[serde_json::Value]>,
+    persistent: bool,
+    allowed: bool,
 ) -> Result<Vec<webclaw_fetch::render::Action>, String> {
-    match actions {
-        None | Some([]) => Ok(Vec::new()),
+    let actions = match actions {
+        None | Some([]) => Vec::new(),
         Some(actions) => webclaw_fetch::render::parse_actions(
             &serde_json::to_string(actions).map_err(|e| e.to_string())?,
-        ),
+        )?,
+    };
+    if persistent
+        && !allowed
+        && actions
+            .iter()
+            .any(|a| matches!(a, webclaw_fetch::render::Action::ExecuteJavascript { .. }))
+    {
+        return Err(format!(
+            "executeJavascript would run in the persistent browser profile's logged-in sessions; the operator must set {SESSION_ACCESS_ENV}=1 to allow it"
+        ));
     }
+    Ok(actions)
 }
 
 fn citations(on: Option<bool>, format: &str, chunk: bool, tool: &str) -> Result<bool, String> {
@@ -333,16 +352,12 @@ impl WebclawMcp {
     pub async fn new() -> Self {
         let mut config = webclaw_fetch::FetchConfig::default();
 
-        // Load proxy config from env vars or local file
         if let Ok(proxy) = std::env::var("WEBCLAW_PROXY") {
             info!("using single proxy from WEBCLAW_PROXY");
             config.proxy = Some(proxy);
         }
 
-        let proxy_file = std::env::var("WEBCLAW_PROXY_FILE")
-            .ok()
-            .unwrap_or_else(|| "proxies.txt".to_string());
-        if std::path::Path::new(&proxy_file).exists()
+        if let Ok(proxy_file) = std::env::var("WEBCLAW_PROXY_FILE")
             && let Ok(pool) = webclaw_fetch::parse_proxy_file(&proxy_file)
             && !pool.is_empty()
         {
@@ -407,6 +422,14 @@ impl WebclawMcp {
     }
 
     #[cfg(feature = "browser")]
+    fn persistent(&self) -> bool {
+        self.fetch_config
+            .render
+            .as_ref()
+            .is_some_and(|r| r.pool.persistent())
+    }
+
+    #[cfg(feature = "browser")]
     async fn take_screenshot(
         &self,
         url: &str,
@@ -414,7 +437,7 @@ impl WebclawMcp {
         capture: Capture,
         actions: Option<&[serde_json::Value]>,
     ) -> Result<CallToolResult, String> {
-        let actions = parse_actions(actions)?;
+        let actions = parse_actions(actions, self.persistent(), session_access_allowed())?;
         let render = self
             .fetch_config
             .render
@@ -493,7 +516,11 @@ impl WebclawMcp {
         params: &ScrapeParams,
         sizes: Option<(usize, usize)>,
     ) -> Result<String, String> {
-        let actions = parse_actions(params.actions.as_deref())?;
+        let actions = parse_actions(
+            params.actions.as_deref(),
+            self.persistent(),
+            session_access_allowed(),
+        )?;
         if sizes.is_some()
             && actions
                 .iter()
@@ -723,6 +750,11 @@ impl WebclawMcp {
         {
             return Err("capture_types and capture_credentials need capture_network".into());
         }
+        if params.capture_credentials == Some(true) && !session_access_allowed() {
+            return Err(format!(
+                "capture_credentials returns Authorization and API-key headers; the operator must set {SESSION_ACCESS_ENV}=1 to allow it"
+            ));
+        }
         #[cfg(feature = "browser")]
         if params.actions.as_ref().is_some_and(|a| !a.is_empty())
             || params.capture_network.is_some()
@@ -856,13 +888,13 @@ impl WebclawMcp {
         }
         let config = webclaw_fetch::CrawlConfig {
             fetch,
-            max_depth: params.depth.unwrap_or(2) as usize,
+            max_depth: (params.depth.unwrap_or(2) as usize).min(10),
             max_pages: match params.max_pages {
-                Some(0) => None,
-                Some(n) => Some(n),
+                Some(0) => Some(500),
+                Some(n) => Some(n.min(500)),
                 None => Some(50),
             },
-            concurrency: params.concurrency.unwrap_or(5),
+            concurrency: params.concurrency.unwrap_or(5).clamp(1, 20),
             use_sitemap: params.use_sitemap.unwrap_or(false),
             respect_robots: !params.ignore_robots.unwrap_or(false),
             query: params.query.clone(),
@@ -1064,7 +1096,7 @@ impl WebclawMcp {
         }
         let format = params.format.as_deref().unwrap_or("markdown");
         let cite_links = citations(params.citations, format, false, "batch")?;
-        let concurrency = params.concurrency.unwrap_or(5);
+        let concurrency = params.concurrency.unwrap_or(5).clamp(1, 20);
         let url_refs: Vec<&str> = params.urls.iter().map(String::as_str).collect();
 
         let mut results = self
@@ -1898,6 +1930,17 @@ fn pick(
 mod tests {
     use super::{check_select, citations, slugify};
     use serde_json::json;
+
+    #[cfg(feature = "browser")]
+    #[test]
+    fn javascript_in_a_persistent_profile_needs_the_operator_opt_in() {
+        let js = [json!({"type": "executeJavascript", "code": "document.cookie"})];
+        let click = [json!({"type": "click", "selector": "a"})];
+        assert!(super::parse_actions(Some(&js), true, false).is_err());
+        assert!(super::parse_actions(Some(&js), true, true).is_ok());
+        assert!(super::parse_actions(Some(&js), false, false).is_ok());
+        assert!(super::parse_actions(Some(&click), true, false).is_ok());
+    }
 
     #[test]
     fn only_a_build_without_a_browser_flags_an_unrendered_page() {

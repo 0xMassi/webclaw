@@ -776,15 +776,6 @@ fn build_fetch_config(cli: &Cli) -> FetchConfig {
                 (None, Vec::new())
             }
         }
-    } else if std::path::Path::new("proxies.txt").exists() {
-        // Auto-load proxies.txt from working directory if present
-        match webclaw_fetch::parse_proxy_file("proxies.txt") {
-            Ok(pool) if !pool.is_empty() => {
-                eprintln!("loaded {} proxies from proxies.txt", pool.len());
-                (None, pool)
-            }
-            _ => (None, Vec::new()),
-        }
     } else {
         (None, Vec::new())
     };
@@ -794,23 +785,19 @@ fn build_fetch_config(cli: &Cli) -> FetchConfig {
         "en-US,en;q=0.9".to_string(),
     )]);
 
-    // Parse -H "Key: Value" flags
     for h in &cli.headers {
         if let Some((key, val)) = h.split_once(':') {
             headers.insert(key.trim().to_string(), val.trim().to_string());
         }
     }
 
-    // --cookie shorthand
     if let Some(ref cookie) = cli.cookie {
         headers.insert("Cookie".to_string(), cookie.clone());
     }
 
-    // --cookie-file: parse JSON array of {name, value, domain, ...}
     if let Some(ref path) = cli.cookie_file {
         match parse_cookie_file(path) {
             Ok(cookie_str) => {
-                // Merge with existing cookies if --cookie was also provided
                 if let Some(existing) = headers.get("Cookie") {
                     headers.insert("Cookie".to_string(), format!("{existing}; {cookie_str}"));
                 } else {
@@ -2935,15 +2922,13 @@ fn fire_webhook(url: &str, payload: &serde_json::Value) -> tokio::task::JoinHand
         serde_json::to_string(payload).unwrap_or_default()
     };
     tokio::spawn(async move {
-        // SSRF guard: a webhook URL is user-supplied and otherwise bypasses
-        // the fetch-layer protections, so resolve + reject private/internal
-        // destinations before sending the payload.
         if let Err(e) = webclaw_fetch::url_security::validate_public_http_url(&url).await {
             eprintln!("[webhook] refusing unsafe URL: {e}");
             return;
         }
         match reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
         {
             Ok(c) => match c
@@ -2956,7 +2941,7 @@ fn fire_webhook(url: &str, payload: &serde_json::Value) -> tokio::task::JoinHand
                 Ok(resp) => {
                     eprintln!(
                         "[webhook] POST {} -> {}",
-                        &url[..url.len().min(60)],
+                        url.chars().take(60).collect::<String>(),
                         resp.status()
                     );
                 }
@@ -3658,8 +3643,25 @@ async fn main() {
     webclaw_fetch::render::close_profiles().await;
 }
 
+fn load_env_file() {
+    let explicit = std::env::var_os("WEBCLAW_ENV_FILE").map(PathBuf::from);
+    let Some(path) = explicit.clone().or_else(|| {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(|home| PathBuf::from(home).join(".webclaw").join(".env"))
+    }) else {
+        return;
+    };
+    match dotenvy::from_path(&path) {
+        Err(e) if explicit.is_some() || !e.not_found() => {
+            eprintln!("warning: could not load {}: {e}", path.display());
+        }
+        _ => {}
+    }
+}
+
 async fn run() {
-    dotenvy::dotenv().ok();
+    load_env_file();
 
     let mut cli = Cli::parse();
     init_logging(cli.verbose);

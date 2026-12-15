@@ -17,11 +17,14 @@ mod routes;
 mod state;
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
     Router,
-    middleware::from_fn_with_state,
+    extract::{Request, State},
+    middleware::{Next, from_fn_with_state},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use clap::Parser;
@@ -30,7 +33,10 @@ use tower_http::trace::TraceLayer;
 use tracing::info;
 use tracing_subscriber::{EnvFilter, fmt};
 
+use crate::error::ApiError;
 use crate::state::AppState;
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -60,9 +66,19 @@ struct Args {
     #[arg(long, env = "WEBCLAW_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
 
+    /// Most `/v1/*` requests handled at once; the rest wait their turn.
+    /// Env: WEBCLAW_MAX_CONCURRENCY.
+    #[arg(long, env = "WEBCLAW_MAX_CONCURRENCY", default_value_t = 20)]
+    max_concurrency: usize,
+
     /// Tracing filter. Env: RUST_LOG.
     #[arg(long, env = "RUST_LOG", default_value = "info,webclaw_server=info")]
     log: String,
+
+    /// Allow in-process QuickJS evaluation of inline `<script>` tags.
+    /// Env: WEBCLAW_ALLOW_INLINE_JS. Off by default.
+    #[arg(long, env = "WEBCLAW_ALLOW_INLINE_JS", default_value_t = false)]
+    allow_inline_js: bool,
 }
 
 #[tokio::main]
@@ -75,14 +91,15 @@ async fn main() -> anyhow::Result<()> {
         .compact()
         .init();
 
-    if is_unspecified_addr(args.host)
-        && args.api_key.is_none()
-        && std::env::var_os("WEBCLAW_ALLOW_OPEN_PUBLIC").is_none()
-    {
-        anyhow::bail!(
-            "refusing to bind 0.0.0.0/[::] without WEBCLAW_API_KEY; set WEBCLAW_API_KEY or WEBCLAW_ALLOW_OPEN_PUBLIC=1 to override"
-        );
+    if let Some(reason) = refuse_to_start(
+        args.host,
+        args.api_key.as_deref(),
+        std::env::var_os("WEBCLAW_ALLOW_OPEN_PUBLIC").is_some(),
+    ) {
+        anyhow::bail!(reason);
     }
+
+    configure_inline_js(args.allow_inline_js)?;
 
     let state = AppState::new(args.api_key.clone())?;
 
@@ -101,6 +118,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/summarize", post(routes::summarize::summarize_route))
         .route("/diff", post(routes::diff::diff_route))
         .route("/brand", post(routes::brand::brand))
+        .layer(from_fn_with_state(
+            Arc::new(tokio::sync::Semaphore::new(args.max_concurrency.max(1))),
+            limit_work,
+        ))
         .layer(from_fn_with_state(state.clone(), auth::require_bearer));
     let open_mode = args.api_key.is_none();
     let v1 = if open_mode {
@@ -143,9 +164,88 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn is_unspecified_addr(addr: IpAddr) -> bool {
-    match addr {
-        IpAddr::V4(ip) => ip.is_unspecified(),
-        IpAddr::V6(ip) => ip.is_unspecified(),
+fn configure_inline_js(allow: bool) -> anyhow::Result<()> {
+    webclaw_core::set_inline_js_enabled(allow);
+    if allow && !webclaw_core::inline_js_enabled() {
+        anyhow::bail!(
+            "WEBCLAW_ALLOW_INLINE_JS is enabled, but webclaw-server was built without the quickjs feature"
+        );
+    }
+    Ok(())
+}
+
+async fn limit_work(
+    State(permits): State<Arc<tokio::sync::Semaphore>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let work = async {
+        let _permit = permits.acquire().await;
+        next.run(req).await
+    };
+    match tokio::time::timeout(REQUEST_TIMEOUT, work).await {
+        Ok(response) => response,
+        Err(_) => ApiError::Timeout.into_response(),
+    }
+}
+
+fn refuse_to_start(host: IpAddr, api_key: Option<&str>, allow_open: bool) -> Option<String> {
+    match api_key {
+        Some(key) if key.trim().is_empty() => {
+            Some("WEBCLAW_API_KEY is set but empty; set a real key or unset it".to_string())
+        }
+        None if !host.to_canonical().is_loopback() && !allow_open => Some(format!(
+            "refusing to bind {host} without WEBCLAW_API_KEY; set WEBCLAW_API_KEY or WEBCLAW_ALLOW_OPEN_PUBLIC=1 to override"
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_mode_only_on_loopback_unless_overridden() {
+        let lan: IpAddr = "192.168.1.10".parse().unwrap();
+        let any: IpAddr = "0.0.0.0".parse().unwrap();
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(refuse_to_start(lan, None, false).is_some());
+        assert!(refuse_to_start(any, None, false).is_some());
+        assert!(refuse_to_start("::".parse().unwrap(), None, false).is_some());
+        assert!(refuse_to_start(local, None, false).is_none());
+        assert!(refuse_to_start("::1".parse().unwrap(), None, false).is_none());
+        assert!(refuse_to_start(lan, None, true).is_none());
+        assert!(refuse_to_start(lan, Some("k"), false).is_none());
+    }
+
+    #[test]
+    fn empty_api_key_is_refused() {
+        let local: IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(refuse_to_start(local, Some(""), false).is_some());
+        assert!(refuse_to_start(local, Some("  "), true).is_some());
+    }
+
+    #[test]
+    fn inline_js_server_default_and_opt_in() {
+        let default_args = Args::parse_from(["webclaw-server"]);
+        assert!(!default_args.allow_inline_js);
+        configure_inline_js(default_args.allow_inline_js).unwrap();
+        assert!(!webclaw_core::inline_js_enabled());
+
+        let opt_in_args = Args::parse_from(["webclaw-server", "--allow-inline-js"]);
+        assert!(opt_in_args.allow_inline_js);
+        let result = configure_inline_js(opt_in_args.allow_inline_js);
+        #[cfg(feature = "quickjs")]
+        {
+            assert!(result.is_ok());
+            assert!(webclaw_core::inline_js_enabled());
+        }
+        #[cfg(not(feature = "quickjs"))]
+        {
+            assert!(result.is_err());
+            assert!(!webclaw_core::inline_js_enabled());
+        }
+        webclaw_core::set_inline_js_enabled(false);
     }
 }

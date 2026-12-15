@@ -78,10 +78,14 @@ EXPOSE 3000
 # unless WEBCLAW_ALLOW_OPEN_PUBLIC=1 is set explicitly for local testing.
 ENV WEBCLAW_HOST=0.0.0.0
 
+RUN useradd --system --create-home --uid 10001 webclaw
+
 # Entrypoint shim: forwards webclaw args/URL to the binary, but exec's other
 # commands directly so this image can be used as a FROM base with custom CMD.
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
+
+USER webclaw
 
 ENTRYPOINT ["docker-entrypoint.sh"]
 CMD ["webclaw", "--help"]

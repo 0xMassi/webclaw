@@ -253,7 +253,6 @@ runcmd:
 - ufw allow 22/tcp
 - ufw allow 80/tcp
 - ufw allow 443/tcp
-- ufw allow 3000/tcp
 - ufw --force enable
 
 # --- Docker (already installed on hetzner docker-ce image, but ensure compose) ---
@@ -305,7 +304,7 @@ wait_for_ssh() {
     info "Waiting for server to become reachable (this takes 1-3 minutes)..."
 
     for i in $(seq 1 $max_attempts); do
-        if ssh -o ConnectTimeout=3 -o StrictHostKeyChecking=no -o BatchMode=yes \
+        if ssh -o ConnectTimeout=3 -o StrictHostKeyChecking=accept-new -o BatchMode=yes \
             "root@$ip" "echo ok" &>/dev/null; then
             return 0
         fi
@@ -325,7 +324,7 @@ wait_for_docker() {
 
     for i in $(seq 1 $max_attempts); do
         local status
-        status=$(ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=no \
+        status=$(ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new \
             "root@$ip" "docker ps --filter name=webclaw --format '{{.Status}}' 2>/dev/null | head -1" 2>/dev/null || echo "")
 
         if [[ "$status" == *"Up"* ]]; then
@@ -351,7 +350,6 @@ get_ssh_keys() {
 # Main: create server
 # ---------------------------------------------------------------------------
 create_server() {
-    # Check for existing server
     local existing_id
     existing_id=$(get_server_id)
     if [[ -n "$existing_id" ]]; then
@@ -362,7 +360,6 @@ create_server() {
         exit 1
     fi
 
-    # Gather configuration
     echo
     printf "${BOLD}${GREEN}  webclaw Hetzner Deploy${RESET}\n"
     printf "${DIM}  One-click VPS deployment for webclaw REST API + Ollama${RESET}\n"
@@ -395,16 +392,13 @@ create_server() {
     read -r confirm
     [[ "$confirm" =~ ^[Yy]$ ]] || { info "Aborted."; exit 0; }
 
-    # Build cloud-init
     local user_data
     user_data=$(build_cloud_init "$AUTH_KEY" "$OPENAI_KEY" "$ANTHROPIC_KEY" "$DOMAIN" "$OLLAMA_MODEL")
 
-    # Get SSH keys
     local ssh_keys
     ssh_keys=$(get_ssh_keys)
     info "Found $(echo "$ssh_keys" | jq length) SSH key(s) in your Hetzner account."
 
-    # Create server
     info "Creating $SERVER_TYPE server in $LOCATION..."
     local create_payload
     create_payload=$(jq -n \
@@ -450,7 +444,6 @@ create_server() {
         echo
     fi
 
-    # Wait for SSH
     if wait_for_ssh "$server_ip"; then
         success "Server is reachable via SSH."
     else
@@ -458,7 +451,6 @@ create_server() {
         warn "Try: ssh root@$server_ip"
     fi
 
-    # Summary
     echo
     printf "${BOLD}${GREEN}  Deployment started.${RESET}\n"
     echo
@@ -474,11 +466,13 @@ create_server() {
     printf "  ${BOLD}Monitor build progress:${RESET}\n"
     printf "    ssh root@%s 'cd /opt/webclaw && docker compose logs -f'\n" "$server_ip"
     echo
-    printf "  ${BOLD}Test when ready:${RESET}\n"
-    printf "    curl http://%s:3000/health\n" "$server_ip"
+    printf "  ${BOLD}Test when ready${RESET} (the API listens on the server's loopback only;\n"
+    printf "  reach it through an SSH tunnel, or through the domain below):\n"
+    printf "    ssh -N -L 3000:127.0.0.1:3000 root@%s &\n" "$server_ip"
+    printf "    curl http://127.0.0.1:3000/health\n"
     echo
     printf "  ${BOLD}Scrape:${RESET}\n"
-    printf "    curl -X POST http://%s:3000/v1/scrape \\\\\n" "$server_ip"
+    printf "    curl -X POST http://127.0.0.1:3000/v1/scrape \\\\\n"
     printf "      -H 'Content-Type: application/json' \\\\\n"
     printf "      -H 'Authorization: Bearer <YOUR_AUTH_KEY>' \\\\\n"
     printf "      -d '{\"url\": \"https://example.com\"}'\n"

@@ -74,6 +74,11 @@ struct Args {
     /// Tracing filter. Env: RUST_LOG.
     #[arg(long, env = "RUST_LOG", default_value = "info,webclaw_server=info")]
     log: String,
+
+    /// Allow in-process QuickJS evaluation of inline `<script>` tags.
+    /// Env: WEBCLAW_ALLOW_INLINE_JS. Off by default.
+    #[arg(long, env = "WEBCLAW_ALLOW_INLINE_JS", default_value_t = false)]
+    allow_inline_js: bool,
 }
 
 #[tokio::main]
@@ -93,6 +98,8 @@ async fn main() -> anyhow::Result<()> {
     ) {
         anyhow::bail!(reason);
     }
+
+    configure_inline_js(args.allow_inline_js)?;
 
     let state = AppState::new(args.api_key.clone())?;
 
@@ -157,6 +164,16 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn configure_inline_js(allow: bool) -> anyhow::Result<()> {
+    webclaw_core::set_inline_js_enabled(allow);
+    if allow && !webclaw_core::inline_js_enabled() {
+        anyhow::bail!(
+            "WEBCLAW_ALLOW_INLINE_JS is enabled, but webclaw-server was built without the quickjs feature"
+        );
+    }
+    Ok(())
+}
+
 async fn limit_work(
     State(permits): State<Arc<tokio::sync::Semaphore>>,
     req: Request,
@@ -207,5 +224,28 @@ mod tests {
         let local: IpAddr = "127.0.0.1".parse().unwrap();
         assert!(refuse_to_start(local, Some(""), false).is_some());
         assert!(refuse_to_start(local, Some("  "), true).is_some());
+    }
+
+    #[test]
+    fn inline_js_server_default_and_opt_in() {
+        let default_args = Args::parse_from(["webclaw-server"]);
+        assert!(!default_args.allow_inline_js);
+        configure_inline_js(default_args.allow_inline_js).unwrap();
+        assert!(!webclaw_core::inline_js_enabled());
+
+        let opt_in_args = Args::parse_from(["webclaw-server", "--allow-inline-js"]);
+        assert!(opt_in_args.allow_inline_js);
+        let result = configure_inline_js(opt_in_args.allow_inline_js);
+        #[cfg(feature = "quickjs")]
+        {
+            assert!(result.is_ok());
+            assert!(webclaw_core::inline_js_enabled());
+        }
+        #[cfg(not(feature = "quickjs"))]
+        {
+            assert!(result.is_err());
+            assert!(!webclaw_core::inline_js_enabled());
+        }
+        webclaw_core::set_inline_js_enabled(false);
     }
 }

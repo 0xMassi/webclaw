@@ -147,10 +147,10 @@ fn check_stream_inflation_cap(doc: &Document) -> Result<(), PdfError> {
             continue;
         };
         let remaining = MAX_INFLATED_PDF_BYTES.saturating_sub(total);
-        let size = if has_flate_filter(&stream.dict) {
-            inflated_flate_size(&stream.content, remaining)
-        } else {
-            stream.content.len() as u64
+        let size = match flate_layers(&stream.dict) {
+            0 => stream.content.len() as u64,
+            1 => inflated_flate_size(&stream.content, remaining),
+            layers => stacked_flate_size(&stream.content, layers, remaining),
         };
         total = total.saturating_add(size);
         if total > MAX_INFLATED_PDF_BYTES {
@@ -162,14 +162,30 @@ fn check_stream_inflation_cap(doc: &Document) -> Result<(), PdfError> {
     Ok(())
 }
 
-fn has_flate_filter(dict: &Dictionary) -> bool {
+fn flate_layers(dict: &Dictionary) -> usize {
+    let is_flate =
+        |f: &Object| matches!(f, Object::Name(name) if name.as_slice() == b"FlateDecode");
     match dict.get(b"Filter") {
-        Ok(Object::Name(name)) => name.as_slice() == b"FlateDecode",
-        Ok(Object::Array(filters)) => filters
-            .iter()
-            .any(|f| matches!(f, Object::Name(name) if name.as_slice() == b"FlateDecode")),
-        _ => false,
+        Ok(filter @ Object::Name(_)) => usize::from(is_flate(filter)),
+        Ok(Object::Array(filters)) => filters.iter().filter(|f| is_flate(f)).count(),
+        _ => 0,
     }
+}
+
+fn stacked_flate_size(input: &[u8], layers: usize, limit: u64) -> u64 {
+    let mut reader: Box<dyn Read + '_> = Box::new(input);
+    for _ in 0..layers {
+        reader = Box::new(flate2::read::ZlibDecoder::new(reader));
+    }
+    let mut buf = [0u8; 8192];
+    let mut total = 0u64;
+    while total <= limit {
+        match reader.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => total += n as u64,
+        }
+    }
+    total.max(inflated_flate_size(input, limit))
 }
 
 fn inflated_flate_size(input: &[u8], limit: u64) -> u64 {
@@ -766,13 +782,29 @@ mod tests {
         assert!(matches!(result, Err(PdfError::InvalidPdf(msg)) if msg.contains("too large")));
     }
 
-    fn flate_pdf(uncompressed: &[u8]) -> Vec<u8> {
+    fn zlib(data: &[u8]) -> Vec<u8> {
         use flate2::{Compression, write::ZlibEncoder};
-        use pdf_extract::{Stream, dictionary};
         use std::io::Write;
-        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
-        enc.write_all(uncompressed).unwrap();
-        let compressed = enc.finish().unwrap();
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn flate_pdf(uncompressed: &[u8]) -> Vec<u8> {
+        flate_pdf_layers(uncompressed, 1)
+    }
+
+    fn flate_pdf_layers(uncompressed: &[u8], layers: usize) -> Vec<u8> {
+        use pdf_extract::{Stream, dictionary};
+        let mut compressed = uncompressed.to_vec();
+        for _ in 0..layers {
+            compressed = zlib(&compressed);
+        }
+        let filter: Object = if layers == 1 {
+            "FlateDecode".into()
+        } else {
+            vec![Object::Name(b"FlateDecode".to_vec()); layers].into()
+        };
 
         let mut doc = Document::with_version("1.5");
         let pages_id = doc.new_object_id();
@@ -780,7 +812,7 @@ mod tests {
             dictionary! {"Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"},
         );
         let resources = doc.add_object(dictionary! {"Font" => dictionary! {"F1" => font}});
-        let stream = Stream::new(dictionary! {"Filter" => "FlateDecode"}, compressed);
+        let stream = Stream::new(dictionary! {"Filter" => filter}, compressed);
         let content = doc.add_object(stream);
         let page = doc.add_object(
             dictionary! {"Type" => "Page", "Parent" => pages_id, "Contents" => content},
@@ -867,6 +899,24 @@ mod tests {
         ));
         let result = extract_pdf(&pdf, PdfMode::Auto).unwrap();
         assert!(result.text.contains("Encrypted PDF text"));
+    }
+
+    #[test]
+    fn stacked_flate_stream_bomb_is_rejected_before_extraction() {
+        let bomb = flate_pdf_layers(&vec![b' '; MAX_INFLATED_PDF_BYTES as usize + 1], 2);
+        assert!(bomb.len() < 64 * 1024, "{}", bomb.len());
+        let result = extract_pdf(&bomb, PdfMode::Auto);
+        assert!(
+            matches!(result, Err(PdfError::InvalidPdf(ref msg)) if msg.contains("inflate past")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn stacked_flate_pdf_under_cap_still_extracts() {
+        let pdf = flate_pdf_layers(b"BT /F1 12 Tf 10 10 Td (Stacked PDF text) Tj ET", 2);
+        let result = extract_pdf(&pdf, PdfMode::Auto).unwrap();
+        assert!(result.text.contains("Stacked PDF text"));
     }
 
     #[test]

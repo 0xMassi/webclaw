@@ -86,6 +86,11 @@ pub fn extract_pdf(bytes: &[u8], mode: PdfMode) -> Result<PdfResult, PdfError> {
             "PDF has too many pages ({page_count}, max {MAX_PDF_PAGES})"
         )));
     }
+    if doc.is_encrypted() {
+        return Err(PdfError::InvalidPdf(
+            "PDF is encrypted and needs a password".into(),
+        ));
+    }
     check_stream_inflation_cap(&doc)?;
     let metadata = read_metadata(&doc);
     drop(doc);
@@ -796,6 +801,72 @@ mod tests {
         assert!(
             matches!(result, Err(PdfError::InvalidPdf(msg)) if msg.contains("inflates past") || msg.contains("inflate past"))
         );
+    }
+
+    fn encrypt_with_empty_user_password(bytes: &[u8]) -> Vec<u8> {
+        encrypt_with_user_password(bytes, "")
+    }
+
+    fn encrypt_with_user_password(bytes: &[u8], user_password: &str) -> Vec<u8> {
+        use pdf_extract::{EncryptionState, EncryptionVersion, Permissions};
+        let mut doc = Document::load_mem(bytes).unwrap();
+        doc.trailer.set(
+            "ID",
+            vec![
+                Object::string_literal(b"0123456789abcdef".to_vec()),
+                Object::string_literal(b"0123456789abcdef".to_vec()),
+            ],
+        );
+        let state = EncryptionState::try_from(EncryptionVersion::V2 {
+            document: &doc,
+            owner_password: "owner",
+            user_password,
+            key_length: 128,
+            permissions: Permissions::all(),
+        })
+        .unwrap();
+        doc.encrypt(&state).unwrap();
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn encrypted_pdf_stream_bomb_is_rejected_before_extraction() {
+        let bomb =
+            encrypt_with_empty_user_password(&flate_pdf(&vec![
+                b' ';
+                MAX_INFLATED_PDF_BYTES as usize + 1
+            ]));
+        assert!(bomb.len() < 2 * 1024 * 1024);
+        assert!(Document::load_mem(&bomb).unwrap().was_encrypted());
+        let result = extract_pdf(&bomb, PdfMode::Auto);
+        assert!(
+            matches!(result, Err(PdfError::InvalidPdf(ref msg)) if msg.contains("inflate past")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn password_protected_pdf_is_refused() {
+        let pdf = encrypt_with_user_password(
+            &flate_pdf(b"BT /F1 12 Tf 10 10 Td (Secret) Tj ET"),
+            "hunter2",
+        );
+        let result = extract_pdf(&pdf, PdfMode::Auto);
+        assert!(
+            matches!(result, Err(PdfError::InvalidPdf(ref msg)) if msg.contains("needs a password")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn encrypted_pdf_under_cap_still_extracts() {
+        let pdf = encrypt_with_empty_user_password(&flate_pdf(
+            b"BT /F1 12 Tf 10 10 Td (Encrypted PDF text) Tj ET",
+        ));
+        let result = extract_pdf(&pdf, PdfMode::Auto).unwrap();
+        assert!(result.text.contains("Encrypted PDF text"));
     }
 
     #[test]

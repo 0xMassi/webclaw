@@ -22,12 +22,14 @@ use std::time::Duration;
 
 use axum::{
     Router,
+    body::{Body, HttpBody},
     extract::{Request, State},
     middleware::{Next, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use clap::Parser;
+use futures_util::StreamExt;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use tracing::info;
@@ -179,14 +181,41 @@ async fn limit_work(
     req: Request,
     next: Next,
 ) -> Response {
+    limit_work_until(permits, req, next, REQUEST_TIMEOUT).await
+}
+
+async fn limit_work_until(
+    permits: Arc<tokio::sync::Semaphore>,
+    req: Request,
+    next: Next,
+    timeout: Duration,
+) -> Response {
+    let deadline = tokio::time::Instant::now() + timeout;
     let work = async {
-        let _permit = permits.acquire().await;
-        next.run(req).await
+        let permit = permits.acquire_owned().await.ok();
+        (permit, next.run(req).await)
     };
-    match tokio::time::timeout(REQUEST_TIMEOUT, work).await {
-        Ok(response) => response,
-        Err(_) => ApiError::Timeout.into_response(),
+    let Ok((permit, response)) = tokio::time::timeout_at(deadline, work).await else {
+        return ApiError::Timeout.into_response();
+    };
+    let (parts, body) = response.into_parts();
+    if body.size_hint().exact().is_some() {
+        return Response::from_parts(parts, body);
     }
+    let guarded = futures_util::stream::unfold(
+        (
+            body.into_data_stream(),
+            permit,
+            Box::pin(tokio::time::sleep_until(deadline)),
+        ),
+        |(mut stream, permit, mut deadline)| async move {
+            tokio::select! {
+                chunk = stream.next() => chunk.map(|chunk| (chunk, (stream, permit, deadline))),
+                _ = &mut deadline => None,
+            }
+        },
+    );
+    Response::from_parts(parts, Body::from_stream(guarded))
 }
 
 fn refuse_to_start(host: IpAddr, api_key: Option<&str>, allow_open: bool) -> Option<String> {
@@ -204,6 +233,85 @@ fn refuse_to_start(host: IpAddr, api_key: Option<&str>, allow_open: bool) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn limited_app(permits: usize, timeout: Duration) -> Router {
+        let endless = || async {
+            Body::from_stream(futures_util::stream::pending::<
+                Result<axum::body::Bytes, std::convert::Infallible>,
+            >())
+        };
+        let permits = Arc::new(tokio::sync::Semaphore::new(permits));
+        Router::new()
+            .route("/stream", get(endless))
+            .route("/plain", get(|| async { "ok" }))
+            .layer(from_fn_with_state(
+                (permits, timeout),
+                |State((permits, timeout)): State<(Arc<tokio::sync::Semaphore>, Duration)>,
+                 req: Request,
+                 next: Next| limit_work_until(permits, req, next, timeout),
+            ))
+    }
+
+    async fn serve(app: Router) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    }
+
+    async fn open(addr: SocketAddr, path: &str) -> (tokio::net::TcpStream, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        conn.write_all(format!("GET {path} HTTP/1.1\r\nHost: t\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            conn.read_exact(&mut byte).await.unwrap();
+            head.push(byte[0]);
+        }
+        (conn, String::from_utf8(head).unwrap())
+    }
+
+    #[tokio::test]
+    async fn streamed_body_holds_its_permit_until_dropped() {
+        let addr = serve(limited_app(1, Duration::from_secs(300))).await;
+        let (first, head) = open(addr, "/stream").await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let blocked = tokio::time::timeout(Duration::from_millis(300), open(addr, "/plain")).await;
+        assert!(
+            blocked.is_err(),
+            "second request ran while a stream held the only permit"
+        );
+        drop(first);
+        let (_, head) = tokio::time::timeout(Duration::from_secs(5), open(addr, "/plain"))
+            .await
+            .expect("permit released when the stream was dropped");
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn streamed_body_ends_at_the_deadline() {
+        use tokio::io::AsyncReadExt;
+        let addr = serve(limited_app(1, Duration::from_millis(300))).await;
+        let (mut conn, _) = open(addr, "/stream").await;
+        let mut tail = Vec::new();
+        let mut buf = [0u8; 64];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !tail.ends_with(b"0\r\n\r\n") {
+                let n = conn.read(&mut buf).await.unwrap();
+                assert!(n > 0, "connection closed before the stream ended");
+                tail.extend_from_slice(&buf[..n]);
+            }
+        })
+        .await
+        .expect("stream stopped at the request deadline");
+        let (_, head) = tokio::time::timeout(Duration::from_secs(5), open(addr, "/plain"))
+            .await
+            .expect("permit released at the deadline");
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    }
 
     #[test]
     fn open_mode_only_on_loopback_unless_overridden() {

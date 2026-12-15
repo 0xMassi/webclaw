@@ -301,13 +301,7 @@ fn extract_spreadsheet(bytes: &[u8], label: &str) -> Result<String, FetchError> 
     use calamine::Reader;
 
     if bytes.starts_with(b"PK") {
-        let declared =
-            declared_zip_size(bytes).map_err(|e| FetchError::Build(format!("{label} zip: {e}")))?;
-        if declared > MAX_INFLATED_BYTES {
-            return Err(FetchError::BodyDecode(format!(
-                "{label} declares {declared} uncompressed bytes, over {MAX_INFLATED_BYTES}"
-            )));
-        }
+        check_zip_inflated_size(bytes, label)?;
     }
 
     let cursor = Cursor::new(bytes);
@@ -343,13 +337,37 @@ fn extract_spreadsheet(bytes: &[u8], label: &str) -> Result<String, FetchError> 
     Ok(sections.join("\n\n"))
 }
 
-fn declared_zip_size(bytes: &[u8]) -> zip::result::ZipResult<u64> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
-    let mut total = 0u64;
+fn check_zip_inflated_size(bytes: &[u8], label: &str) -> Result<(), FetchError> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|e| FetchError::Build(format!("{label} zip: {e}")))?;
+    let mut declared = 0u64;
     for i in 0..archive.len() {
-        total = total.saturating_add(archive.by_index_raw(i)?.size());
+        let entry = archive
+            .by_index_raw(i)
+            .map_err(|e| FetchError::Build(format!("{label} zip: {e}")))?;
+        declared = declared.saturating_add(entry.size());
+        if declared > MAX_INFLATED_BYTES {
+            return Err(FetchError::BodyDecode(format!(
+                "{label} declares {declared} uncompressed bytes, over {MAX_INFLATED_BYTES}"
+            )));
+        }
     }
-    Ok(total)
+    let mut inflated = 0u64;
+    for i in 0..archive.len() {
+        let remaining = MAX_INFLATED_BYTES.saturating_sub(inflated);
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| FetchError::Build(format!("{label} zip: {e}")))?;
+        let n = std::io::copy(&mut entry.take(remaining + 1), &mut std::io::sink())
+            .map_err(|e| FetchError::BodyDecode(format!("{label} read: {e}")))?;
+        inflated = inflated.saturating_add(n);
+        if inflated > MAX_INFLATED_BYTES {
+            return Err(FetchError::BodyDecode(format!(
+                "{label} inflates past {MAX_INFLATED_BYTES} bytes"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Convert a calamine cell value to a display string.

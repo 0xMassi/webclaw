@@ -4069,6 +4069,7 @@ dependencies = [
 name = "webclaw-pdf"
 version = "0.7.8"
 dependencies = [
+ "flate2",
  "pdf-extract",
  "thiserror",
  "tracing",

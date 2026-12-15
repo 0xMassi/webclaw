@@ -111,8 +111,7 @@ impl LlmProvider for AnthropicProvider {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            let safe_text = text.chars().take(500).collect::<String>();
+            let safe_text = super::error_snippet(resp).await;
             return Err(LlmError::ProviderError(format!(
                 "anthropic returned {status}: {safe_text}"
             )));

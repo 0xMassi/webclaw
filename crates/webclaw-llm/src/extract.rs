@@ -28,7 +28,7 @@ pub async fn extract_json(
             },
             Message {
                 role: "user".into(),
-                content: content.to_string(),
+                content: crate::clip_content(content),
             },
         ],
         temperature: Some(0.0),
@@ -63,7 +63,7 @@ pub async fn extract_with_prompt(
             },
             Message {
                 role: "user".into(),
-                content: content.to_string(),
+                content: crate::clip_content(content),
             },
         ],
         temperature: Some(0.0),

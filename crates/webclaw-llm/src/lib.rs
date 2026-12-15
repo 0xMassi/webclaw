@@ -17,3 +17,25 @@ pub use chain::ProviderChain;
 pub use clean::strip_thinking_tags;
 pub use error::LlmError;
 pub use provider::{CompletionRequest, LlmProvider, Message};
+
+const MAX_CONTENT_CHARS: usize = 400_000;
+
+pub(crate) fn clip_content(content: &str) -> String {
+    match content.char_indices().nth(MAX_CONTENT_CHARS) {
+        Some((end, _)) => content[..end].to_string(),
+        None => content.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn content_sent_to_the_provider_is_clipped_on_a_char_boundary() {
+        let long = "é".repeat(super::MAX_CONTENT_CHARS + 10);
+        assert_eq!(
+            super::clip_content(&long).chars().count(),
+            super::MAX_CONTENT_CHARS
+        );
+        assert_eq!(super::clip_content("short"), "short");
+    }
+}

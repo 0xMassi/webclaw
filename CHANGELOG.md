@@ -5,6 +5,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.7.10] - 2026-12-16
+
+Security release. It also carries the hardening tagged as v0.7.9, which was never published.
+
+### Security
+- **Size caps on compressed documents.** DOCX and XLSX archives, gzip sitemaps and PDF streams are measured as they inflate and refused past a fixed cap, and PDF extracted text is capped too. PDFs that stay encrypted after the empty-password attempt are refused instead of parsed.
+- **Bounded work on hostile HTML.** Table padding and rowspans are capped, and several scans that grew with the square of the page size are now linear.
+- **The CLI and MCP server no longer load `.env` or `proxies.txt` from the current directory.** They read `~/.webclaw/.env`, or the file named in `WEBCLAW_ENV_FILE`. `setup.sh` writes its config there.
+- **Self-hosted REST server limits.** Crawls stop at 500 pages and depth 10, batches at 100 URLs, at most `WEBCLAW_MAX_CONCURRENCY` requests run at once, and each request has a 300 s deadline. Streamed batch responses now hold their slot and deadline until the stream ends. The server refuses to start without an API key on a non-loopback address unless `WEBCLAW_ALLOW_OPEN_PUBLIC=1`.
+- **Browser sessions in the MCP server need an operator opt-in** (`WEBCLAW_ALLOW_SESSION_ACCESS=1`) before they run page scripts or keep credential headers.
+- **`npx @webclaw/mcp` verifies the binary checksum** and refuses to run when it cannot.
+- **Inline script evaluation is opt-in** in `webclaw-server` (`WEBCLAW_ALLOW_INLINE_JS=1`).
+- **Local rendering blocks non-HTTP schemes** and re-checks the final URL after page actions.
+- **LLM provider responses are read under a byte cap**, and page content is clipped before it is sent.
+- **Self-hosting templates bind to loopback** and run the container as a non-root user.
+- Dependency updates, including `calamine` 0.39.
+
 ## [0.7.8] - 2026-12-14
 
 ### Fixed

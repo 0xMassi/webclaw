@@ -45,6 +45,7 @@ const MAX_PDF_SIZE: usize = 50 * 1024 * 1024;
 const MAX_INFLATED_PDF_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_EXTRACTED_TEXT_BYTES: usize = 50 * 1024 * 1024;
 const MAX_PDF_PAGES: usize = 10_000;
+const MAX_FLATE_LAYERS: usize = 4;
 const PDF_HEADER_WINDOW: usize = 1_024;
 const PDF_WHITESPACE: &[u8] = b" \t\n\r\0\x0C";
 
@@ -148,6 +149,11 @@ fn check_stream_inflation_cap(doc: &Document) -> Result<(), PdfError> {
         };
         let remaining = MAX_INFLATED_PDF_BYTES.saturating_sub(total);
         let size = match flate_layers(&stream.dict) {
+            layers if layers > MAX_FLATE_LAYERS => {
+                return Err(PdfError::InvalidPdf(format!(
+                    "PDF stream has {layers} Flate filters, max {MAX_FLATE_LAYERS}"
+                )));
+            }
             0 => stream.content.len() as u64,
             1 => inflated_flate_size(&stream.content, remaining),
             layers => stacked_flate_size(&stream.content, layers, remaining),
@@ -964,6 +970,26 @@ mod tests {
         let result = extract_pdf(&bomb, PdfMode::Auto);
         assert!(
             matches!(result, Err(PdfError::InvalidPdf(ref msg)) if msg.contains("inflate past")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn many_flate_filters_are_refused_before_decoding() {
+        let mut doc = Document::load_mem(&flate_pdf(b" ")).unwrap();
+        for obj in doc.objects.values_mut() {
+            if let Object::Stream(stream) = obj {
+                stream.dict.set(
+                    "Filter",
+                    vec![Object::Name(b"FlateDecode".to_vec()); 50_000],
+                );
+            }
+        }
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).unwrap();
+        let result = extract_pdf(&pdf, PdfMode::Auto);
+        assert!(
+            matches!(result, Err(PdfError::InvalidPdf(ref msg)) if msg.contains("filters")),
             "{result:?}"
         );
     }

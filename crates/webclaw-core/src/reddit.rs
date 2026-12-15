@@ -699,6 +699,27 @@ fn render_node(el: ElementRef, out: &mut String) {
             out.push_str(t.trim_end_matches('\n'));
             out.push_str("\n```\n\n");
         }
+        "figure" if el.value().classes().any(|name| name == "rte-media") => {
+            // The enclosing anchor has no text, but links to the full image.
+            static IMAGE: std::sync::LazyLock<Selector> =
+                std::sync::LazyLock::new(|| Selector::parse("a[href] img").unwrap());
+            let image = el
+                .select(&IMAGE)
+                .next()
+                .and_then(|node| node.parent().and_then(ElementRef::wrap))
+                .and_then(|a| a.attr("href"))
+                .filter(|url| {
+                    (url.starts_with("https://preview.redd.it/")
+                        || url.starts_with("https://i.redd.it/"))
+                        && !url.contains(['(', ')', '<', '>'])
+                        && !url.contains(char::is_whitespace)
+                });
+            if let Some(url) = image {
+                out.push_str(&format!("![img]({url})\n\n"));
+            } else {
+                render_children(el, out);
+            }
+        }
         "a" => {
             let text: String = el.text().collect();
             let text = text.trim();
@@ -983,6 +1004,24 @@ mod tests {
         assert!(md.contains("> Quoted"));
         assert!(md.contains("```"));
         assert!(md.contains("fn main()"));
+    }
+
+    #[test]
+    fn comment_photos_keep_the_full_image_link() {
+        let doc = Html::parse_fragment(
+            r#"<shreddit-comment thingid="t1_c">
+            <div slot="comment" id="t1_c-comment-rtjson-content"><p>Photo</p><figure class="rte-media">
+            <a href="https://preview.redd.it/example.jpg?w=100&amp;h=200"><img src="thumb"></a></figure></div>
+            </shreddit-comment>"#,
+        );
+        let c = doc
+            .select(&Selector::parse("shreddit-comment").unwrap())
+            .next()
+            .unwrap();
+        assert_eq!(
+            comment_from_html(c, "").unwrap().body,
+            "Photo\n\n![img](https://preview.redd.it/example.jpg?w=100&h=200)"
+        );
     }
 
     #[test]

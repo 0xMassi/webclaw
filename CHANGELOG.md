@@ -10,12 +10,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 Security release. It also carries the hardening tagged as v0.7.9, which was never published.
 
 ### Security
-- **Size caps on compressed documents.** The parts webclaw reads from DOCX and XLSX files, gzip sitemaps and Flate-compressed PDF streams are measured as they inflate and refused past a fixed cap, and PDF extracted text is capped too. PDFs that stay encrypted after the empty-password attempt are refused instead of parsed.
+- **Size caps on compressed documents.** The parts webclaw reads from DOCX and XLSX files, gzip sitemaps and PDF streams compressed only with Flate (including stacked Flate layers) are measured as they inflate and refused past a fixed cap, and PDF extracted text is capped too. PDFs that stay encrypted after the empty-password attempt are refused instead of parsed.
 - **Bounded work on hostile HTML.** Table padding and rowspans are capped, and several scans that grew with the square of the page size are now linear.
 - **The CLI and MCP server no longer load `.env` or `proxies.txt` from the current directory.** They read `~/.webclaw/.env`, or the file named in `WEBCLAW_ENV_FILE`. `setup.sh` writes its config there.
 - **Self-hosted REST server limits.** Crawls stop at 500 pages and depth 10, batches at 100 URLs, at most `WEBCLAW_MAX_CONCURRENCY` requests run at once, and each request has a 300 s deadline. Streamed batch responses hold their slot until they finish, the client disconnects, or the deadline cuts them off, whether or not the client keeps reading. The server refuses to start without an API key on a non-loopback address unless `WEBCLAW_ALLOW_OPEN_PUBLIC=1`.
 - **Browser sessions in the MCP server need an operator opt-in** (`WEBCLAW_ALLOW_SESSION_ACCESS=1`) before they run page scripts or keep credential headers.
-- **`npx @webclaw/mcp` verifies the binary checksum** and refuses to run when it cannot. A cached binary for the pinned release is re-checked on every run; with `WEBCLAW_MCP_VERSION` set to another release, the binary is checked when it is downloaded.
+- **`npx @webclaw/mcp` verifies the binary checksum** and refuses to run when it cannot. A cached binary for the pinned release is re-checked on every run; with `WEBCLAW_MCP_VERSION` set to another release, the binary is checked when it is downloaded. A binary named by `WEBCLAW_MCP_BIN` is run as given, without a checksum check.
 - **Inline script evaluation is opt-in** in `webclaw-server` (`WEBCLAW_ALLOW_INLINE_JS=1`).
 - **Local rendering blocks non-HTTP schemes** and re-checks the final URL after page actions.
 - **LLM provider responses are read under a byte cap**, and page content is clipped before it is sent.

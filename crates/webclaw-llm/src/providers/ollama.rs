@@ -75,15 +75,12 @@ impl LlmProvider for OllamaProvider {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            let safe_text = text.chars().take(500).collect::<String>();
+            let safe_text = super::error_snippet(resp).await;
             return Err(LlmError::ProviderError(format!(
                 "ollama returned {status}: {safe_text}"
             )));
         }
 
-        // Cap response body size to defend against adversarial payloads
-        // or a runaway local model streaming gigabytes.
         let json = super::response_json_capped(resp).await?;
 
         let raw = json["message"]["content"]

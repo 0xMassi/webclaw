@@ -2935,15 +2935,13 @@ fn fire_webhook(url: &str, payload: &serde_json::Value) -> tokio::task::JoinHand
         serde_json::to_string(payload).unwrap_or_default()
     };
     tokio::spawn(async move {
-        // SSRF guard: a webhook URL is user-supplied and otherwise bypasses
-        // the fetch-layer protections, so resolve + reject private/internal
-        // destinations before sending the payload.
         if let Err(e) = webclaw_fetch::url_security::validate_public_http_url(&url).await {
             eprintln!("[webhook] refusing unsafe URL: {e}");
             return;
         }
         match reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
         {
             Ok(c) => match c
@@ -2956,7 +2954,7 @@ fn fire_webhook(url: &str, payload: &serde_json::Value) -> tokio::task::JoinHand
                 Ok(resp) => {
                     eprintln!(
                         "[webhook] POST {} -> {}",
-                        &url[..url.len().min(60)],
+                        url.chars().take(60).collect::<String>(),
                         resp.status()
                     );
                 }

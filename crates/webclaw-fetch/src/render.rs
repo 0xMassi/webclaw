@@ -2356,10 +2356,16 @@ fn private_address(
 }
 
 async fn is_public(url: &str) -> bool {
-    !url.starts_with("http")
-        || crate::url_security::validate_public_http_url(url)
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "http" | "https" => crate::url_security::validate_public_http_url(url)
             .await
-            .is_ok()
+            .is_ok(),
+        "ws" | "wss" | "file" => false,
+        _ => true,
+    }
 }
 
 fn same_document(request: &str, target: &Url) -> bool {
@@ -2764,6 +2770,26 @@ mod tests {
     use super::{Prefetched, RenderOptions, Renderer};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn request_guard_fails_closed_on_socket_and_file_schemes() {
+        for url in [
+            "ws://127.0.0.1:9222/devtools",
+            "wss://example.com/socket",
+            "file:///etc/passwd",
+            "http://127.0.0.1/",
+            "not a url",
+        ] {
+            assert!(!super::is_public(url).await, "{url}");
+        }
+        for url in [
+            "data:text/plain,hi",
+            "about:blank",
+            "blob:https://example.com/x",
+        ] {
+            assert!(super::is_public(url).await, "{url}");
+        }
+    }
 
     #[tokio::test]
     #[ignore = "launches Chrome"]

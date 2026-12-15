@@ -190,7 +190,10 @@ pub fn comment_from_html(c: scraper::ElementRef<'_>, op: &str) -> Option<RedditC
         author,
         body,
         score: attr(c, "score").and_then(|s| s.parse().ok()),
-        depth: attr(c, "depth").and_then(|d| d.parse().ok()).unwrap_or(0),
+        depth: attr(c, "depth")
+            .and_then(|d| d.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(MAX_DEPTH),
         created_utc: attr(c, "created"),
         replies: vec![],
     })
@@ -536,7 +539,7 @@ pub fn to_markdown(thread: &RedditThread) -> String {
     if !thread.comments.is_empty() {
         out.push_str("## Comments\n\n");
         for c in &thread.comments {
-            render_comment(c, &mut out);
+            render_comment(c, &mut out, 0);
         }
     }
 
@@ -566,9 +569,10 @@ fn listing_markdown(feed: &Feed) -> String {
     collapse_blank_lines(out.trim_end())
 }
 
-fn render_comment(c: &RedditComment, out: &mut String) {
-    let q = "> ".repeat(c.depth);
-    let blank = ">".repeat(c.depth);
+fn render_comment(c: &RedditComment, out: &mut String, nest: usize) {
+    let depth = c.depth.min(MAX_DEPTH);
+    let q = "> ".repeat(depth);
+    let blank = ">".repeat(depth);
     let mut line = vec![if c.is_op {
         format!("**u/{} [OP]**", c.author)
     } else {
@@ -586,8 +590,11 @@ fn render_comment(c: &RedditComment, out: &mut String) {
         out.push('\n');
     }
     out.push('\n');
+    if nest >= MAX_DEPTH {
+        return;
+    }
     for reply in &c.replies {
-        render_comment(reply, out);
+        render_comment(reply, out, nest + 1);
     }
 }
 
@@ -632,13 +639,15 @@ fn plain_text(md: &str) -> String {
         .join("\n")
 }
 
+const MAX_DEPTH: usize = 64;
+
 fn md_to_markdown(el: ElementRef) -> String {
     let mut out = String::new();
-    render_children(el, &mut out);
+    render_children(el, &mut out, 0);
     out.trim().to_string()
 }
 
-fn render_children(el: ElementRef, out: &mut String) {
+fn render_children(el: ElementRef, out: &mut String, depth: usize) {
     use scraper::node::Node;
     for child in el.children() {
         match child.value() {
@@ -646,7 +655,7 @@ fn render_children(el: ElementRef, out: &mut String) {
             Node::Text(t) => out.push_str(t.as_ref()),
             Node::Element(_) => {
                 if let Some(c) = ElementRef::wrap(child) {
-                    render_node(c, out);
+                    render_node(c, out, depth + 1);
                 }
             }
             _ => {}
@@ -654,11 +663,15 @@ fn render_children(el: ElementRef, out: &mut String) {
     }
 }
 
-fn render_node(el: ElementRef, out: &mut String) {
+fn render_node(el: ElementRef, out: &mut String, depth: usize) {
+    if depth > MAX_DEPTH {
+        out.extend(el.text());
+        return;
+    }
     match el.value().name() {
         "p" | "div" => {
             let mut inner = String::new();
-            render_children(el, &mut inner);
+            render_children(el, &mut inner, depth);
             let t = inner.trim();
             if !t.is_empty() {
                 out.push_str(t);
@@ -700,7 +713,6 @@ fn render_node(el: ElementRef, out: &mut String) {
             out.push_str("\n```\n\n");
         }
         "figure" if el.value().classes().any(|name| name == "rte-media") => {
-            // The enclosing anchor has no text, but links to the full image.
             static IMAGE: std::sync::LazyLock<Selector> =
                 std::sync::LazyLock::new(|| Selector::parse("a[href] img").unwrap());
             let image = el
@@ -717,7 +729,7 @@ fn render_node(el: ElementRef, out: &mut String) {
             if let Some(url) = image {
                 out.push_str(&format!("![img]({url})\n\n"));
             } else {
-                render_children(el, out);
+                render_children(el, out, depth);
             }
         }
         "a" => {
@@ -726,7 +738,6 @@ fn render_node(el: ElementRef, out: &mut String) {
             if !text.is_empty() {
                 let href = el.value().attr("href").unwrap_or("");
                 if href.starts_with("http://") || href.starts_with("https://") {
-                    // An auto-linked URL may already be inside literal Markdown.
                     if out.ends_with("](") && text == href {
                         out.push_str(text);
                     } else {
@@ -741,7 +752,7 @@ fn render_node(el: ElementRef, out: &mut String) {
         }
         "blockquote" => {
             let mut inner = String::new();
-            render_children(el, &mut inner);
+            render_children(el, &mut inner, depth);
             let trimmed = inner.trim();
             for line in trimmed.lines() {
                 out.push('>');
@@ -753,8 +764,8 @@ fn render_node(el: ElementRef, out: &mut String) {
             }
             out.push('\n');
         }
-        "ul" => render_list(el, false, 0, out),
-        "ol" => render_list(el, true, 0, out),
+        "ul" => render_list(el, false, 0, out, depth),
+        "ol" => render_list(el, true, 0, out, depth),
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
             let level = el
                 .value()
@@ -777,12 +788,16 @@ fn render_node(el: ElementRef, out: &mut String) {
             let t: String = el.text().collect();
             out.push_str(t.trim());
         }
-        _ => render_children(el, out),
+        _ => render_children(el, out, depth),
     }
 }
 
-fn render_list(list: ElementRef, ordered: bool, indent: usize, out: &mut String) {
+fn render_list(list: ElementRef, ordered: bool, indent: usize, out: &mut String, depth: usize) {
     use scraper::node::Node;
+    if depth > MAX_DEPTH {
+        out.extend(list.text());
+        return;
+    }
     let pad = "  ".repeat(indent);
     let mut n = 0;
     for li in list
@@ -798,7 +813,7 @@ fn render_list(list: ElementRef, ordered: bool, indent: usize, out: &mut String)
                 Node::Element(e) if e.name() == "ul" || e.name() == "ol" => {}
                 Node::Element(_) => {
                     if let Some(c) = ElementRef::wrap(child) {
-                        render_node(c, &mut inline);
+                        render_node(c, &mut inline, depth + 1);
                     }
                 }
                 _ => {}
@@ -813,8 +828,8 @@ fn render_list(list: ElementRef, ordered: bool, indent: usize, out: &mut String)
 
         for child in li.children().filter_map(ElementRef::wrap) {
             match child.value().name() {
-                "ul" => render_list(child, false, indent + 1, out),
-                "ol" => render_list(child, true, indent + 1, out),
+                "ul" => render_list(child, false, indent + 1, out, depth + 1),
+                "ol" => render_list(child, true, indent + 1, out, depth + 1),
                 _ => {}
             }
         }
@@ -980,6 +995,43 @@ mod tests {
         let html = format!("<html>{}é{}", "a".repeat(505), "b".repeat(100));
         assert!(!html.is_char_boundary(512));
         assert!(try_extract(&html, THREAD).is_none());
+    }
+
+    #[test]
+    fn deeply_nested_markup_renders_without_unbounded_recursion() {
+        let depth = 3_000;
+        let html = format!(
+            r#"<div class="md">{}deep{}{}</div>"#,
+            "<blockquote>".repeat(depth),
+            "</blockquote>".repeat(depth),
+            "<ul><li>x".repeat(depth),
+        );
+        let md = std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(move || {
+                let html = Html::parse_fragment(&html);
+                let el = html
+                    .select(&Selector::parse(".md").unwrap())
+                    .next()
+                    .unwrap();
+                md_to_markdown(el)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(md.contains("deep"));
+    }
+
+    #[test]
+    fn comment_depth_attribute_is_capped() {
+        let html = Html::parse_fragment(
+            r#"<shreddit-comment thingid="t1_c1" author="a" depth="99999999"><div id="t1_c1-comment-rtjson-content" slot="comment"><p>hi</p></div></shreddit-comment>"#,
+        );
+        let el = html
+            .select(&Selector::parse("shreddit-comment").unwrap())
+            .next()
+            .unwrap();
+        assert_eq!(comment_from_html(el, "").unwrap().depth, MAX_DEPTH);
     }
 
     #[test]

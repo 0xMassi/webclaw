@@ -7,6 +7,8 @@ use tracing::debug;
 
 use crate::error::FetchError;
 
+const MAX_INFLATED_BYTES: u64 = 100 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocType {
     Docx,
@@ -132,13 +134,19 @@ fn extract_docx(bytes: &[u8]) -> Result<String, FetchError> {
         zip::ZipArchive::new(cursor).map_err(|e| FetchError::Build(format!("DOCX zip: {e}")))?;
 
     let xml = {
-        let mut file = archive
+        let file = archive
             .by_name("word/document.xml")
             .map_err(|e| FetchError::Build(format!("DOCX missing document.xml: {e}")))?;
-        let mut buf = String::new();
-        file.read_to_string(&mut buf)
+        let mut buf = Vec::new();
+        file.take(MAX_INFLATED_BYTES + 1)
+            .read_to_end(&mut buf)
             .map_err(|e| FetchError::BodyDecode(format!("DOCX read: {e}")))?;
-        buf
+        if buf.len() as u64 > MAX_INFLATED_BYTES {
+            return Err(FetchError::BodyDecode(format!(
+                "DOCX document.xml inflates past {MAX_INFLATED_BYTES} bytes"
+            )));
+        }
+        String::from_utf8(buf).map_err(|e| FetchError::BodyDecode(format!("DOCX read: {e}")))?
     };
 
     parse_docx_xml(&xml)
@@ -292,6 +300,10 @@ fn extract_xls(bytes: &[u8]) -> Result<String, FetchError> {
 fn extract_spreadsheet(bytes: &[u8], label: &str) -> Result<String, FetchError> {
     use calamine::Reader;
 
+    if bytes.starts_with(b"PK") {
+        check_zip_inflated_size(bytes, label)?;
+    }
+
     let cursor = Cursor::new(bytes);
     let mut workbook: calamine::Sheets<_> = calamine::open_workbook_auto_from_rs(cursor)
         .map_err(|e| FetchError::Build(format!("{label} open: {e}")))?;
@@ -323,6 +335,39 @@ fn extract_spreadsheet(bytes: &[u8], label: &str) -> Result<String, FetchError> 
     }
 
     Ok(sections.join("\n\n"))
+}
+
+fn check_zip_inflated_size(bytes: &[u8], label: &str) -> Result<(), FetchError> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|e| FetchError::Build(format!("{label} zip: {e}")))?;
+    let mut declared = 0u64;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index_raw(i)
+            .map_err(|e| FetchError::Build(format!("{label} zip: {e}")))?;
+        declared = declared.saturating_add(entry.size());
+        if declared > MAX_INFLATED_BYTES {
+            return Err(FetchError::BodyDecode(format!(
+                "{label} declares {declared} uncompressed bytes, over {MAX_INFLATED_BYTES}"
+            )));
+        }
+    }
+    let mut inflated = 0u64;
+    for i in 0..archive.len() {
+        let remaining = MAX_INFLATED_BYTES.saturating_sub(inflated);
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| FetchError::Build(format!("{label} zip: {e}")))?;
+        let n = std::io::copy(&mut entry.take(remaining + 1), &mut std::io::sink())
+            .map_err(|e| FetchError::BodyDecode(format!("{label} read: {e}")))?;
+        inflated = inflated.saturating_add(n);
+        if inflated > MAX_INFLATED_BYTES {
+            return Err(FetchError::BodyDecode(format!(
+                "{label} inflates past {MAX_INFLATED_BYTES} bytes"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Convert a calamine cell value to a display string.
@@ -525,6 +570,47 @@ mod tests {
         let md = extract_xlsx(&xlsx).unwrap();
         assert!(md.contains("## Sheet: Prices"), "{md}");
         assert!(md.contains("tea") && md.contains('3'), "{md}");
+    }
+
+    fn zip_with(name: &str, data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .compression_level(Some(1));
+        w.start_file(name, opts).unwrap();
+        w.write_all(data).unwrap();
+        w.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn docx_bomb_is_rejected_at_the_inflate_cap() {
+        let bomb = zip_with(
+            "word/document.xml",
+            &vec![b' '; MAX_INFLATED_BYTES as usize + 1],
+        );
+        assert!(bomb.len() < 2 * 1024 * 1024);
+        let err = extract_docx(&bomb).unwrap_err().to_string();
+        assert!(err.contains("inflates past"), "{err}");
+    }
+
+    #[test]
+    fn docx_under_the_cap_still_parses() {
+        let docx = zip_with(
+            "word/document.xml",
+            b"<w:document><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>",
+        );
+        assert!(extract_docx(&docx).unwrap().contains("Hello"));
+    }
+
+    #[test]
+    fn spreadsheet_declaring_a_huge_size_is_rejected_before_parsing() {
+        let bomb = zip_with(
+            "xl/worksheets/sheet1.xml",
+            &vec![b' '; MAX_INFLATED_BYTES as usize + 1],
+        );
+        let err = extract_xlsx(&bomb).unwrap_err().to_string();
+        assert!(err.contains("uncompressed bytes"), "{err}");
     }
 
     // --- Content-type detection ---

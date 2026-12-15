@@ -26,6 +26,7 @@ use crate::error::FetchError;
 /// more than three levels deep — a top index → per-section index →
 /// per-month index → urlset is already four hops. Three cut those off.
 const MAX_RECURSION_DEPTH: usize = 5;
+const MAX_SITEMAP_INFLATED_BYTES: u64 = 50 * 1024 * 1024;
 const SITEMAP_CONCURRENCY: usize = 8;
 
 /// Common sitemap paths to try when robots.txt doesn't list any.
@@ -229,9 +230,15 @@ pub(crate) fn decode_sitemap_body(body: &[u8]) -> Option<String> {
     if body.starts_with(&[0x1f, 0x8b]) {
         use std::io::Read;
 
-        let mut decoder = flate2::read::GzDecoder::new(body);
         let mut out = String::new();
-        match decoder.read_to_string(&mut out) {
+        match flate2::read::GzDecoder::new(body)
+            .take(MAX_SITEMAP_INFLATED_BYTES + 1)
+            .read_to_string(&mut out)
+        {
+            Ok(_) if out.len() as u64 > MAX_SITEMAP_INFLATED_BYTES => {
+                warn!("gzipped sitemap inflates past {MAX_SITEMAP_INFLATED_BYTES} bytes");
+                None
+            }
             Ok(_) => Some(out),
             Err(e) => {
                 warn!(error = %e, "failed to gunzip sitemap body");
@@ -943,6 +950,18 @@ mod tests {
         let entries = parse_urlset(&decoded);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].url, "https://example.com/gz-page");
+    }
+
+    #[test]
+    fn gzip_bomb_is_refused_at_the_inflate_cap() {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder
+            .write_all(&vec![b' '; MAX_SITEMAP_INFLATED_BYTES as usize + 1])
+            .unwrap();
+        let gz = encoder.finish().unwrap();
+        assert!(gz.len() < 2 * 1024 * 1024);
+        assert!(decode_sitemap_body(&gz).is_none());
     }
 
     #[test]

@@ -10,6 +10,7 @@ pub use error::PdfError;
 // pdf-extract re-exports all of lopdf via `pub use lopdf::*`
 use pdf_extract::{Dictionary, Document, Object};
 use std::collections::HashSet;
+use std::io::Read;
 use std::ops::Range;
 use tracing::debug;
 
@@ -40,7 +41,9 @@ pub struct PdfMetadata {
     pub creator: Option<String>,
 }
 
-const MAX_PDF_SIZE: usize = 50 * 1024 * 1024; // 50MB
+const MAX_PDF_SIZE: usize = 50 * 1024 * 1024;
+const MAX_INFLATED_PDF_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_EXTRACTED_TEXT_BYTES: usize = 50 * 1024 * 1024;
 const MAX_PDF_PAGES: usize = 10_000;
 const PDF_HEADER_WINDOW: usize = 1_024;
 const PDF_WHITESPACE: &[u8] = b" \t\n\r\0\x0C";
@@ -83,6 +86,7 @@ pub fn extract_pdf(bytes: &[u8], mode: PdfMode) -> Result<PdfResult, PdfError> {
             "PDF has too many pages ({page_count}, max {MAX_PDF_PAGES})"
         )));
     }
+    check_stream_inflation_cap(&doc)?;
     let metadata = read_metadata(&doc);
     drop(doc);
 
@@ -90,15 +94,26 @@ pub fn extract_pdf(bytes: &[u8], mode: PdfMode) -> Result<PdfResult, PdfError> {
 
     let text = match std::panic::catch_unwind(|| spaced_text(bytes)) {
         Ok(Ok(text)) => text,
+        Ok(Err(SpacedTextError::TooLarge)) => {
+            return Err(PdfError::InvalidPdf(format!(
+                "PDF extracted text exceeds {MAX_EXTRACTED_TEXT_BYTES} bytes"
+            )));
+        }
         _ => {
             tracing::warn!("PDF layout extraction failed; trying text-only extraction");
             let doc = Document::load_mem(bytes).map_err(|e| PdfError::InvalidPdf(e.to_string()))?;
             let pages: Vec<_> = doc.get_pages().into_keys().collect();
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let extracted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 doc.extract_text(&pages)
             }))
             .map_err(|_| PdfError::ExtractionFailed("text parser panicked".into()))?
-            .map_err(|e| PdfError::ExtractionFailed(e.to_string()))?
+            .map_err(|e| PdfError::ExtractionFailed(e.to_string()))?;
+            if extracted.len() > MAX_EXTRACTED_TEXT_BYTES {
+                return Err(PdfError::InvalidPdf(format!(
+                    "PDF extracted text exceeds {MAX_EXTRACTED_TEXT_BYTES} bytes"
+                )));
+            }
+            extracted
         }
     };
 
@@ -120,18 +135,78 @@ pub fn extract_pdf(bytes: &[u8], mode: PdfMode) -> Result<PdfResult, PdfError> {
     })
 }
 
-fn spaced_text(bytes: &[u8]) -> Result<String, pdf_extract::OutputError> {
-    let mut doc = Document::load_mem(bytes)?;
+fn check_stream_inflation_cap(doc: &Document) -> Result<(), PdfError> {
+    let mut total = 0u64;
+    for obj in doc.objects.values() {
+        let Object::Stream(stream) = obj else {
+            continue;
+        };
+        let remaining = MAX_INFLATED_PDF_BYTES.saturating_sub(total);
+        let size = if has_flate_filter(&stream.dict) {
+            inflated_flate_size(&stream.content, remaining)
+        } else {
+            stream.content.len() as u64
+        };
+        total = total.saturating_add(size);
+        if total > MAX_INFLATED_PDF_BYTES {
+            return Err(PdfError::InvalidPdf(format!(
+                "PDF streams inflate past {MAX_INFLATED_PDF_BYTES} bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn has_flate_filter(dict: &Dictionary) -> bool {
+    match dict.get(b"Filter") {
+        Ok(Object::Name(name)) => name.as_slice() == b"FlateDecode",
+        Ok(Object::Array(filters)) => filters
+            .iter()
+            .any(|f| matches!(f, Object::Name(name) if name.as_slice() == b"FlateDecode")),
+        _ => false,
+    }
+}
+
+fn inflated_flate_size(input: &[u8], limit: u64) -> u64 {
+    if input.is_empty() {
+        return 0;
+    }
+    let cap = limit.saturating_add(1);
+    let mut decoder = flate2::read::ZlibDecoder::new(input).take(cap);
+    match std::io::copy(&mut decoder, &mut std::io::sink()) {
+        Ok(n) => n,
+        Err(_) if input.len() > 2 => {
+            let mut raw = flate2::read::DeflateDecoder::new(&input[2..]).take(cap);
+            std::io::copy(&mut raw, &mut std::io::sink()).unwrap_or(input.len() as u64)
+        }
+        Err(_) => input.len() as u64,
+    }
+}
+
+enum SpacedTextError {
+    TooLarge,
+    Output,
+}
+
+fn spaced_text(bytes: &[u8]) -> Result<String, SpacedTextError> {
+    let mut doc = Document::load_mem(bytes).map_err(|_| SpacedTextError::Output)?;
     if doc.is_encrypted() {
-        doc.decrypt("")?;
+        doc.decrypt("").map_err(|_| SpacedTextError::Output)?;
     }
     let mut output = SpacedText::default();
-    pdf_extract::output_doc(&doc, &mut output)?;
+    if let Err(err) = pdf_extract::output_doc(&doc, &mut output) {
+        if output.overflow {
+            return Err(SpacedTextError::TooLarge);
+        }
+        let _ = err;
+        return Err(SpacedTextError::Output);
+    }
     Ok(output.text)
 }
 
 struct SpacedText {
     text: String,
+    overflow: bool,
     last_end: f64,
     last_y: f64,
     first_char: bool,
@@ -142,6 +217,7 @@ impl Default for SpacedText {
     fn default() -> Self {
         Self {
             text: String::new(),
+            overflow: false,
             last_end: 100_000.,
             last_y: 0.,
             first_char: false,
@@ -189,6 +265,13 @@ impl pdf_extract::OutputDev for SpacedText {
             if x > self.last_end + size * 0.1 {
                 self.text.push(' ');
             }
+        }
+        if self.text.len().saturating_add(char.len()).saturating_add(3) > MAX_EXTRACTED_TEXT_BYTES {
+            self.overflow = true;
+            return Err(pdf_extract::OutputError::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "extracted PDF text exceeds limit",
+            )));
         }
         self.text.push_str(char);
         self.first_char = false;
@@ -676,6 +759,50 @@ mod tests {
         let big = vec![0u8; MAX_PDF_SIZE + 1];
         let result = extract_pdf(&big, PdfMode::Auto);
         assert!(matches!(result, Err(PdfError::InvalidPdf(msg)) if msg.contains("too large")));
+    }
+
+    fn flate_pdf(uncompressed: &[u8]) -> Vec<u8> {
+        use flate2::{Compression, write::ZlibEncoder};
+        use pdf_extract::{Stream, dictionary};
+        use std::io::Write;
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(uncompressed).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font = doc.add_object(
+            dictionary! {"Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"},
+        );
+        let resources = doc.add_object(dictionary! {"Font" => dictionary! {"F1" => font}});
+        let stream = Stream::new(dictionary! {"Filter" => "FlateDecode"}, compressed);
+        let content = doc.add_object(stream);
+        let page = doc.add_object(
+            dictionary! {"Type" => "Page", "Parent" => pages_id, "Contents" => content},
+        );
+        doc.objects.insert(pages_id, dictionary! {"Type" => "Pages", "Kids" => vec![Object::Reference(page)], "Count" => 1, "Resources" => resources, "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()]}.into());
+        let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages_id});
+        doc.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn compressed_pdf_stream_bomb_is_rejected_before_extraction() {
+        let bomb = flate_pdf(&vec![b' '; MAX_INFLATED_PDF_BYTES as usize + 1]);
+        assert!(bomb.len() < 2 * 1024 * 1024);
+        let result = extract_pdf(&bomb, PdfMode::Auto);
+        assert!(
+            matches!(result, Err(PdfError::InvalidPdf(msg)) if msg.contains("inflates past") || msg.contains("inflate past"))
+        );
+    }
+
+    #[test]
+    fn compressed_pdf_under_cap_still_extracts() {
+        let pdf = flate_pdf(b"BT /F1 12 Tf 10 10 Td (Compressed PDF text) Tj ET");
+        let result = extract_pdf(&pdf, PdfMode::Auto).unwrap();
+        assert!(result.text.contains("Compressed PDF text"));
     }
 
     #[test]

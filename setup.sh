@@ -228,7 +228,7 @@ configure_env() {
     local env_dir
     env_dir="$(dirname "$ENV_FILE")"
     [[ -d "$env_dir" ]] || install -d -m 700 "$env_dir"
-    if [[ -n "$(find "$env_dir" -maxdepth 0 \( ! -user "$(id -u)" -o -perm -g+w -o -perm -o+w \))" ]]; then
+    if [[ -n "$(find -H "$env_dir" -maxdepth 0 \( ! -user "$(id -u)" -o -perm -g+w -o -perm -o+w \))" ]]; then
         error "$env_dir is owned by another account or writable by others; choose a private WEBCLAW_ENV_FILE."
         return 1
     fi

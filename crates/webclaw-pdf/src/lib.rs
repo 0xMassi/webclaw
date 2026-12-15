@@ -178,46 +178,20 @@ fn flate_layers(dict: &Dictionary) -> usize {
     }
 }
 
-struct CountedRead<R> {
-    inner: R,
-    count: std::rc::Rc<std::cell::Cell<u64>>,
-    limit: u64,
-}
-
-impl<R: Read> Read for CountedRead<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.count.get() > self.limit {
-            return Err(std::io::Error::other(
-                "Flate layer passed the inflation cap",
-            ));
-        }
-        let n = self.inner.read(buf)?;
-        self.count.set(self.count.get().saturating_add(n as u64));
-        Ok(n)
-    }
-}
-
 fn stacked_flate_size(input: &[u8], layers: usize, limit: u64) -> u64 {
-    let counts: Vec<_> = (0..layers)
-        .map(|_| std::rc::Rc::new(std::cell::Cell::new(0u64)))
-        .collect();
-    let mut reader: Box<dyn Read + '_> = Box::new(input);
-    for count in &counts {
-        reader = Box::new(CountedRead {
-            inner: flate2::read::ZlibDecoder::new(reader),
-            count: std::rc::Rc::clone(count),
-            limit,
-        });
-    }
-    let largest = || counts.iter().map(|c| c.get()).max().unwrap_or(0);
-    let mut buf = [0u8; 8192];
-    while largest() <= limit {
-        match reader.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+    let mut layer = input.to_vec();
+    let mut largest = 0u64;
+    for _ in 0..layers {
+        let mut decoded = Vec::new();
+        let mut reader = flate2::read::ZlibDecoder::new(layer.as_slice()).take(limit + 1);
+        let _ = reader.read_to_end(&mut decoded);
+        largest = largest.max(decoded.len() as u64);
+        if largest > limit || decoded.is_empty() {
+            break;
         }
+        layer = decoded;
     }
-    largest().max(inflated_flate_size(input, limit))
+    largest.max(inflated_flate_size(input, limit))
 }
 
 fn inflated_flate_size(input: &[u8], limit: u64) -> u64 {
@@ -1012,6 +986,17 @@ mod tests {
             measured < limit + 256 * 1024,
             "decoded {measured} bytes past a {limit}-byte budget"
         );
+    }
+
+    #[test]
+    fn trailing_bytes_after_an_inner_zlib_stream_are_counted() {
+        let mut middle = zlib(b"X");
+        middle.extend(std::iter::repeat_n(b'A', 5 * 1024 * 1024));
+        let encoded = zlib(&zlib(&middle));
+        let limit = 1024 * 1024;
+        let measured = stacked_flate_size(&encoded, 3, limit);
+        assert!(measured > limit, "{measured}");
+        assert!(measured <= limit + 64 * 1024, "{measured}");
     }
 
     #[test]

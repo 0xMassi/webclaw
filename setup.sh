@@ -473,7 +473,7 @@ print_summary() {
     printf "  ${BOLD}Docs:${RESET}    %s/README.md\n" "$SCRIPT_DIR"
     echo
     printf "  ${DIM}Tip: Add to PATH for convenience:${RESET}\n"
-    printf "    export PATH=\"%s/target/release:\$PATH\"\n" "$SCRIPT_DIR"
+    printf "    export PATH=%q:\"\$PATH\"\n" "$SCRIPT_DIR/target/release"
     echo
 }
 

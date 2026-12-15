@@ -64,6 +64,7 @@ prompt_yn() {
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_ENV_FILE="$HOME/.webclaw/.env"
 ENV_FILE="${WEBCLAW_ENV_FILE:-$DEFAULT_ENV_FILE}"
+[[ "$ENV_FILE" == /* ]] || ENV_FILE="$PWD/$ENV_FILE"
 export WEBCLAW_ENV_FILE="$ENV_FILE"
 
 # ---------------------------------------------------------------------------

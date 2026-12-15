@@ -183,6 +183,10 @@ secure_env_file() {
         fi
     done
     ENV_FILE="$env_dir/$(basename "$ENV_FILE")"
+    if [[ -L "$ENV_FILE" ]]; then
+        error "$ENV_FILE is a symlink; point WEBCLAW_ENV_FILE at the real file."
+        exit 1
+    fi
     export WEBCLAW_ENV_FILE="$ENV_FILE"
 }
 

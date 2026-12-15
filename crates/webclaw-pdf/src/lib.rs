@@ -172,20 +172,39 @@ fn flate_layers(dict: &Dictionary) -> usize {
     }
 }
 
-fn stacked_flate_size(input: &[u8], layers: usize, limit: u64) -> u64 {
-    let mut reader: Box<dyn Read + '_> = Box::new(input);
-    for _ in 0..layers {
-        reader = Box::new(flate2::read::ZlibDecoder::new(reader));
+struct CountedRead<R> {
+    inner: R,
+    count: std::rc::Rc<std::cell::Cell<u64>>,
+}
+
+impl<R: Read> Read for CountedRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.count.set(self.count.get().saturating_add(n as u64));
+        Ok(n)
     }
+}
+
+fn stacked_flate_size(input: &[u8], layers: usize, limit: u64) -> u64 {
+    let counts: Vec<_> = (0..layers)
+        .map(|_| std::rc::Rc::new(std::cell::Cell::new(0u64)))
+        .collect();
+    let mut reader: Box<dyn Read + '_> = Box::new(input);
+    for count in &counts {
+        reader = Box::new(CountedRead {
+            inner: flate2::read::ZlibDecoder::new(reader),
+            count: std::rc::Rc::clone(count),
+        });
+    }
+    let largest = || counts.iter().map(|c| c.get()).max().unwrap_or(0);
     let mut buf = [0u8; 8192];
-    let mut total = 0u64;
-    while total <= limit {
+    while largest() <= limit {
         match reader.read(&mut buf) {
             Ok(0) | Err(_) => break,
-            Ok(n) => total += n as u64,
+            Ok(_) => {}
         }
     }
-    total.max(inflated_flate_size(input, limit))
+    largest().max(inflated_flate_size(input, limit))
 }
 
 fn inflated_flate_size(input: &[u8], limit: u64) -> u64 {
@@ -905,6 +924,43 @@ mod tests {
     fn stacked_flate_stream_bomb_is_rejected_before_extraction() {
         let bomb = flate_pdf_layers(&vec![b' '; MAX_INFLATED_PDF_BYTES as usize + 1], 2);
         assert!(bomb.len() < 64 * 1024, "{}", bomb.len());
+        let result = extract_pdf(&bomb, PdfMode::Auto);
+        assert!(
+            matches!(result, Err(PdfError::InvalidPdf(ref msg)) if msg.contains("inflate past")),
+            "{result:?}"
+        );
+    }
+
+    fn zlib_of_empty_stored_blocks(blocks: usize, last: u8) -> Vec<u8> {
+        let mut out = vec![0x78, 0x01];
+        for _ in 0..blocks {
+            out.extend_from_slice(&[0x00, 0x00, 0x00, 0xff, 0xff]);
+        }
+        out.extend_from_slice(&[0x01, 0x01, 0x00, 0xfe, 0xff, last]);
+        let (mut a, mut b) = (1u32, 0u32);
+        a = (a + u32::from(last)) % 65521;
+        b = (b + a) % 65521;
+        out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn oversized_middle_flate_layer_is_rejected() {
+        let middle = zlib_of_empty_stored_blocks(MAX_INFLATED_PDF_BYTES as usize / 5 + 1, b' ');
+        assert!(middle.len() as u64 > MAX_INFLATED_PDF_BYTES);
+        let mut doc = Document::load_mem(&flate_pdf(b" ")).unwrap();
+        let encoded = zlib(&zlib(&middle));
+        assert!(encoded.len() < 2 * 1024 * 1024, "{}", encoded.len());
+        for obj in doc.objects.values_mut() {
+            if let Object::Stream(stream) = obj {
+                stream
+                    .dict
+                    .set("Filter", vec![Object::Name(b"FlateDecode".to_vec()); 3]);
+                stream.set_content(encoded.clone());
+            }
+        }
+        let mut bomb = Vec::new();
+        doc.save_to(&mut bomb).unwrap();
         let result = extract_pdf(&bomb, PdfMode::Auto);
         assert!(
             matches!(result, Err(PdfError::InvalidPdf(ref msg)) if msg.contains("inflate past")),

@@ -9,6 +9,7 @@
   "mcpName": "io.github.0xMassi/webclaw",
   "files": [
     "webclaw-mcp.mjs",
+    "checksums.json",
     "README.md"
   ],
   "engines": {

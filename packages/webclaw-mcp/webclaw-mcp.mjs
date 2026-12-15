@@ -1,23 +1,4 @@
 #!/usr/bin/env node
-/**
- * @webclaw/mcp — zero-install launcher for the webclaw MCP server.
- *
- * `npx -y @webclaw/mcp` resolves a prebuilt `webclaw-mcp` binary (downloaded
- * once from the pinned GitHub release, then cached) and execs it as an MCP
- * stdio server. This is what makes webclaw introspectable/installable in MCP
- * clients and registries (Claude Desktop, Cursor, Glama, Smithery, ...) without
- * a Rust build.
- *
- * HARD RULE: stdout carries the MCP JSON-RPC stream. Every diagnostic this
- * launcher emits MUST go to stderr, or it corrupts the protocol. Never
- * console.log here — only logErr().
- *
- * Overrides (env):
- *   WEBCLAW_MCP_BIN      absolute path to a webclaw-mcp binary; skip download
- *   WEBCLAW_MCP_VERSION  release tag to install (default: pinned RELEASE_TAG)
- *   WEBCLAW_MCP_CACHE    cache root (default: ~/.cache/webclaw)
- *   GITHUB_TOKEN         only used to fetch SHA256SUMS if rate-limited
- */
 
 import {
   existsSync,
@@ -141,8 +122,43 @@ function extract(archivePath, destDir) {
   }
 }
 
+function pinnedChecksums() {
+  try {
+    const sums = JSON.parse(
+      readFileSync(new URL("./checksums.json", import.meta.url), "utf8"),
+    );
+    return sums.tag === RELEASE_TAG ? sums : null;
+  } catch {
+    return null;
+  }
+}
+
+async function releaseSha256(base, assetName) {
+  const apiHeaders = process.env.GITHUB_TOKEN
+    ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` }
+    : {};
+  let sums;
+  try {
+    sums = (await getBuffer(`${base}/SHA256SUMS`, apiHeaders)).toString("utf8");
+  } catch (e) {
+    throw new Error(`cannot verify ${assetName}: SHA256SUMS unavailable (${e.message})`);
+  }
+  const line = sums
+    .split("\n")
+    .find((l) => l.trim().split(/\s+/)[1] === assetName);
+  if (!line) throw new Error(`cannot verify ${assetName}: not listed in SHA256SUMS`);
+  return line.trim().split(/\s+/)[0];
+}
+
+function verify(path, expected, label) {
+  const actual = sha256(path);
+  if (actual !== expected) {
+    rmSync(path, { force: true });
+    throw new Error(`checksum mismatch for ${label}: expected ${expected}, got ${actual}`);
+  }
+}
+
 async function ensureBinary() {
-  // 0. Explicit local binary (dev / offline / CI).
   const override = process.env.WEBCLAW_MCP_BIN;
   if (override) {
     if (!existsSync(override)) {
@@ -151,10 +167,6 @@ async function ensureBinary() {
     return override;
   }
 
-  // 1. Cache hit for this release.
-  if (existsSync(CACHED_BIN)) return CACHED_BIN;
-
-  // 2. Download, verify, extract, cache.
   const tgt = target();
   if (!tgt) {
     throw new Error(
@@ -162,9 +174,28 @@ async function ensureBinary() {
         `(https://github.com/${REPO}/releases) and set WEBCLAW_MCP_BIN`,
     );
   }
+  const pinned = pinnedChecksums();
+  const binarySha = pinned?.binaries?.[tgt];
+  const otherRelease = !pinned && Boolean(process.env.WEBCLAW_MCP_VERSION);
+
+  if (existsSync(CACHED_BIN)) {
+    if (binarySha ? sha256(CACHED_BIN) === binarySha : otherRelease) return CACHED_BIN;
+    logErr(`cached ${BIN_NAME} cannot be verified against this package; downloading again`);
+    rmSync(CACHED_BIN, { force: true });
+  }
+
   const ext = IS_WINDOWS ? "zip" : "tar.gz";
   const assetName = `webclaw-${RELEASE_TAG}-${tgt}.${ext}`;
   const base = `https://github.com/${REPO}/releases/download/${RELEASE_TAG}`;
+  const archiveSha = otherRelease
+    ? await releaseSha256(base, assetName)
+    : pinned?.archives?.[assetName];
+  if (!archiveSha || (!otherRelease && !binarySha)) {
+    throw new Error(
+      `no checksum for ${assetName} in this package; refusing to run an unverified binary ` +
+        `(set WEBCLAW_MCP_BIN to a binary you trust)`,
+    );
+  }
 
   mkdirSync(CACHE_DIR, { recursive: true });
   const archivePath = join(CACHE_DIR, assetName);
@@ -172,49 +203,20 @@ async function ensureBinary() {
 
   logErr(`fetching ${assetName} (first run for ${RELEASE_TAG}) ...`);
   await getFile(`${base}/${assetName}`, tmpPath);
-
-  // Verify against the release SHA256SUMS. If the sums file can't be fetched we
-  // proceed with a warning rather than hard-failing an otherwise-good install.
-  try {
-    const apiHeaders = process.env.GITHUB_TOKEN
-      ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` }
-      : {};
-    const sums = (await getBuffer(`${base}/SHA256SUMS`, apiHeaders)).toString(
-      "utf8",
-    );
-    const line = sums.split("\n").find((l) => l.trim().endsWith(assetName));
-    const expected = line ? line.trim().split(/\s+/)[0] : null;
-    if (expected) {
-      const actual = sha256(tmpPath);
-      if (actual !== expected) {
-        rmSync(tmpPath, { force: true });
-        throw new Error(
-          `checksum mismatch for ${assetName}: expected ${expected}, got ${actual}`,
-        );
-      }
-    } else {
-      logErr(
-        `warning: ${assetName} not found in SHA256SUMS — skipping verification`,
-      );
-    }
-  } catch (e) {
-    if (/checksum mismatch/.test(e.message)) throw e;
-    logErr(`warning: could not verify checksum (${e.message}) — proceeding`);
-  }
+  verify(tmpPath, archiveSha, assetName);
 
   renameSync(tmpPath, archivePath);
   extract(archivePath, CACHE_DIR);
 
-  // Archives hold a top-level `webclaw-<tag>-<target>/` dir with all binaries.
   const extractedDir = join(CACHE_DIR, `webclaw-${RELEASE_TAG}-${tgt}`);
   const extractedBin = join(extractedDir, BIN_NAME);
   if (!existsSync(extractedBin)) {
     throw new Error(`binary missing after extract: ${extractedBin}`);
   }
+  if (binarySha) verify(extractedBin, binarySha, BIN_NAME);
   copyFileSync(extractedBin, CACHED_BIN);
   if (!IS_WINDOWS) chmodSync(CACHED_BIN, 0o755);
 
-  // Drop the archive and the extra binaries; keep only the cached webclaw-mcp.
   try {
     rmSync(extractedDir, { recursive: true, force: true });
     rmSync(archivePath, { force: true });

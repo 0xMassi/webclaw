@@ -203,6 +203,8 @@ async fn limit_work_until(
         return Response::from_parts(parts, body);
     }
     let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let finished_by_task = Arc::clone(&finished);
     tokio::spawn(async move {
         let _permit = permit;
         let mut stream = body.into_data_stream();
@@ -214,15 +216,32 @@ async fn limit_work_until(
                 _ = tx.closed() => None,
                 _ = &mut expired => None,
             };
-            let Some(chunk) = chunk else { break };
+            let Some(chunk) = chunk else {
+                finished_by_task.store(!expired.is_elapsed(), std::sync::atomic::Ordering::Release);
+                break;
+            };
             tokio::select! {
                 sent = tx.send(chunk) => if sent.is_err() { break },
                 _ = &mut expired => break,
             }
         }
     });
-    let guarded = futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|chunk| (chunk, rx))
+    let guarded = futures_util::stream::unfold(Some(rx), move |rx| {
+        let finished = Arc::clone(&finished);
+        async move {
+            let mut rx = rx?;
+            match rx.recv().await {
+                Some(chunk) => Some((chunk, Some(rx))),
+                None if finished.load(std::sync::atomic::Ordering::Acquire) => None,
+                None => Some((
+                    Err(axum::Error::new(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "request deadline exceeded",
+                    ))),
+                    None,
+                )),
+            }
+        }
     });
     Response::from_parts(parts, Body::from_stream(guarded))
 }
@@ -264,6 +283,25 @@ mod tests {
                 }),
             )
             .route("/plain", get(|| async { "ok" }))
+            .route(
+                "/partial",
+                get(|| async {
+                    let first = futures_util::stream::once(async {
+                        Ok::<_, std::convert::Infallible>(axum::body::Bytes::from_static(
+                            b"{\"url\":\"a\"}\n",
+                        ))
+                    });
+                    Body::from_stream(first.chain(futures_util::stream::pending()))
+                }),
+            )
+            .route(
+                "/complete",
+                get(|| async {
+                    Body::from_stream(futures_util::stream::once(async {
+                        Ok::<_, std::convert::Infallible>(axum::body::Bytes::from_static(b"done\n"))
+                    }))
+                }),
+            )
             .layer(from_fn_with_state(
                 (permits, timeout),
                 |State((permits, timeout)): State<(Arc<tokio::sync::Semaphore>, Duration)>,
@@ -311,26 +349,48 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     }
 
-    #[tokio::test]
-    async fn streamed_body_ends_at_the_deadline() {
+    async fn read_to_close(conn: &mut tokio::net::TcpStream) -> Vec<u8> {
         use tokio::io::AsyncReadExt;
+        let mut all = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), conn.read_to_end(&mut all))
+            .await
+            .expect("connection closed")
+            .ok();
+        all
+    }
+
+    #[tokio::test]
+    async fn timed_out_stream_is_cut_off_not_completed() {
         let addr = serve(limited_app(1, Duration::from_millis(300))).await;
-        let (mut conn, _) = open(addr, "/stream").await;
+        let (mut conn, _) = open(addr, "/partial").await;
+        let body = read_to_close(&mut conn).await;
+        assert!(String::from_utf8_lossy(&body).contains("{\"url\":\"a\"}"));
+        assert!(
+            !body.ends_with(b"0\r\n\r\n"),
+            "a timed-out stream must not end with the final chunk"
+        );
+        let (_, head) = tokio::time::timeout(Duration::from_secs(5), open(addr, "/plain"))
+            .await
+            .expect("permit released at the deadline");
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn finished_stream_still_ends_cleanly() {
+        use tokio::io::AsyncReadExt;
+        let addr = serve(limited_app(1, Duration::from_secs(300))).await;
+        let (mut conn, _) = open(addr, "/complete").await;
         let mut tail = Vec::new();
         let mut buf = [0u8; 64];
         tokio::time::timeout(Duration::from_secs(5), async {
             while !tail.ends_with(b"0\r\n\r\n") {
                 let n = conn.read(&mut buf).await.unwrap();
-                assert!(n > 0, "connection closed before the stream ended");
+                assert!(n > 0, "connection closed before the final chunk");
                 tail.extend_from_slice(&buf[..n]);
             }
         })
         .await
-        .expect("stream stopped at the request deadline");
-        let (_, head) = tokio::time::timeout(Duration::from_secs(5), open(addr, "/plain"))
-            .await
-            .expect("permit released at the deadline");
-        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        .expect("finished stream ends with the final chunk");
     }
 
     #[tokio::test]

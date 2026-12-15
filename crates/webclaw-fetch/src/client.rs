@@ -446,7 +446,6 @@ pub struct FetchClient {
     render: Option<crate::render::RenderConfig>,
     #[cfg(feature = "browser")]
     headers: Vec<(String, String)>,
-    #[cfg(feature = "browser")]
     follow_redirects: bool,
 }
 
@@ -610,7 +609,6 @@ impl FetchClient {
             render: config.render.clone(),
             #[cfg(feature = "browser")]
             headers: config.headers.clone().into_iter().collect(),
-            #[cfg(feature = "browser")]
             follow_redirects: config.follow_redirects,
         })
     }
@@ -997,6 +995,36 @@ impl FetchClient {
         body: &str,
         extra: &[(&str, &str)],
     ) -> Result<FetchResult, FetchError> {
+        self.post_encoded(url, body, "application/json", extra)
+            .await
+    }
+
+    /// Submit URL-encoded fields once. Use a client with redirects disabled
+    /// so the form data cannot be resubmitted to another origin.
+    pub async fn post_form(
+        &self,
+        url: &str,
+        fields: &[(&str, &str)],
+    ) -> Result<FetchResult, FetchError> {
+        if self.follow_redirects {
+            return Err(FetchError::Build(
+                "form submission requires redirects disabled".into(),
+            ));
+        }
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(fields.iter().copied())
+            .finish();
+        self.post_encoded(url, &body, "application/x-www-form-urlencoded", &[])
+            .await
+    }
+
+    async fn post_encoded(
+        &self,
+        url: &str,
+        body: &str,
+        content_type: &str,
+        extra: &[(&str, &str)],
+    ) -> Result<FetchResult, FetchError> {
         self.within_budget(Instant::now(), url, async {
             let parsed_url = crate::url_security::validate_public_http_url(url).await?;
             let url = parsed_url.as_str();
@@ -1004,7 +1032,7 @@ impl FetchClient {
             let client = self.pick_client(url);
             let mut req = client
                 .post(url)
-                .header("content-type", "application/json")
+                .header("content-type", content_type)
                 .body(body.to_string());
             for (name, value) in extra {
                 req = req.header(*name, *value);
@@ -2312,6 +2340,26 @@ mod tests {
             "<p>through</p>"
         );
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn forms_require_a_non_redirecting_client_and_a_public_target() {
+        let default = FetchClient::new(FetchConfig::default()).unwrap();
+        assert!(
+            matches!(default.post_form("https://example.com/", &[]).await,
+            Err(FetchError::Build(message)) if message.contains("redirects disabled"))
+        );
+        let client = FetchClient::new(FetchConfig {
+            follow_redirects: false,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            client
+                .post_form("http://127.0.0.1/", &[("cursor", "test")])
+                .await
+                .is_err()
+        );
     }
 
     #[test]

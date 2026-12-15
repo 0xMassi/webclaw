@@ -165,6 +165,37 @@ fn post_from_html(el: ElementRef, body: Option<String>) -> Option<RedditPost> {
     })
 }
 
+/// Extract one comment, keeping nested replies separate from its body.
+/// The caller is responsible for matching the post and parent identifiers.
+pub fn comment_from_html(c: scraper::ElementRef<'_>, op: &str) -> Option<RedditComment> {
+    static COMMENT_BODY: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
+        Selector::parse(r#"[slot="comment"]"#).expect("valid selector")
+    });
+    let id = attr(c, "thingid")?;
+    let own = format!("{id}-comment-rtjson-content");
+    let body = c
+        .select(&COMMENT_BODY)
+        .find(|b| b.value().attr("id") == Some(own.as_str()))
+        .map(md_to_markdown)
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| {
+            c.value()
+                .attr("is-comment-deleted")
+                .map(|_| "[deleted]".to_string())
+        })?;
+    let author = attr(c, "author").unwrap_or_else(|| "[deleted]".to_string());
+    Some(RedditComment {
+        id: Some(id.trim_start_matches("t1_").to_string()),
+        is_op: !op.is_empty() && author == op,
+        author,
+        body,
+        score: attr(c, "score").and_then(|s| s.parse().ok()),
+        depth: attr(c, "depth").and_then(|d| d.parse().ok()).unwrap_or(0),
+        created_utc: attr(c, "created"),
+        replies: vec![],
+    })
+}
+
 fn thread_from_html(doc: &Html, url: &str) -> Option<RedditThread> {
     static POST: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
         Selector::parse("shreddit-post[post-title]").expect("valid selector")
@@ -175,9 +206,6 @@ fn thread_from_html(doc: &Html, url: &str) -> Option<RedditThread> {
     });
     static COMMENT: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
         Selector::parse("shreddit-comment[thingid]").expect("valid selector")
-    });
-    static COMMENT_BODY: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
-        Selector::parse(r#"[slot="comment"]"#).expect("valid selector")
     });
     let body = doc
         .select(&BODY)
@@ -191,31 +219,7 @@ fn thread_from_html(doc: &Html, url: &str) -> Option<RedditThread> {
     let op = post.as_ref().map(|p| p.author.clone()).unwrap_or_default();
     let comments: Vec<RedditComment> = doc
         .select(&COMMENT)
-        .filter_map(|c| {
-            let id = attr(c, "thingid")?;
-            let own = format!("{id}-comment-rtjson-content");
-            let body = c
-                .select(&COMMENT_BODY)
-                .find(|b| b.value().attr("id") == Some(own.as_str()))
-                .map(md_to_markdown)
-                .filter(|text| !text.trim().is_empty())
-                .or_else(|| {
-                    c.value()
-                        .attr("is-comment-deleted")
-                        .map(|_| "[deleted]".to_string())
-                })?;
-            let author = attr(c, "author").unwrap_or_else(|| "[deleted]".to_string());
-            Some(RedditComment {
-                id: Some(id.trim_start_matches("t1_").to_string()),
-                is_op: !op.is_empty() && author == op,
-                author,
-                body,
-                score: attr(c, "score").and_then(|s| s.parse().ok()),
-                depth: attr(c, "depth").and_then(|d| d.parse().ok()).unwrap_or(0),
-                created_utc: attr(c, "created"),
-                replies: vec![],
-            })
-        })
+        .filter_map(|c| comment_from_html(c, &op))
         .collect();
     if post.is_none() && comments.is_empty() {
         return None;
@@ -701,7 +705,12 @@ fn render_node(el: ElementRef, out: &mut String) {
             if !text.is_empty() {
                 let href = el.value().attr("href").unwrap_or("");
                 if href.starts_with("http://") || href.starts_with("https://") {
-                    out.push_str(&format!("[{text}]({href})"));
+                    // An auto-linked URL may already be inside literal Markdown.
+                    if out.ends_with("](") && text == href {
+                        out.push_str(text);
+                    } else {
+                        out.push_str(&format!("[{text}]({href})"));
+                    }
                 } else if href.starts_with('/') {
                     out.push_str(&format!("[{text}](https://www.reddit.com{href})"));
                 } else {
@@ -984,6 +993,12 @@ mod tests {
         );
         let el = abs.select(&sel).next().unwrap();
         assert!(md_to_markdown(el).contains("[this](https://example.com/x)"));
+
+        let literal = Html::parse_fragment(
+            r#"<div class="md">[source](<a href="https://example.com/x">https://example.com/x</a>)</div>"#,
+        );
+        let el = literal.select(&sel).next().unwrap();
+        assert_eq!(md_to_markdown(el), "[source](https://example.com/x)");
 
         let rel = Html::parse_fragment(
             r#"<div class="md"><p><a href="/r/rust/wiki/faq">faq</a></p></div>"#,

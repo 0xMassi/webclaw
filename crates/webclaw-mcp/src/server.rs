@@ -333,16 +333,12 @@ impl WebclawMcp {
     pub async fn new() -> Self {
         let mut config = webclaw_fetch::FetchConfig::default();
 
-        // Load proxy config from env vars or local file
         if let Ok(proxy) = std::env::var("WEBCLAW_PROXY") {
             info!("using single proxy from WEBCLAW_PROXY");
             config.proxy = Some(proxy);
         }
 
-        let proxy_file = std::env::var("WEBCLAW_PROXY_FILE")
-            .ok()
-            .unwrap_or_else(|| "proxies.txt".to_string());
-        if std::path::Path::new(&proxy_file).exists()
+        if let Ok(proxy_file) = std::env::var("WEBCLAW_PROXY_FILE")
             && let Ok(pool) = webclaw_fetch::parse_proxy_file(&proxy_file)
             && !pool.is_empty()
         {

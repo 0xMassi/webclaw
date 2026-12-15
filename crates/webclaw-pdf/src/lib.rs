@@ -199,14 +199,26 @@ fn inflated_flate_size(input: &[u8], limit: u64) -> u64 {
         return 0;
     }
     let cap = limit.saturating_add(1);
-    let mut decoder = flate2::read::ZlibDecoder::new(input).take(cap);
-    match std::io::copy(&mut decoder, &mut std::io::sink()) {
-        Ok(n) => n,
-        Err(_) if input.len() > 2 => {
-            let mut raw = flate2::read::DeflateDecoder::new(&input[2..]).take(cap);
-            std::io::copy(&mut raw, &mut std::io::sink()).unwrap_or(input.len() as u64)
+    let (zlib, finished) = inflated_len(flate2::read::ZlibDecoder::new(input).take(cap));
+    if finished {
+        return zlib;
+    }
+    let raw = input.get(2..).map_or(0, |body| {
+        inflated_len(flate2::read::DeflateDecoder::new(body).take(cap)).0
+    });
+    zlib.max(raw).max(input.len() as u64)
+}
+
+fn inflated_len(mut reader: impl Read) -> (u64, bool) {
+    let mut buf = [0u8; 32 * 1024];
+    let mut total = 0u64;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return (total, true),
+            Ok(n) => total += n as u64,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return (total, false),
         }
-        Err(_) => input.len() as u64,
     }
 }
 
@@ -986,6 +998,14 @@ mod tests {
             measured < limit + 256 * 1024,
             "decoded {measured} bytes past a {limit}-byte budget"
         );
+    }
+
+    #[test]
+    fn truncated_flate_stream_counts_what_it_inflated() {
+        let mut encoded = zlib(&vec![0u8; 4 * 1024 * 1024]);
+        encoded.truncate(encoded.len() - 8);
+        let limit = 1024 * 1024;
+        assert!(inflated_flate_size(&encoded, limit) > limit);
     }
 
     #[test]

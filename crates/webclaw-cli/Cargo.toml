@@ -10,6 +10,8 @@ name = "webclaw"
 path = "src/main.rs"
 
 [features]
+default = ["quickjs"]
+quickjs = ["webclaw-core/quickjs", "webclaw-fetch/quickjs"]
 browser = ["webclaw-fetch/browser"]
 
 [dependencies]

@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.7.11] - 2026-12-16
+
 ### Added
 - **MCP `usage` tool.** It shows the cloud account behind `WEBCLAW_API_KEY`: plan, credits used and remaining this period, bonus and purchased credits, and research runs.
 - **MCP `scrape` says when a call went through the cloud API.** A call that the cloud API served, and so spent credits, ends with a note saying so. Local calls are unchanged.

@@ -100,8 +100,9 @@ fn convert_selected(
     base_url: Option<&Url>,
     exclude: &HashSet<NodeId>,
     options: &ExtractionOptions,
+    keep_root: bool,
 ) -> (String, String, markdown::ConvertedAssets) {
-    let mut result = markdown::convert(element, base_url, exclude);
+    let mut result = markdown::convert_tree(element, base_url, exclude, keep_root);
     if word_count(&result.0) >= 30 || exclude.contains(&element.id()) {
         return result;
     }
@@ -220,16 +221,16 @@ pub fn extract_content(doc: &Html, base_url: Option<&Url>, options: &ExtractionO
 
     let (content_element, mut markdown, _plain_text, mut assets) = if let Some(node) = best {
         debug!(tag = node.value().name(), "selected content node");
-        let (md, pt, a) = convert_selected(doc, node, base_url, &exclude, options);
+        let (md, pt, a) = convert_selected(doc, node, base_url, &exclude, options, false);
         (Some(node), md, pt, a)
     } else {
         debug!("no strong candidate, falling back to body");
         if let Some(body) = doc.select(&BODY_SELECTOR).next() {
-            let (md, pt, a) = convert_selected(doc, body, base_url, &exclude, options);
+            let (md, pt, a) = convert_selected(doc, body, base_url, &exclude, options, false);
             (Some(body), md, pt, a)
         } else {
             let root = doc.root_element();
-            let (md, pt, a) = convert_selected(doc, root, base_url, &exclude, options);
+            let (md, pt, a) = convert_selected(doc, root, base_url, &exclude, options, false);
             (Some(root), md, pt, a)
         }
     };
@@ -347,7 +348,7 @@ fn extract_with_include(
                 continue;
             }
 
-            let (md, plain, assets) = convert_selected(doc, el, base_url, exclude, options);
+            let (md, plain, assets) = convert_selected(doc, el, base_url, exclude, options, true);
 
             if !md.is_empty() {
                 if !all_md.is_empty() {

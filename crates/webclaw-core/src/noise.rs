@@ -493,6 +493,15 @@ pub(crate) fn cache_scope() -> CacheScope {
     CacheScope(CACHE.with(|cache| cache.replace(Some(NoiseCache::default()))))
 }
 
+pub(crate) fn keep(el: ElementRef<'_>) {
+    CACHE.with(|cache| {
+        if let Some(cache) = cache.borrow_mut().as_mut() {
+            cache.noise.insert(el.id(), false);
+            cache.inside.insert(el.id(), false);
+        }
+    });
+}
+
 pub(crate) fn cached_is_noise(el: ElementRef<'_>) -> bool {
     if let Some(known) = CACHE.with(|cache| cache.borrow().as_ref()?.noise.get(&el.id()).copied()) {
         return known;

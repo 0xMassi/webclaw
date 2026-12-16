@@ -38,6 +38,15 @@ pub fn convert(
     base_url: Option<&Url>,
     exclude: &HashSet<NodeId>,
 ) -> (String, String, ConvertedAssets) {
+    convert_tree(element, base_url, exclude, false)
+}
+
+pub(crate) fn convert_tree(
+    element: ElementRef<'_>,
+    base_url: Option<&Url>,
+    exclude: &HashSet<NodeId>,
+    keep_root: bool,
+) -> (String, String, ConvertedAssets) {
     let mut assets = ConvertedAssets {
         links: Vec::new(),
         images: Vec::new(),
@@ -46,6 +55,9 @@ pub fn convert(
 
     let md = {
         let _noise = noise::cache_scope();
+        if keep_root {
+            noise::keep(element);
+        }
         let mut buf = MdBuf::with_capacity(4096);
         write_node_to_md(
             element,
@@ -54,7 +66,7 @@ pub fn convert(
             0,
             exclude,
             0,
-            false,
+            keep_root,
             &mut buf,
         );
         buf.into_string()
@@ -1092,15 +1104,23 @@ fn collect_assets_from_noise(
 
     // Collect links
     for link in element.select(&A_HREF_SELECTOR) {
-        let href = link
-            .value()
-            .attr("href")
-            .map(|h| resolve_url(h, base_url))
-            .unwrap_or_default();
+        let raw = link.value().attr("href").unwrap_or_default().trim();
+        if raw.is_empty() || raw.starts_with('#') {
+            continue;
+        }
+        let href = resolve_url(raw, base_url);
         let text: String = link.text().collect::<String>().trim().to_string();
-        if !href.is_empty() && !text.is_empty() && href.starts_with("http") {
+        if !text.is_empty() && is_followable(&href) {
             assets.links.push(Link { text, href });
         }
+    }
+}
+
+fn is_followable(href: &str) -> bool {
+    match Url::parse(href) {
+        Ok(url) => matches!(url.scheme(), "http" | "https"),
+        Err(url::ParseError::RelativeUrlWithoutBase) => true,
+        Err(_) => false,
     }
 }
 
@@ -1189,8 +1209,6 @@ fn strip_prose(md: &str, lines: &mut Vec<(String, LineKind)>) {
     use regex::Regex;
     use std::sync::LazyLock as Lazy;
 
-    static LINK_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[([^\]]*)\]\([^)]*\)").unwrap());
-    static IMG_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"!\[([^\]]*)\]\([^)]*\)").unwrap());
     static BOLD_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\*\*([^*]+)\*\*").unwrap());
     static ITALIC_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\*([^*]+)\*").unwrap());
     static HEADING_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?m)^#{1,6}\s+").unwrap());
@@ -1198,8 +1216,7 @@ fn strip_prose(md: &str, lines: &mut Vec<(String, LineKind)>) {
     static TABLE_SEP_RE: Lazy<Regex> =
         Lazy::new(|| Regex::new(r"^\|\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|$").unwrap());
 
-    let s = IMG_RE.replace_all(md, "$1");
-    let s = LINK_RE.replace_all(&s, "$1");
+    let s = strip_links(md);
     let s = BOLD_RE.replace_all(&s, "$1");
     let s = ITALIC_RE.replace_all(&s, "$1");
     let s = strip_inline_code_delimiters(&s);
@@ -1225,6 +1242,58 @@ fn strip_prose(md: &str, lines: &mut Vec<(String, LineKind)>) {
 
         lines.push((line.to_owned(), LineKind::Prose));
     }
+}
+
+fn strip_links(md: &str) -> String {
+    let mut out = String::with_capacity(md.len());
+    let mut rest = md;
+    while let Some(open) = rest.find('[') {
+        let before = &rest[..open];
+        match link_at(&rest[open..]) {
+            Some((text, len)) => {
+                out.push_str(before.strip_suffix('!').unwrap_or(before));
+                out.push_str(&strip_links(text));
+                rest = &rest[open + len..];
+            }
+            None => {
+                out.push_str(&rest[..=open]);
+                rest = &rest[open + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn link_at(s: &str) -> Option<(&str, usize)> {
+    let close = balanced(s, b'[', b']')?;
+    let target = &s[close + 1..];
+    if !target.starts_with('(') {
+        return None;
+    }
+    let end = balanced(target, b'(', b')')?;
+    Some((&s[1..close], close + 2 + end))
+}
+
+fn balanced(s: &str, open: u8, close: u8) -> Option<usize> {
+    const MAX_NESTING: usize = 8;
+    let mut depth = 0;
+    for (i, b) in s.bytes().enumerate() {
+        if b == open {
+            depth += 1;
+            if depth > MAX_NESTING {
+                return None;
+            }
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        } else if b == b'\n' {
+            return None;
+        }
+    }
+    None
 }
 
 /// Removes matched inline code delimiters and their optional padding.
@@ -1647,6 +1716,19 @@ mod tests {
         let (_, plain, _) = convert_html(&html, None);
 
         assert_eq!(plain, format!("Before\n\n\n{code}\n\n\nAfter"));
+    }
+
+    #[test]
+    fn plain_text_drops_link_targets_with_brackets_or_parentheses() {
+        assert_eq!(
+            strip_markdown(
+                "Text[[1]](#cite_note-1) and [Mars](https://x.org/wiki/Mars_(planet)) end ![a](b_(c).png) [x] (y) [[z"
+            ),
+            "Text[1] and Mars end a [x] (y) [[z"
+        );
+        assert_eq!(strip_markdown("[![logo](l.png)](/)"), "logo");
+        let (md, plain, _) = convert_html(r#"<p><a href="/x">one<br>two</a></p>"#, None);
+        assert!(!plain.contains("](/x)"), "{md:?} -> {plain:?}");
     }
 
     #[test]

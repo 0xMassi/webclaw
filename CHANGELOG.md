@@ -5,6 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+- **MCP `scrape` and `screenshot` no longer require `actions`.** Their published input schemas listed `actions` as required, so strict MCP clients refused calls without it. Only `url` is required now.
+
 ## [0.7.10] - 2026-12-16
 
 Security release. It also carries the hardening tagged as v0.7.9, which was never published.

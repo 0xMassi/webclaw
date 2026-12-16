@@ -2503,6 +2503,50 @@ mod tests {
     }
 
     #[test]
+    fn every_tool_requires_only_its_non_optional_fields() {
+        let mut required: Vec<(String, Vec<String>)> = super::WebclawMcp::tool_router()
+            .list_all()
+            .into_iter()
+            .map(|tool| {
+                let fields = tool
+                    .input_schema
+                    .get("required")
+                    .and_then(|r| r.as_array())
+                    .map(|r| r.iter().map(|f| f.as_str().unwrap().to_string()).collect())
+                    .unwrap_or_default();
+                (tool.name.into_owned(), fields)
+            })
+            .collect();
+        required.sort();
+        let expected: Vec<(String, Vec<String>)> = [
+            ("batch", &["urls"][..]),
+            ("brand", &["url"]),
+            ("crawl", &["url"]),
+            ("diff", &["url", "previous_snapshot"]),
+            ("extract", &["url"]),
+            ("list_extractors", &[]),
+            ("map", &["url"]),
+            ("research", &["query"]),
+            ("research_status", &["job_id"]),
+            ("scrape", &["url"]),
+            ("screenshot", &["url"]),
+            ("search", &["query"]),
+            ("select", &["url"]),
+            ("summarize", &["url"]),
+            ("vertical_scrape", &["name", "url"]),
+        ]
+        .iter()
+        .map(|(name, fields)| {
+            (
+                name.to_string(),
+                fields.iter().map(|f| f.to_string()).collect(),
+            )
+        })
+        .collect();
+        assert_eq!(required, expected);
+    }
+
+    #[test]
     fn slugify_multibyte_query_does_not_panic() {
         // Byte-slicing s[..60] would panic mid-codepoint on multibyte
         // alphanumerics; char-safe truncation must not.

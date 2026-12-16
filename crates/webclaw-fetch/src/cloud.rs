@@ -62,6 +62,7 @@
 //! signup when a site is blocked; nothing fails silently. Cloud users
 //! get the escalation for free.
 
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use http::HeaderMap;
@@ -336,10 +337,11 @@ fn synthesize_html(resp: &Value) -> String {
             if let Some(val) = meta.get(src_key).and_then(|v| v.as_str())
                 && !val.is_empty()
             {
-                out.push_str(&format!(
-                    "<meta property=\"og:{og_key}\" content=\"{}\">\n",
+                let _ = writeln!(
+                    out,
+                    "<meta property=\"og:{og_key}\" content=\"{}\">",
                     html_escape_attr(val)
-                ));
+                );
             }
         }
     }

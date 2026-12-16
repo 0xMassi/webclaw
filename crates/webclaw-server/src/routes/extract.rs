@@ -49,9 +49,9 @@ pub async fn extract(
     // raw HTML. Cheaper tokens, better signal.
     let extraction = state.fetch().fetch_and_extract(url.as_str()).await?;
     let content = if extraction.content.markdown.trim().is_empty() {
-        extraction.content.plain_text.clone()
+        extraction.content.plain_text
     } else {
-        extraction.content.markdown.clone()
+        extraction.content.markdown
     };
     if content.trim().is_empty() {
         return Err(ApiError::Extract(
@@ -62,7 +62,7 @@ pub async fn extract(
     let chain = ProviderChain::default().await;
     if chain.is_empty() {
         return Err(ApiError::Llm(
-            "no LLM providers configured (set OLLAMA_HOST, OPENAI_API_KEY, or ANTHROPIC_API_KEY / ORCAROUTER_API_KEY)"
+            "no LLM providers configured (set OLLAMA_HOST, OPENAI_API_KEY, GEMINI_API_KEY, ANTHROPIC_API_KEY, ATLASCLOUD_API_KEY, or ORCAROUTER_API_KEY)"
                 .to_string(),
         ));
     }

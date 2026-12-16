@@ -4,6 +4,7 @@
 /// Uses a local-first architecture: fetches pages directly, then falls back
 /// to the webclaw cloud API (api.webclaw.io) when bot protection or
 /// JS rendering is detected. Set WEBCLAW_API_KEY for automatic fallback.
+use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
 
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -262,7 +263,7 @@ impl WebclawMcp {
             headers.push(("Cookie".into(), cookies.join("; ")));
         }
         let webclaw_fetch::render::Captured {
-            mut page,
+            page,
             js_results: results,
             network,
         } = match &capture {
@@ -307,15 +308,22 @@ impl WebclawMcp {
             include_raw_html: false,
             cancel: None,
         };
-        let mut extraction =
-            webclaw_core::extract_with_options(&page.html, Some(&page.url), &options)
-                .map_err(|e| format!("Extraction failed: {e}"))?;
-        if params.format.as_deref() == Some("raw_html") {
-            extraction.content.raw_html = Some(std::mem::take(&mut page.html));
-        }
-        if let Some(ref query) = params.query {
-            webclaw_core::focus_extraction(&mut extraction, query);
-        }
+        let raw_html_mode = params.format.as_deref() == Some("raw_html");
+        let query = params.query.clone();
+        let mut extraction = tokio::task::spawn_blocking(move || {
+            let mut extracted =
+                webclaw_core::extract_with_options(&page.html, Some(&page.url), &options)
+                    .map_err(|e| format!("Extraction failed: {e}"))?;
+            if raw_html_mode {
+                extracted.content.raw_html = Some(page.html);
+            }
+            if let Some(ref q) = query {
+                webclaw_core::focus_extraction(&mut extracted, q);
+            }
+            Ok::<_, String>(extracted)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         if params.citations == Some(true) {
             extraction = cited(extraction).await?;
         }
@@ -647,21 +655,27 @@ impl WebclawMcp {
 
         for page in &result.pages {
             match page.relevance {
-                Some(r) => output.push_str(&format!(
-                    "--- {} (depth {}, relevance {r:.2}) ---\n",
-                    page.url, page.depth
-                )),
-                None => output.push_str(&format!("--- {} (depth {}) ---\n", page.url, page.depth)),
+                Some(r) => {
+                    let _ = writeln!(
+                        output,
+                        "--- {} (depth {}, relevance {r:.2}) ---",
+                        page.url, page.depth
+                    );
+                }
+                None => {
+                    let _ = writeln!(output, "--- {} (depth {}) ---", page.url, page.depth);
+                }
             }
             if let Some(ref extraction) = page.extraction {
-                let content = match format {
-                    "llm" => webclaw_core::to_llm_text(extraction, Some(&page.url)),
-                    "text" => extraction.content.plain_text.clone(),
-                    _ => extraction.content.markdown.clone(),
-                };
-                output.push_str(&content);
+                match format {
+                    "llm" => {
+                        output.push_str(&webclaw_core::to_llm_text(extraction, Some(&page.url)))
+                    }
+                    "text" => output.push_str(&extraction.content.plain_text),
+                    _ => output.push_str(&extraction.content.markdown),
+                }
             } else if let Some(ref err) = page.error {
-                output.push_str(&format!("Error: {err}"));
+                let _ = write!(output, "Error: {err}");
             }
             output.push_str("\n\n");
         }
@@ -828,18 +842,15 @@ impl WebclawMcp {
         let mut output = format!("Extracted {} URLs:\n\n", results.len());
 
         for r in &results {
-            output.push_str(&format!("--- {} ---\n", r.url));
+            let _ = writeln!(output, "--- {} ---", r.url);
             match &r.result {
-                Ok(extraction) => {
-                    let content = match format {
-                        "llm" => webclaw_core::to_llm_text(extraction, Some(&r.url)),
-                        "text" => extraction.content.plain_text.clone(),
-                        _ => extraction.content.markdown.clone(),
-                    };
-                    output.push_str(&content);
-                }
+                Ok(extraction) => match format {
+                    "llm" => output.push_str(&webclaw_core::to_llm_text(extraction, Some(&r.url))),
+                    "text" => output.push_str(&extraction.content.plain_text),
+                    _ => output.push_str(&extraction.content.markdown),
+                },
                 Err(e) => {
-                    output.push_str(&format!("Error: {e}"));
+                    let _ = write!(output, "Error: {e}");
                 }
             }
             output.push_str("\n\n");
@@ -1073,7 +1084,12 @@ impl WebclawMcp {
             .as_ref()
             .ok_or("Research requires WEBCLAW_API_KEY. Get a key at https://webclaw.io")?;
 
-        if let Some(cached) = load_cached_research(&research_dir(), &slugify(&params.query)) {
+        let slug = slugify(&params.query);
+        if let Some(cached) =
+            tokio::task::spawn_blocking(move || load_cached_research(&research_dir(), &slug))
+                .await
+                .map_err(|e| e.to_string())?
+        {
             info!(query = %params.query, "returning cached research");
             return Ok(cached);
         }
@@ -1121,7 +1137,10 @@ impl WebclawMcp {
             return Err(format!("invalid research job id: {job_id}"));
         }
         let status_resp = cloud.get(&format!("research/{job_id}")).await?;
-        research_reply(&research_dir(), job_id, &status_resp)
+        let job_id = params.job_id;
+        tokio::task::spawn_blocking(move || research_reply(&research_dir(), &job_id, &status_resp))
+            .await
+            .map_err(|e| e.to_string())?
     }
 
     /// Search the web for a query and return structured results.
@@ -1156,12 +1175,12 @@ impl WebclawMcp {
 
             let mut output = format!("Found {} results:\n\n", results.len());
             for r in &results {
-                output.push_str(&format!("{}. {}\n   {}\n", r.position, r.title, r.link));
+                let _ = writeln!(output, "{}. {}\n   {}", r.position, r.title, r.link);
                 if !r.snippet.is_empty() {
-                    output.push_str(&format!("   {}\n", r.snippet));
+                    let _ = writeln!(output, "   {}", r.snippet);
                 }
                 if let Some(ref content) = r.content {
-                    output.push_str(&format!("\n{content}\n"));
+                    let _ = writeln!(output, "\n{content}");
                 }
                 output.push('\n');
             }
@@ -1193,13 +1212,14 @@ impl WebclawMcp {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
 
-                output.push_str(&format!(
+                let _ = write!(
+                    output,
                     "{}. {}\n   {}\n   {}\n\n",
                     i + 1,
                     title,
                     url,
                     snippet
-                ));
+                );
             }
             Ok(output)
         } else {

@@ -45,6 +45,17 @@ impl ScrapeFormats {
     }
 }
 
+fn validate_formats(formats: &[String]) -> Result<(), ApiError> {
+    for f in formats {
+        if !matches!(f.as_str(), "markdown" | "text" | "llm" | "html" | "json") {
+            return Err(ApiError::bad_request(format!(
+                "unknown format: '{f}' (allowed: markdown, text, llm, html, json)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub async fn scrape(
     State(state): State<AppState>,
     Json(req): Json<ScrapeRequest>,
@@ -52,8 +63,9 @@ pub async fn scrape(
     if req.url.trim().is_empty() {
         return Err(ApiError::bad_request("`url` is required"));
     }
-    let url = webclaw_fetch::url_security::validate_public_http_url(&req.url).await?;
     let formats = req.formats.as_vec();
+    validate_formats(&formats)?;
+    let url = webclaw_fetch::url_security::validate_public_http_url(&req.url).await?;
 
     let options = ExtractionOptions {
         include_selectors: req.include_selectors,
@@ -67,6 +79,18 @@ pub async fn scrape(
         .fetch()
         .fetch_and_extract_with_options(url.as_str(), &options)
         .await?;
+
+    let needs_llm = formats.iter().any(|f| f == "llm");
+    let (extraction, llm_text) = if needs_llm {
+        tokio::task::spawn_blocking(move || {
+            let llm = to_llm_text(&extraction, extraction.metadata.url.as_deref());
+            (extraction, Some(llm))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("llm formatting task failed: {e}")))?
+    } else {
+        (extraction, None)
+    };
 
     let mut obj = serde_json::Map::new();
     obj.insert(
@@ -90,8 +114,9 @@ pub async fn scrape(
                 obj.insert("text".into(), json!(extraction.content.plain_text));
             }
             "llm" => {
-                let llm = to_llm_text(&extraction, extraction.metadata.url.as_deref());
-                obj.insert("llm".into(), json!(llm));
+                if let Some(ref llm) = llm_text {
+                    obj.insert("llm".into(), json!(llm));
+                }
             }
             "html" => {
                 if let Some(raw) = &extraction.content.raw_html {
@@ -101,11 +126,7 @@ pub async fn scrape(
             "json" => {
                 obj.insert("json".into(), json!(extraction));
             }
-            other => {
-                return Err(ApiError::bad_request(format!(
-                    "unknown format: '{other}' (allowed: markdown, text, llm, html, json)"
-                )));
-            }
+            _ => {}
         }
     }
 
@@ -114,4 +135,21 @@ pub async fn scrape(
     }
 
     Ok(Json(Value::Object(obj)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_formats_accepts_known_and_rejects_unknown() {
+        let valid: Vec<String> = ["markdown", "text", "llm", "html", "json"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(validate_formats(&valid).is_ok());
+
+        let err = validate_formats(&["markdown".into(), "bogus".into()]).unwrap_err();
+        assert!(matches!(err, ApiError::BadRequest(msg) if msg.contains("bogus")));
+    }
 }

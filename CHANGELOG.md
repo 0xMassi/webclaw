@@ -5,6 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+- **YouTube transcripts come back in the video's spoken language.** On videos with dubbed audio tracks every caption track is auto-generated, and the `youtube_video` extractor took the first one, often Arabic. It now follows the caption track YouTube pairs with the default audio track, and falls back to the first manual track, then the first track.
+
 ## [0.7.10] - 2026-12-16
 
 Security release. It also carries the hardening tagged as v0.7.9, which was never published.

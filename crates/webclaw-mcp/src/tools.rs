@@ -258,6 +258,10 @@ pub struct CrawlParams {
     /// Move link and image URLs out of the markdown into a numbered Links list at the end: `[text](url)` becomes `text[^1]` and a URL used twice keeps one number. Works with the markdown format, not with chunk
     #[serde(default, deserialize_with = "deser_opt_bool_or_str")]
     pub citations: Option<bool>,
+    /// Only crawl URLs whose path matches one of these glob patterns: `*` stays within one path segment and `**` also crosses `/`, a pattern that starts with a single `*` matches at any depth (`*/users` also matches `/a/b/users`), and a pattern with neither `*` nor `?` matches anywhere in the path, e.g. ["/docs/**", "/guides/*"]
+    pub include_paths: Option<Vec<String>>,
+    /// Skip URLs whose path matches one of these glob patterns, checked after include_paths, e.g. ["/blog/**", "/changelog"]
+    pub exclude_paths: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -271,6 +275,10 @@ pub struct MapParams {
     pub limit: Option<usize>,
     /// A question, up to 1000 characters: list URLs best match first by the words in their paths
     pub query: Option<String>,
+    /// Only list URLs whose path matches one of these glob patterns: `*` stays within one path segment and `**` also crosses `/`, a pattern that starts with a single `*` matches at any depth (`*/users` also matches `/a/b/users`), and a pattern with neither `*` nor `?` matches anywhere in the path, e.g. ["/docs/**", "/guides/*"]
+    pub include_paths: Option<Vec<String>>,
+    /// Skip URLs whose path matches one of these glob patterns, checked after include_paths, e.g. ["/blog/**", "/changelog"]
+    pub exclude_paths: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -372,6 +380,9 @@ pub struct VerticalParams {
 /// so rmcp can generate a schema and parse the (empty) JSON-RPC params.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListExtractorsParams {}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UsageParams {}
 
 #[cfg(test)]
 mod tests {

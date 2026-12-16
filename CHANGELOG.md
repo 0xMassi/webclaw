@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+- **MCP `usage` tool.** It shows the cloud account behind `WEBCLAW_API_KEY`: plan, credits used and remaining this period, bonus and purchased credits, and research runs.
+- **MCP `scrape` says when a call went through the cloud API.** A call that the cloud API served, and so spent credits, ends with a note saying so. Local calls are unchanged.
+- **`include_paths` and `exclude_paths` on the MCP `crawl` and `map` tools**, with the same glob rules as the CLI's `--include-paths` and `--exclude-paths`.
+
 ### Fixed
 - **MCP `scrape` and `screenshot` no longer require `actions`.** Their published input schemas listed `actions` as required, so strict MCP clients refused calls without it. Only `url` is required now.
 - **A proxy pool now retries through a different proxy.** With `--proxy-file` (or any `proxy_pool`), a fetch that fails on a network error, a 403, a 408 or 429, or a 500/502-504/520-524/530 is retried straight away through up to two other proxies from the pool before webclaw gives up. A single exit still retries once after a pause and keeps a 403, which the same address would only get again. Sitemap downloads, which had no retry, now follow the same rule; `FetchClient::fetch_raw` itself stays a single attempt for callers that run their own fallback. The classification is public as `webclaw_fetch::Failure`, so other callers can apply the same rule.

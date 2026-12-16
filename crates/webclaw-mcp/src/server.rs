@@ -241,6 +241,7 @@ async fn validate_url(url: &str) -> Result<(), String> {
 /// Timeout for local fetch calls (prevents hanging on tarpitting servers).
 pub(crate) const LOCAL_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CRAWL_QUERY_CHARS: usize = 1000;
+const CLOUD_NOTICE: &str = "Fetched through the webclaw cloud API, which spends credits of the WEBCLAW_API_KEY account. The usage tool shows the balance.";
 const INDEX_BUDGET: Duration = Duration::from_secs(60);
 const MAP_CRAWL_BUDGET: Duration = Duration::from_secs(45);
 #[cfg(feature = "browser")]
@@ -778,6 +779,7 @@ impl WebclawMcp {
             .await?;
             return Ok(CallToolResult::success(vec![
                 rmcp::model::ContentBlock::text(page),
+                rmcp::model::ContentBlock::text(CLOUD_NOTICE),
             ]));
         }
         let include = params.include_selectors.unwrap_or_default();
@@ -839,6 +841,7 @@ impl WebclawMcp {
         .await?;
 
         let notice = unrendered_notice(&result);
+        let used_cloud = matches!(result, SmartFetchResult::Cloud(_));
         let page = scraped(
             result,
             &params.url,
@@ -850,6 +853,9 @@ impl WebclawMcp {
         .await?;
         let mut content = vec![rmcp::model::ContentBlock::text(page)];
         content.extend(notice.map(rmcp::model::ContentBlock::text));
+        if used_cloud {
+            content.push(rmcp::model::ContentBlock::text(CLOUD_NOTICE));
+        }
         Ok(CallToolResult::success(content))
     }
 
@@ -899,6 +905,8 @@ impl WebclawMcp {
             respect_robots: !params.ignore_robots.unwrap_or(false),
             query: params.query.clone(),
             stop_when_answered: params.stop_when_answered.unwrap_or(false),
+            include_patterns: params.include_paths.clone().unwrap_or_default(),
+            exclude_patterns: params.exclude_paths.clone().unwrap_or_default(),
             ..Default::default()
         };
 
@@ -1050,6 +1058,8 @@ impl WebclawMcp {
         opts.crawl_budget = MAP_CRAWL_BUDGET;
         opts.max_urls = params.limit;
         opts.query = params.query.clone();
+        opts.include_patterns = params.include_paths.clone().unwrap_or_default();
+        opts.exclude_patterns = params.exclude_paths.clone().unwrap_or_default();
         if let Some(list) = &params.source {
             opts.set_sources(list)?;
         }
@@ -1415,6 +1425,17 @@ impl WebclawMcp {
         research_reply(&research_dir(), job_id, &status_resp)
     }
 
+    /// Show the webclaw cloud account behind WEBCLAW_API_KEY: plan, credits used, limit and remaining this billing period, bonus and purchased credits, research runs used and allowed, and the period dates. Calls that run locally spend no credits; scrape says when a call went through the cloud API.
+    #[tool]
+    async fn usage(&self, Parameters(_params): Parameters<UsageParams>) -> Result<String, String> {
+        let cloud = self
+            .cloud
+            .as_ref()
+            .ok_or("usage reads the webclaw cloud account, which needs WEBCLAW_API_KEY. Get a key at https://webclaw.io")?;
+        let resp = cloud.get("usage").await?;
+        Ok(serde_json::to_string_pretty(&resp).unwrap_or_default())
+    }
+
     /// Search the web for a query and return structured results.
     ///
     /// Resolves the backend in priority order:
@@ -1693,7 +1714,7 @@ impl ServerHandler for WebclawMcp {
             .with_instructions(String::from(
                 "Webclaw MCP server -- web content extraction for AI agents. \
                  Tools: scrape, select, screenshot, crawl, map, batch, extract, summarize, diff, brand, \
-                 research, research_status, search, list_extractors, vertical_scrape.",
+                 research, research_status, search, list_extractors, vertical_scrape, usage.",
             ))
     }
 }
@@ -2032,7 +2053,7 @@ mod tests {
                 .unwrap();
             (
                 head.lines().next().unwrap().to_string(),
-                serde_json::from_str(&body).unwrap(),
+                serde_json::from_str(&body).unwrap_or_default(),
             )
         });
         (
@@ -2127,12 +2148,57 @@ mod tests {
             json!([{"type": "executeJavascript", "code": "10"}])
         );
         let out = serde_json::to_value(&out).unwrap();
-        assert_eq!(out["content"].as_array().unwrap().len(), 1, "{out}");
+        assert_eq!(out["content"].as_array().unwrap().len(), 2, "{out}");
         let text = out["content"][0]["text"].as_str().unwrap();
         assert!(
             text.contains("A rendered quote.") && text.contains("js_results"),
             "{text}"
         );
+        assert_eq!(out["content"][1]["text"], super::CLOUD_NOTICE);
+    }
+
+    #[cfg(not(feature = "browser"))]
+    #[tokio::test]
+    async fn usage_returns_the_cloud_balance_and_needs_a_key() {
+        use rmcp::handler::server::wrapper::Parameters;
+        let (cloud, served) =
+            hosted_stub(json!({"credits_used": 12, "credits_remaining": 488})).await;
+        let out = mcp(Some(cloud))
+            .usage(Parameters(super::UsageParams {}))
+            .await
+            .unwrap();
+        let (request_line, _) = served.await.unwrap();
+        assert_eq!(request_line, "GET /v1/usage HTTP/1.1");
+        let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(out["credits_remaining"], 488);
+        let err = mcp(None)
+            .usage(Parameters(super::UsageParams {}))
+            .await
+            .unwrap_err();
+        assert!(err.contains("WEBCLAW_API_KEY"), "{err}");
+    }
+
+    #[cfg(not(feature = "browser"))]
+    #[tokio::test]
+    async fn crawl_and_map_pass_path_patterns_to_the_url_filter() {
+        use rmcp::handler::server::wrapper::Parameters;
+        let long = format!("/{}", "a".repeat(2000));
+        for key in ["include_paths", "exclude_paths"] {
+            let params = json!({"url": PAGE, key: [long]});
+            let crawl = mcp(None)
+                .crawl(Parameters(serde_json::from_value(params.clone()).unwrap()))
+                .await
+                .unwrap_err();
+            assert!(crawl.contains("glob pattern exceeds"), "{key}: {crawl}");
+            let map = mcp(None)
+                .map(Parameters(serde_json::from_value(params).unwrap()))
+                .await
+                .unwrap_err();
+            assert!(
+                map.contains("invalid include or exclude path pattern"),
+                "{key}: {map}"
+            );
+        }
     }
 
     #[cfg(not(feature = "browser"))]
@@ -2497,6 +2563,7 @@ mod tests {
                 "search",
                 "select",
                 "summarize",
+                "usage",
                 "vertical_scrape",
             ]
         );
@@ -2533,6 +2600,7 @@ mod tests {
             ("search", &["query"]),
             ("select", &["url"]),
             ("summarize", &["url"]),
+            ("usage", &[]),
             ("vertical_scrape", &["name", "url"]),
         ]
         .iter()

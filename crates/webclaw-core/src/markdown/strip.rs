@@ -78,7 +78,6 @@ pub(super) fn strip_prose(md: &str, lines: &mut Vec<(String, LineKind)>) {
     static BOLD_RE: Lazy<Regex> = static_regex!(r"\*\*([^*]+)\*\*");
     static ITALIC_RE: Lazy<Regex> = static_regex!(r"\*([^*]+)\*");
     static HEADING_RE: Lazy<Regex> = static_regex!(r"(?m)^#{1,6}\s+");
-    // Table separator rows: | --- | --- | (with optional colons for alignment)
     static TABLE_SEP_RE: Lazy<Regex> = static_regex!(r"^\|\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|$");
 
     let s = strip_links(md);
@@ -90,14 +89,10 @@ pub(super) fn strip_prose(md: &str, lines: &mut Vec<(String, LineKind)>) {
     for line in s.lines() {
         let trimmed = line.trim();
 
-        // Skip table separator rows (| --- | --- |)
         if TABLE_SEP_RE.is_match(trimmed) {
             continue;
         }
 
-        // Convert table data rows: strip leading/trailing pipes, replace inner pipes with tabs.
-        // Require at least 2 chars so the slice `[1..len-1]` stays non-empty on single-pipe rows
-        // (which aren't real tables anyway); a lone `|` previously panicked at `begin <= end`.
         if trimmed.len() >= 2 && trimmed.starts_with('|') && trimmed.ends_with('|') {
             let inner = &trimmed[1..trimmed.len() - 1];
             let cells: Vec<&str> = inner.split('|').map(|c| c.trim()).collect();

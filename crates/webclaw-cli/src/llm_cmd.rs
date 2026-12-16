@@ -4,7 +4,7 @@ use webclaw_fetch::FetchClient;
 use webclaw_llm::LlmProvider;
 
 use crate::args::{Cli, OutputFormat};
-use crate::output::{url_to_filename, write_to_file};
+use crate::output::{to_json_pretty, url_to_filename, write_to_file};
 use crate::watch::fire_webhook;
 use crate::{build_extraction_options, build_fetch_config, close_browser, fetch_and_extract};
 
@@ -102,10 +102,7 @@ pub(crate) async fn run_llm(cli: &Cli) -> Result<(), String> {
         .await
         .map_err(|e| format!("LLM extraction failed: {e}"))?;
 
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&extracted).expect("serialization failed")
-        );
+        println!("{}", to_json_pretty!(&extracted));
     } else if let Some(ref prompt) = cli.extract_prompt {
         let extracted = webclaw_llm::extract::extract_with_prompt(
             &result.content.plain_text,
@@ -116,10 +113,7 @@ pub(crate) async fn run_llm(cli: &Cli) -> Result<(), String> {
         .await
         .map_err(|e| format!("LLM extraction failed: {e}"))?;
 
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&extracted).expect("serialization failed")
-        );
+        println!("{}", to_json_pretty!(&extracted));
     } else if let Some(sentences) = cli.summarize {
         let summary = webclaw_llm::summarize::summarize(
             &webclaw_core::to_llm_text(&result, None),
@@ -221,7 +215,7 @@ pub(crate) async fn run_batch_llm(
 
                 let (output_str, result_json) = match &output {
                     LlmOutput::Json(v) => {
-                        let s = serde_json::to_string_pretty(v).expect("serialization failed");
+                        let s = to_json_pretty!(v);
                         let j = serde_json::json!({ "url": url, "result": v });
                         (s, j)
                     }

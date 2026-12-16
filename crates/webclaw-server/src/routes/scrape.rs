@@ -68,11 +68,18 @@ pub async fn scrape(
         .fetch_and_extract_with_options(url.as_str(), &options)
         .await?;
 
-    let mut body = json!({
-        "url": extraction.metadata.url.clone().unwrap_or_else(|| url.to_string()),
-        "metadata": extraction.metadata,
-    });
-    let obj = body.as_object_mut().expect("json::object");
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "url".into(),
+        json!(
+            extraction
+                .metadata
+                .url
+                .clone()
+                .unwrap_or_else(|| url.to_string())
+        ),
+    );
+    obj.insert("metadata".into(), json!(extraction.metadata));
 
     for f in &formats {
         match f.as_str() {
@@ -106,5 +113,5 @@ pub async fn scrape(
         obj.insert("structured_data".into(), json!(extraction.structured_data));
     }
 
-    Ok(Json(body))
+    Ok(Json(Value::Object(obj)))
 }

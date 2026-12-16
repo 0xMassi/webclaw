@@ -8,6 +8,10 @@
 //!
 //! Hosted-only features (anti-bot bypass, JS rendering, async crawl
 //! jobs, multi-tenant auth, billing) are *not* implemented here and
+#![cfg_attr(
+    not(test),
+    deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
 //! never will be — they're closed-source. See the docs for the full
 //! "what self-hosting gives you vs. what the cloud gives you" matrix.
 

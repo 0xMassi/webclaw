@@ -9,6 +9,30 @@ use webclaw_fetch::{BatchExtractResult, CrawlResult, PageResult, SitemapEntry};
 
 use crate::args::{Cli, OutputFormat};
 
+/// Unwrap a `serde_json` serialization result, exiting cleanly on failure
+/// instead of panicking with `.expect(...)`.
+pub(crate) fn unwrap_json(res: Result<String, serde_json::Error>) -> String {
+    res.unwrap_or_else(|e| {
+        eprintln!("error: JSON serialization failed: {e}");
+        crate::exit(1)
+    })
+}
+
+macro_rules! to_json {
+    ($v:expr) => {
+        crate::output::unwrap_json(serde_json::to_string($v))
+    };
+}
+
+macro_rules! to_json_pretty {
+    ($v:expr) => {
+        crate::output::unwrap_json(serde_json::to_string_pretty($v))
+    };
+}
+
+pub(crate) use to_json;
+pub(crate) use to_json_pretty;
+
 /// Known anti-bot challenge page titles (case-insensitive prefix match).
 pub(crate) const ANTIBOT_TITLES: &[&str] = &[
     "just a moment",
@@ -230,11 +254,8 @@ pub(crate) fn format_output(
             }
             out
         }
-        OutputFormat::Json => serde_json::to_string_pretty(result).expect("serialization failed"),
-        OutputFormat::Jsonl => format!(
-            "{}\n",
-            serde_json::to_string(result).expect("serialization failed")
-        ),
+        OutputFormat::Json => to_json_pretty!(result),
+        OutputFormat::Jsonl => format!("{}\n", to_json!(result)),
         OutputFormat::Text => result.content.plain_text.clone(),
         OutputFormat::Llm => to_llm_text(result, result.metadata.url.as_deref()),
         OutputFormat::Html => raw_html_or_markdown(result).to_string(),
@@ -282,10 +303,7 @@ pub(crate) fn with_js_results(
 pub(crate) fn print_output(result: &ExtractionResult, format: &OutputFormat, show_metadata: bool) {
     match format {
         OutputFormat::Jsonl => {
-            println!(
-                "{}",
-                serde_json::to_string(result).expect("serialization failed")
-            );
+            println!("{}", to_json!(result));
         }
         OutputFormat::Markdown => {
             if show_metadata {
@@ -301,10 +319,7 @@ pub(crate) fn print_output(result: &ExtractionResult, format: &OutputFormat, sho
         }
         OutputFormat::Json => {
             // serde_json::to_string_pretty won't fail on our types
-            println!(
-                "{}",
-                serde_json::to_string_pretty(result).expect("serialization failed")
-            );
+            println!("{}", to_json_pretty!(result));
         }
         OutputFormat::Text => {
             println!("{}", result.content.plain_text);
@@ -371,17 +386,11 @@ pub(crate) fn chunk_page(
 
 pub(crate) fn print_chunks(chunks: &[webclaw_core::Chunk], format: &OutputFormat) {
     if matches!(format, OutputFormat::Json) {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(chunks).expect("serialization failed")
-        );
+        println!("{}", to_json_pretty!(chunks));
         return;
     }
     for chunk in chunks {
-        println!(
-            "{}",
-            serde_json::to_string(chunk).expect("serialization failed")
-        );
+        println!("{}", to_json!(chunk));
     }
 }
 
@@ -400,10 +409,7 @@ pub(crate) fn print_cloud_output(resp: &serde_json::Value, format: &OutputFormat
     match format {
         OutputFormat::Jsonl => println!("{resp}"),
         OutputFormat::Json => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(resp).expect("serialization failed")
-            );
+            println!("{}", to_json_pretty!(resp));
         }
         OutputFormat::Markdown => {
             // Cloud response has content.markdown
@@ -416,10 +422,7 @@ pub(crate) fn print_cloud_output(resp: &serde_json::Value, format: &OutputFormat
             } else if let Some(md) = resp.get("markdown").and_then(|m| m.as_str()) {
                 println!("{md}");
             } else {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(resp).expect("serialization failed")
-                );
+                println!("{}", to_json_pretty!(resp));
             }
         }
         OutputFormat::Text => {
@@ -450,16 +453,10 @@ pub(crate) fn print_cloud_output(resp: &serde_json::Value, format: &OutputFormat
 pub(crate) fn print_diff_output(diff: &ContentDiff, format: &OutputFormat) {
     match format {
         OutputFormat::Jsonl => {
-            println!(
-                "{}",
-                serde_json::to_string(diff).expect("serialization failed")
-            );
+            println!("{}", to_json!(diff));
         }
         OutputFormat::Json => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(diff).expect("serialization failed")
-            );
+            println!("{}", to_json_pretty!(diff));
         }
         // For markdown/text/llm, show a human-readable summary
         _ => {
@@ -503,17 +500,11 @@ pub(crate) fn print_crawl_output(result: &CrawlResult, format: &OutputFormat, sh
     match format {
         OutputFormat::Jsonl => {
             for page in &result.pages {
-                println!(
-                    "{}",
-                    serde_json::to_string(page).expect("serialization failed")
-                );
+                println!("{}", to_json!(page));
             }
         }
         OutputFormat::Json => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(result).expect("serialization failed")
-            );
+            println!("{}", to_json_pretty!(result));
         }
         OutputFormat::Markdown => {
             for page in &result.pages {
@@ -594,10 +585,7 @@ pub(crate) fn print_batch_output(
                     }),
                 })
                 .collect();
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&entries).expect("serialization failed")
-            );
+            println!("{}", to_json_pretty!(&entries));
         }
         OutputFormat::Markdown => {
             for r in results {
@@ -668,17 +656,11 @@ pub(crate) fn print_map_output(entries: &[SitemapEntry], format: &OutputFormat) 
     match format {
         OutputFormat::Jsonl => {
             for entry in entries {
-                println!(
-                    "{}",
-                    serde_json::to_string(entry).expect("serialization failed")
-                );
+                println!("{}", to_json!(entry));
             }
         }
         OutputFormat::Json => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(entries).expect("serialization failed")
-            );
+            println!("{}", to_json_pretty!(entries));
         }
         _ => {
             for entry in entries {

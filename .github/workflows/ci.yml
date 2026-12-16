@@ -50,6 +50,7 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
       - run: cargo fmt --check --all
+      - run: ./scripts/check-architecture.sh
       - run: cargo clippy --all -- -D warnings
       - run: cargo clippy -p webclaw-cli -p webclaw-mcp --features webclaw-cli/browser,webclaw-mcp/browser -- -D warnings
 

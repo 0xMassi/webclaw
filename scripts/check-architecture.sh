@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Deterministic architectural invariant checks for the Webclaw workspace.
+# Encodes core domain boundaries as executable checks rather than prose alone.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+fail() {
+  echo "ARCHITECTURE CHECK FAILED: $*" >&2
+  exit 1
+}
+
+# 1. webclaw-core must stay network-free (no HTTP/runtime crates in [dependencies]).
+python3 - <<'PY'
+import re, sys
+
+with open("crates/webclaw-core/Cargo.toml", encoding="utf-8") as f:
+    text = f.read()
+
+# Extract only the [dependencies] section (ignore [dev-dependencies]).
+m = re.search(r'^\[dependencies\]\s*(.*?)(?=^\[|\Z)', text, re.S | re.M)
+deps = m.group(1) if m else ""
+forbidden = ["reqwest", "wreq", "hyper", "tokio", "axum", "chromey"]
+bad = [d for d in forbidden if re.search(rf'^{d}\s*=', deps, re.M)]
+if bad:
+    sys.exit(f"webclaw-core [dependencies] contains forbidden network/runtime crate(s): {bad}")
+print("OK: webclaw-core has zero network dependencies")
+PY
+
+# 2. webclaw-cli must route target-site HTTP through webclaw-fetch (no direct reqwest/regex).
+python3 - <<'PY'
+import re, sys
+
+with open("crates/webclaw-cli/Cargo.toml", encoding="utf-8") as f:
+    text = f.read()
+
+m = re.search(r'^\[dependencies\]\s*(.*?)(?=^\[|\Z)', text, re.S | re.M)
+deps = m.group(1) if m else ""
+bad = [d for d in ["reqwest", "regex"] if re.search(rf'^{d}\s*=', deps, re.M)]
+if bad:
+    sys.exit(f"webclaw-cli [dependencies] must not pull in {bad}; route through webclaw-fetch")
+print("OK: webclaw-cli has zero direct reqwest/regex dependencies")
+PY
+
+# 3. Every vertical module under webclaw-fetch/src/extractors/ must be registered in define_verticals!.
+python3 - <<'PY'
+import glob, os, re, sys
+
+shared_helpers = {"mod", "common", "og", "jsonld_product", "github_common"}
+vertical_files = sorted(
+    os.path.splitext(os.path.basename(p))[0]
+    for p in glob.glob("crates/webclaw-fetch/src/extractors/*.rs")
+)
+vertical_files = [v for v in vertical_files if v not in shared_helpers]
+
+with open("crates/webclaw-fetch/src/extractors/mod.rs", encoding="utf-8") as f:
+    mod_rs = f.read()
+
+m = re.search(r'define_verticals!\s*\{\s*catalog:\s*\[(.*?)\]', mod_rs, re.S)
+if not m:
+    sys.exit("define_verticals! catalog block not found in extractors/mod.rs")
+
+registered = sorted(re.findall(r'\b([a-z0-9_]+)\b', m.group(1)))
+missing = sorted(set(vertical_files) - set(registered))
+extra = sorted(set(registered) - set(vertical_files))
+if missing or extra:
+    sys.exit(f"extractors/mod.rs registry mismatch: missing={missing}, extra={extra}")
+print(f"OK: all {len(vertical_files)} vertical extractors registered in define_verticals!")
+PY
+
+# 4. No library crate may call std::process::exit in production code.
+python3 - <<'PY'
+import glob, re, sys
+
+lib_crates = ["webclaw-core", "webclaw-fetch", "webclaw-llm", "webclaw-pdf"]
+hits = []
+for crate in lib_crates:
+    for p in sorted(glob.glob(f"crates/{crate}/src/**/*.rs", recursive=True)):
+        with open(p, encoding="utf-8") as f:
+            for lineno, line in enumerate(f, 1):
+                if re.match(r'\s*#\[cfg\(test\)\]', line):
+                    break
+                if "process::exit" in line and not line.strip().startswith("//"):
+                    hits.append(f"{p}:{lineno}: {line.strip()}")
+if hits:
+    sys.exit("Library crates must not call process::exit:\n  " + "\n  ".join(hits))
+print("OK: zero process::exit calls in library crates")
+PY
+
+# 5. Guard against UTF-8 byte-offset panics from slicing original strings with `.to_lowercase().find(...)`.
+python3 - <<'PY'
+import glob, re, sys
+
+hits = []
+for p in sorted(glob.glob("crates/*/src/**/*.rs", recursive=True)):
+    with open(p, encoding="utf-8") as f:
+        lines = f.readlines()
+    for i, line in enumerate(lines, 1):
+        if re.match(r'\s*#\[cfg\(test\)\]', line):
+            break
+        if "to_lowercase()" in line and (".find(" in line or ".rfind(" in line):
+            window = "".join(lines[i : min(len(lines), i + 5)])
+            if re.search(r'\[\s*\.\.\s*[a-z_]|\[[a-z_][a-z0-9_]*\s*\.\.', window):
+                hits.append(f"{p}:{i}: {line.strip()}")
+if hits:
+    sys.exit("Potential UTF-8 byte-offset slice after .to_lowercase().find():\n  " + "\n  ".join(hits))
+print("OK: zero to_lowercase().find() byte-offset slice hazards")
+PY
+
+echo "All architecture invariants verified."

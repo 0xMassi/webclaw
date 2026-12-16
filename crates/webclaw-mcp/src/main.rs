@@ -1,6 +1,11 @@
-/// webclaw-mcp: MCP (Model Context Protocol) server for webclaw.
-/// Exposes web extraction tools to AI agents over stdio, or over streamable
-/// HTTP with `--http`.
+//! webclaw-mcp: MCP (Model Context Protocol) server for webclaw.
+//! Exposes web extraction tools to AI agents over stdio, or over streamable
+//! HTTP with `--http`.
+#![cfg_attr(
+    not(test),
+    deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
+
 mod handshake_guard;
 #[cfg(not(feature = "browser"))]
 mod hosted;

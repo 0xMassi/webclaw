@@ -1,3 +1,8 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
+
 //! CLI entry point -- wires webclaw-core, webclaw-fetch, and webclaw-llm into a single command.
 //! Submodules own argument parsing (`args`), formatting (`output`), WARC/cache I/O (`warc_io`),
 //! watch/webhooks (`watch`), LLM commands (`llm_cmd`), and benchmarking (`bench`).
@@ -876,15 +881,9 @@ async fn run_crawl(cli: &Cli) -> Result<(), String> {
                 (None, Some(_)) if citations => {
                     let mut page = page.clone();
                     cite_pages(page.extraction.iter_mut(), false);
-                    println!(
-                        "{}",
-                        serde_json::to_string(&page).expect("serialization failed")
-                    );
+                    println!("{}", to_json!(&page));
                 }
-                (None, _) => println!(
-                    "{}",
-                    serde_json::to_string(page).expect("serialization failed")
-                ),
+                (None, _) => println!("{}", to_json!(page)),
             }
             report_page_problems(page);
             if keep_urls {
@@ -1082,17 +1081,12 @@ async fn run_crawl(cli: &Cli) -> Result<(), String> {
 /// Web search via Serper.dev with the caller's own API key.
 ///
 /// The Serper key is resolved by the caller (flag or `SERPER_API_KEY`
-/// env, via clap's `env`) and passed in already-unwrapped. When `scrape`
-/// is set, each result page is fetched + extracted through a FetchClient
-/// (which carries the browser TLS profile) and its markdown is included.
-#[allow(clippy::too_many_arguments)]
+/// env, via clap's `env`). When `opts.scrape` is set, each result page is
+/// fetched + extracted through a FetchClient and its markdown is included.
 async fn run_search(
     serper_key: &str,
     query: &str,
-    num: usize,
-    country: Option<&str>,
-    lang: Option<&str>,
-    scrape: bool,
+    opts: webclaw_fetch::SearchOptions,
     format: &OutputFormat,
 ) -> Result<(), String> {
     // Default fetch config is enough: search localization is handled by
@@ -1104,13 +1098,6 @@ async fn run_search(
     if let Some(cloud) = webclaw_fetch::cloud::CloudClient::from_env() {
         client = client.with_cloud(cloud);
     }
-
-    let opts = webclaw_fetch::SearchOptions {
-        num_results: num,
-        country: country.map(str::to_string),
-        lang: lang.map(str::to_string),
-        scrape,
-    };
 
     let results = webclaw_fetch::search(&client, serper_key, query, &opts)
         .await
@@ -1328,10 +1315,7 @@ async fn run_brand(cli: &Cli) -> Result<(), String> {
         &enriched,
         Some(result.url.as_str()).filter(|s| !s.is_empty()),
     );
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&brand).expect("serialization failed")
-    );
+    println!("{}", to_json_pretty!(&brand));
     Ok(())
 }
 pub(crate) fn exit(code: i32) -> ! {
@@ -1501,17 +1485,13 @@ async fn run() {
                         exit(1);
                     }
                 };
-                if let Err(e) = run_search(
-                    &key,
-                    query,
-                    *num,
-                    country.as_deref(),
-                    lang.as_deref(),
-                    *scrape,
-                    format,
-                )
-                .await
-                {
+                let opts = webclaw_fetch::SearchOptions {
+                    num_results: *num,
+                    country: country.clone(),
+                    lang: lang.clone(),
+                    scrape: *scrape,
+                };
+                if let Err(e) = run_search(&key, query, opts, format).await {
                     eprintln!("error: {e}");
                     exit(1);
                 }

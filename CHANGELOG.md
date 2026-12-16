@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+- **`plain_text` no longer keeps link targets around citations and parenthesised URLs.** A link whose text holds a bracket, such as a Wikipedia citation `[[1]](#cite_note-1)`, stayed whole in `plain_text`, and a target like `Mars_(planet)` left `)` behind. With a page URL those targets became full URLs, so `plain_text` from a URL ran about a quarter longer than from the same HTML read with `--file`.
+- **`--include` keeps the element it names.** Selecting `aside`, `footer`, `header`, `nav` or a sidebar class returned nothing, because the selected element was itself dropped as page furniture. It is kept now, and furniture inside it (a menu in a sidebar) is still removed. `--include "header, main, aside, footer"` returns every region of a page.
+- **`--file` and `--stdin` keep relative links from headers, sidebars and footers.** Those links were kept only once a page URL made them absolute, so local runs listed fewer links than runs on a URL. Fragment-only links (`#`, `#top`) are now left out either way.
+
 ## [0.7.11] - 2026-12-16
 
 ### Added

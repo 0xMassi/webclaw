@@ -84,15 +84,21 @@ pub(super) fn is_plain_text(headers: &http::HeaderMap, body: &str) -> bool {
         .and_then(|ct| ct.to_str().ok())
         .and_then(|ct| ct.split(';').next())
         .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/plain"));
-    let head = body
-        .trim_start()
-        .get(..15)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    plain
-        && !body.trim().is_empty()
-        && !head.starts_with("<!doctype html")
-        && !head.starts_with("<html")
+    if !plain {
+        return false;
+    }
+    let trimmed = body.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let starts_html = bytes
+        .get(..14)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"<!doctype html"))
+        || bytes
+            .get(..5)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"<html"));
+    !starts_html
 }
 
 pub(super) fn json_body(headers: &http::HeaderMap, body: &str) -> Option<String> {
@@ -209,5 +215,24 @@ pub(super) fn text_extraction_result(
         },
         domain_data: None,
         structured_data: vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_plain_text_rejects_short_and_multibyte_html() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        assert!(is_plain_text(&headers, "hello world"));
+        assert!(!is_plain_text(&headers, "<html>hi"));
+        assert!(!is_plain_text(&headers, "<html>\n日本語テスト</html>"));
+        assert!(!is_plain_text(&headers, "  <!DOCTYPE HTML><html></html>"));
+        assert!(!is_plain_text(&headers, "   "));
     }
 }

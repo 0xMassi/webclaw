@@ -88,7 +88,7 @@ impl NetworkCapture {
     ) -> Result<Self, String> {
         let pattern = pattern
             .filter(|p| !p.is_empty())
-            .map(regex::Regex::new)
+            .map(|p| regex::RegexBuilder::new(p).size_limit(1 << 20).build())
             .transpose()
             .map_err(|e| format!("invalid capture pattern: {e}"))?;
         let mut types: Vec<String> = types
@@ -364,4 +364,15 @@ pub(super) fn char_floor(text: &str, at: usize) -> usize {
         .rev()
         .find(|&i| text.is_char_boundary(i))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_capture_rejects_oversized_regex_dfa() {
+        let err = NetworkCapture::new(Some("a{10000000}"), None, false).unwrap_err();
+        assert!(err.contains("invalid capture pattern"), "{err}");
+    }
 }

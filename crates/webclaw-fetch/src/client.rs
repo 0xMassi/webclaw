@@ -19,6 +19,22 @@ use tokio::sync::Semaphore;
 use tracing::{debug, instrument, warn};
 use webclaw_pdf::PdfMode;
 
+mod extract;
+mod response;
+
+pub use response::STREAMING_BODY_CAP;
+pub(crate) use response::read_wreq_body_capped;
+
+use extract::{extract_fetched, extract_result};
+#[cfg(test)]
+use extract::{is_pdf_content_type, is_unextractable_binary, pdf_to_extraction_result};
+use response::{
+    BODY_BYTES, MAX_ATTEMPTS, RETRY_AFTER_CAP, RETRY_PAUSE, Response, is_challenge_html,
+    is_retryable_error, is_retryable_status, meta_refresh, response_to_result, retry_after,
+};
+#[cfg(test)]
+use response::{MAX_BODY_BYTES, check_body_ceiling, note_body_bytes};
+
 use crate::browser::{self, BrowserProfile, BrowserVariant};
 use crate::error::FetchError;
 
@@ -127,80 +143,6 @@ impl FetchResult {
         extract_fetched(self, options, PdfMode::default())
     }
 }
-
-fn extract_result(
-    fetched: &FetchResult,
-    options: &webclaw_core::ExtractionOptions,
-    pdf_mode: PdfMode,
-) -> Result<webclaw_core::ExtractionResult, FetchError> {
-    FetchError::check_status(fetched.status)?;
-    if fetched.document_bytes.is_some() {
-        return extract_fetched(fetched, options, pdf_mode);
-    }
-    if crate::linkedin::is_linkedin_post(&fetched.url)
-        && let Some(result) = crate::linkedin::extract_linkedin_post(&fetched.html, &fetched.url)
-    {
-        return Ok(result);
-    }
-    let extraction = extract_fetched(fetched, options, pdf_mode)?;
-    if let Some(issue) = webclaw_core::quality::content_issue(&extraction)
-        && (issue != webclaw_core::quality::ContentIssue::Empty
-            || !webclaw_core::quality::allows_empty_content(&fetched.html, options))
-    {
-        return Err(issue.into());
-    }
-    Ok(extraction)
-}
-
-fn extract_fetched(
-    fetched: &FetchResult,
-    options: &webclaw_core::ExtractionOptions,
-    pdf_mode: PdfMode,
-) -> Result<webclaw_core::ExtractionResult, FetchError> {
-    if let Some(bytes) = &fetched.document_bytes {
-        if is_pdf_content_type(&fetched.headers) || bytes.starts_with(b"%PDF-") {
-            let pdf = webclaw_pdf::extract_pdf(bytes, pdf_mode)?;
-            return Ok(pdf_to_extraction_result(&pdf, &fetched.url));
-        }
-        if let Some(kind) =
-            crate::document::is_document_content_type(&fetched.headers, &fetched.url)
-        {
-            let mut result = crate::document::extract_document(bytes, kind)?;
-            result.metadata.url = Some(fetched.url.clone());
-            return Ok(result);
-        }
-    }
-    if !fetched.html.is_empty() {
-        reject_unextractable_binary(&fetched.headers, &fetched.url, fetched.html.as_bytes())?;
-    }
-    if let Some(json) = json_body(&fetched.headers, &fetched.html) {
-        if options
-            .cancel
-            .as_ref()
-            .is_some_and(webclaw_core::CancelToken::is_cancelled)
-        {
-            return Err(webclaw_core::ExtractError::Cancelled.into());
-        }
-        return Ok(text_extraction_result(
-            format!("```json\n{json}\n```"),
-            json,
-            &fetched.url,
-        ));
-    }
-    if is_plain_text(&fetched.headers, &fetched.html) {
-        return Ok(text_extraction_result(
-            fetched.html.clone(),
-            fetched.html.clone(),
-            &fetched.url,
-        ));
-    }
-    Ok(webclaw_core::extract_with_options(
-        &fetched.html,
-        Some(&fetched.url),
-        options,
-    )?)
-}
-
 const GOOGLE_CONSENT_DECLINED: &str = "SOCS=CAI";
 
 fn skips_google_consent(url: &url::Url) -> bool {
@@ -209,39 +151,6 @@ fn skips_google_consent(url: &url::Url) -> bool {
             .any(|label| label == "google" || label == "youtube")
     })
 }
-
-fn is_plain_text(headers: &http::HeaderMap, body: &str) -> bool {
-    let plain = headers
-        .get("content-type")
-        .and_then(|ct| ct.to_str().ok())
-        .and_then(|ct| ct.split(';').next())
-        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/plain"));
-    let head = body
-        .trim_start()
-        .get(..15)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    plain
-        && !body.trim().is_empty()
-        && !head.starts_with("<!doctype html")
-        && !head.starts_with("<html")
-}
-
-fn json_body(headers: &http::HeaderMap, body: &str) -> Option<String> {
-    let mime = headers
-        .get("content-type")
-        .and_then(|ct| ct.to_str().ok())
-        .and_then(|ct| ct.split(';').next())?
-        .trim()
-        .to_ascii_lowercase();
-    if mime != "application/json" && !mime.ends_with("+json") {
-        return None;
-    }
-    let body = body.trim();
-    serde_json::from_str::<serde::de::IgnoredAny>(body).ok()?;
-    Some(body.to_string())
-}
-
 /// Result for a single URL in a batch fetch operation.
 #[derive(Debug)]
 pub struct BatchResult {
@@ -255,200 +164,6 @@ pub struct BatchExtractResult {
     pub url: String,
     pub result: Result<webclaw_core::ExtractionResult, FetchError>,
 }
-
-/// Buffered response that owns its body. Provides the same sync API
-/// that webclaw-http::Response used to provide.
-struct Response {
-    status: u16,
-    url: String,
-    version: http::Version,
-    ip: Option<std::net::IpAddr>,
-    headers: http::HeaderMap,
-    body: Vec<u8>,
-}
-
-fn declared_encoding(
-    headers: &http::HeaderMap,
-    body: &[u8],
-) -> Option<&'static encoding_rs::Encoding> {
-    let from_header = headers
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(charset_label);
-    let label = from_header
-        .or_else(|| charset_label(&String::from_utf8_lossy(&body[..body.len().min(4096)])))?;
-    encoding_rs::Encoding::for_label(label.as_bytes()).filter(|e| *e != encoding_rs::UTF_8)
-}
-
-fn charset_label(text: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
-    let start = lower.find("charset=")? + "charset=".len();
-    let label: String = lower[start..]
-        .trim_start_matches(['"', '\'', ' '])
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
-        .collect();
-    (!label.is_empty()).then_some(label)
-}
-
-/// Maximum fetched body size. A single 50 MB HTML document is already
-/// several orders of magnitude past any realistic page; larger responses
-/// are either malicious (log bomb, zip-bomb decompressed) or streaming
-/// bugs. Caps the blast radius of the HTML → markdown conversion
-/// downstream (which could otherwise allocate multiple full-size Strings
-/// per page in collapse_whitespace + strip_markdown).
-const MAX_BODY_BYTES: u64 = 50 * 1024 * 1024;
-
-/// Longest a fetch may run while its body is still arriving.
-pub const STREAMING_BODY_CAP: Duration = Duration::from_secs(60);
-
-tokio::task_local! { static BODY_BYTES: Arc<AtomicU64>; }
-
-fn note_body_bytes(len: usize) {
-    let _ = BODY_BYTES.try_with(|bytes| bytes.fetch_add(len as u64, Ordering::Relaxed));
-}
-
-/// Running decompression-bomb guard: reject as soon as the bytes already
-/// buffered plus the next decompressed chunk would cross [`MAX_BODY_BYTES`].
-/// Saturating arithmetic so a huge chunk length can't wrap the sum.
-fn check_body_ceiling(buffered: usize, next_chunk: usize) -> Result<(), FetchError> {
-    let total = (buffered as u64).saturating_add(next_chunk as u64);
-    if total > MAX_BODY_BYTES {
-        return Err(FetchError::BodyDecode(format!(
-            "response body exceeds cap {MAX_BODY_BYTES} bytes (decompressed)"
-        )));
-    }
-    Ok(())
-}
-
-/// Read a `wreq::Response` body into memory while enforcing a hard byte cap
-/// across decompressed chunks.
-pub(crate) async fn read_wreq_body_capped(
-    resp: wreq::Response,
-    max_bytes: u64,
-) -> Result<Vec<u8>, FetchError> {
-    if let Some(len) = resp.content_length()
-        && len > max_bytes
-    {
-        return Err(FetchError::BodyDecode(format!(
-            "response body {len} bytes exceeds cap {max_bytes}"
-        )));
-    }
-    let mut buf = Vec::new();
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk =
-            chunk.map_err(|e| FetchError::BodyDecode(format!("response read error: {e}")))?;
-        let total = (buf.len() as u64).saturating_add(chunk.len() as u64);
-        if total > max_bytes {
-            return Err(FetchError::BodyDecode(format!(
-                "response body exceeds cap {max_bytes} bytes"
-            )));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
-}
-
-impl Response {
-    /// Buffer a wreq response into an owned Response.
-    ///
-    /// Rejects bodies that advertise a Content-Length beyond
-    /// [`MAX_BODY_BYTES`] before we pay any allocation, then streams the
-    /// body chunk-by-chunk while enforcing a running ceiling. `chunk()`
-    /// yields *post-decompression* bytes (gzip/brotli/zstd/deflate are
-    /// negotiated), so a tiny compressed payload that inflates to
-    /// gigabytes is aborted as soon as the accumulated size crosses the
-    /// cap — it never gets fully buffered in memory.
-    async fn from_wreq(
-        resp: wreq::Response,
-        mut attempt: crate::transfer::Attempt,
-        text: bool,
-    ) -> Result<Self, FetchError> {
-        attempt.transfer.status = Some(resp.status().as_u16());
-        if let Some(len) = resp.content_length()
-            && len > MAX_BODY_BYTES
-        {
-            return Err(FetchError::BodyDecode(format!(
-                "response body {len} bytes exceeds cap {MAX_BODY_BYTES}"
-            )));
-        }
-        let status = resp.status().as_u16();
-        let url = resp.uri().to_string();
-        let version = resp.version();
-        let ip = resp.remote_addr().map(|addr| addr.ip());
-        let headers = resp.headers().clone();
-
-        // wreq 6.0.0-rc.29 dropped `Response::chunk()`. Stream post-decompression
-        // bytes via `bytes_stream()` and keep enforcing the running ceiling so a
-        // compression bomb is aborted before it is fully buffered in memory.
-        // No capacity hint on purpose — see `into_text` and the note below.
-        let mut buf: Vec<u8> = Vec::new();
-        let mut sniffed = !text;
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| FetchError::BodyDecode(e.to_string()))?;
-            attempt.transfer.decoded_bytes = attempt
-                .transfer
-                .decoded_bytes
-                .saturating_add(chunk.len() as u64);
-            check_body_ceiling(buf.len(), chunk.len())?;
-            note_body_bytes(chunk.len());
-            buf.extend_from_slice(&chunk);
-            if !sniffed && buf.len() >= SNIFF_BYTES {
-                sniffed = true;
-                reject_unextractable_binary(&headers, &url, &buf)?;
-            }
-        }
-        if !sniffed && !buf.is_empty() {
-            reject_unextractable_binary(&headers, &url, &buf)?;
-        }
-
-        attempt.transfer.complete = true;
-        Ok(Self {
-            status,
-            url,
-            version,
-            ip,
-            headers,
-            body: buf,
-        })
-    }
-
-    fn status(&self) -> u16 {
-        self.status
-    }
-    fn url(&self) -> &str {
-        &self.url
-    }
-    fn headers(&self) -> &http::HeaderMap {
-        &self.headers
-    }
-    fn body(&self) -> &[u8] {
-        &self.body
-    }
-
-    fn into_text(self) -> String {
-        let bytes = match String::from_utf8(self.body) {
-            Ok(text) => return text,
-            Err(e) => e.into_bytes(),
-        };
-        match declared_encoding(&self.headers, &bytes) {
-            Some(encoding) => encoding.decode(&bytes).0.into_owned(),
-            None => String::from_utf8_lossy(&bytes).into_owned(),
-        }
-    }
-
-    /// Consume the response and return the raw, undecoded body bytes.
-    /// Used by [`FetchClient::fetch_raw`] for binary payloads (e.g. gzipped
-    /// sitemaps) that must not be run through lossy UTF-8 decoding.
-    fn into_body(self) -> bytes::Bytes {
-        // `Bytes::from(Vec<u8>)` adopts the allocation; still no copy.
-        bytes::Bytes::from(self.body)
-    }
-}
-
-/// Internal representation of the client pool strategy.
 struct ObservedClient {
     client: wreq::Client,
     proxy: Option<String>,
@@ -1493,32 +1208,6 @@ fn collect_variants(profile: &BrowserProfile) -> Vec<BrowserVariant> {
 }
 
 /// Convert a buffered Response into a FetchResult.
-fn response_to_result(response: Response, start: Instant) -> Result<FetchResult, FetchError> {
-    let status = response.status();
-    let final_url = response.url().to_string();
-    let headers = response.headers().clone();
-    let binary = is_pdf_content_type(&headers)
-        || response.body().starts_with(b"%PDF-")
-        || crate::document::is_document_content_type(&headers, &final_url).is_some();
-    let (html, document_bytes) = if binary {
-        (String::new(), Some(bytes::Bytes::from(response.body)))
-    } else {
-        (response.into_text(), None)
-    };
-    let elapsed = start.elapsed();
-
-    debug!(status, elapsed_ms = %elapsed.as_millis(), "fetch complete");
-
-    Ok(FetchResult {
-        document_bytes,
-        html,
-        status,
-        url: final_url,
-        headers,
-        elapsed,
-    })
-}
-
 /// Extract the host from a URL, returning empty string on parse failure.
 fn extract_host(url: &str) -> String {
     url::Url::parse(url)
@@ -1542,148 +1231,6 @@ fn pick_random(clients: &[ObservedClient]) -> &ObservedClient {
     let idx = rand::thread_rng().gen_range(0..clients.len());
     &clients[idx]
 }
-
-const MAX_ATTEMPTS: usize = 2;
-const MAX_REFRESH_DELAY: Duration = Duration::from_secs(10);
-const MAX_REFRESH_PAGE_BYTES: usize = 64 * 1024;
-
-fn meta_refresh(html: &str, base: &str) -> Option<(Duration, String)> {
-    static NOSCRIPT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static REFRESH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    if html.len() > MAX_REFRESH_PAGE_BYTES {
-        return None;
-    }
-    let visible = NOSCRIPT
-        .get_or_init(|| regex::Regex::new(r"(?is)<noscript\b.*?</noscript\s*>").unwrap())
-        .replace_all(html, "");
-    let content = REFRESH
-        .get_or_init(|| {
-            regex::Regex::new(
-                r#"(?is)<meta\b[^>]*\bhttp-equiv\s*=\s*["']?refresh\b[^>]*\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)')"#,
-            )
-            .unwrap()
-        })
-        .captures(&visible)
-        .and_then(|c| c.get(1).or_else(|| c.get(2)))?
-        .as_str();
-    let (delay, target) = content.split_once([';', ','])?;
-    let delay = Duration::try_from_secs_f64(delay.trim().parse().ok()?).ok()?;
-    let target = target.trim();
-    let target = match target.get(..3) {
-        Some(key) if key.eq_ignore_ascii_case("url") => {
-            target[3..].trim_start().strip_prefix('=')?
-        }
-        _ => target,
-    };
-    let target = target.trim().trim_matches(['"', '\'']);
-    let base = url::Url::parse(base).ok()?;
-    let next = base.join(target).ok()?;
-    let followable =
-        delay <= MAX_REFRESH_DELAY && matches!(next.scheme(), "http" | "https") && next != base;
-    followable.then(|| (delay, next.to_string()))
-}
-
-const RETRY_PAUSE: Duration = Duration::from_secs(1);
-const RETRY_AFTER_CAP: Duration = Duration::from_secs(30);
-
-// ponytail: delta-seconds only; the HTTP-date form falls back to RETRY_PAUSE. Parse it if a target needs it.
-fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
-    let value = headers.get(http::header::RETRY_AFTER)?.to_str().ok()?;
-    value.trim().parse().ok().map(Duration::from_secs)
-}
-
-/// Status codes worth retrying: server errors + rate limiting.
-fn is_retryable_status(status: u16) -> bool {
-    status == 429
-        || status == 502
-        || status == 503
-        || status == 504
-        || status == 520
-        || status == 521
-        || status == 522
-        || status == 523
-        || status == 524
-}
-
-/// Errors worth retrying: network/connection failures (not client errors).
-fn is_retryable_error(err: &FetchError) -> bool {
-    matches!(err, FetchError::Request(_) | FetchError::BodyDecode(_))
-}
-
-const SNIFF_BYTES: usize = 1024;
-
-fn reject_unextractable_binary(
-    headers: &http::HeaderMap,
-    url: &str,
-    head: &[u8],
-) -> Result<(), FetchError> {
-    if !is_unextractable_binary(headers, url, head) {
-        return Ok(());
-    }
-    let mime = headers
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|ct| ct.split(';').next())
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .unwrap_or("unknown type");
-    Err(FetchError::Binary(mime.to_string()))
-}
-
-fn is_unextractable_binary(headers: &http::HeaderMap, url: &str, head: &[u8]) -> bool {
-    if is_pdf_content_type(headers)
-        || head.starts_with(b"%PDF-")
-        || crate::document::is_document_content_type(headers, url).is_some()
-    {
-        return false;
-    }
-    let mime = headers
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|ct| ct.split(';').next())
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if mime.starts_with("text/") || ["html", "xml", "json"].iter().any(|t| mime.ends_with(t)) {
-        return false;
-    }
-    if ["image/", "audio/", "video/", "font/"]
-        .iter()
-        .any(|p| mime.starts_with(p))
-    {
-        return true;
-    }
-    head.iter().take(SNIFF_BYTES).any(|&b| b == 0)
-}
-
-fn is_pdf_content_type(headers: &http::HeaderMap) -> bool {
-    headers
-        .get("content-type")
-        .and_then(|ct| ct.to_str().ok())
-        .map(|ct| {
-            let mime = ct.split(';').next().unwrap_or("").trim();
-            mime.eq_ignore_ascii_case("application/pdf")
-        })
-        .unwrap_or(false)
-}
-
-/// Same as `is_challenge_response`, operating on a body string directly
-/// so callers holding a `FetchResult` can reuse the heuristic.
-fn is_challenge_html(html: &str) -> bool {
-    let len = html.len();
-    if len > 15_000 || len == 0 {
-        return false;
-    }
-    let lower = html.to_lowercase();
-    if lower.contains("<title>challenge page</title>") {
-        return true;
-    }
-    if lower.contains("bazadebezolkohpepadr") && len < 5_000 {
-        return true;
-    }
-    false
-}
-
 /// Extract the homepage URL (scheme + host[:port]) from a full URL.
 fn extract_homepage(url: &str) -> Option<String> {
     url::Url::parse(url).ok().map(|u| {
@@ -1696,52 +1243,6 @@ fn extract_homepage(url: &str) -> Option<String> {
         }
     })
 }
-
-/// Convert a webclaw-pdf PdfResult into a webclaw-core ExtractionResult.
-fn pdf_to_extraction_result(
-    pdf: &webclaw_pdf::PdfResult,
-    url: &str,
-) -> webclaw_core::ExtractionResult {
-    let mut result = text_extraction_result(webclaw_pdf::to_markdown(pdf), pdf.text.clone(), url);
-    result.metadata.title = pdf.metadata.title.clone();
-    result.metadata.description = pdf.metadata.subject.clone();
-    result.metadata.author = pdf.metadata.author.clone();
-    result
-}
-
-fn text_extraction_result(
-    markdown: String,
-    plain_text: String,
-    url: &str,
-) -> webclaw_core::ExtractionResult {
-    let word_count = markdown.split_whitespace().count();
-
-    webclaw_core::ExtractionResult {
-        metadata: webclaw_core::Metadata {
-            title: None,
-            description: None,
-            author: None,
-            published_date: None,
-            language: None,
-            url: Some(url.to_string()),
-            site_name: None,
-            image: None,
-            favicon: None,
-            word_count,
-        },
-        content: webclaw_core::Content {
-            markdown,
-            plain_text,
-            links: Vec::new(),
-            images: Vec::new(),
-            code_blocks: Vec::new(),
-            raw_html: None,
-        },
-        domain_data: None,
-        structured_data: vec![],
-    }
-}
-
 /// Collect spawned tasks and reorder results to match input order.
 async fn collect_ordered<T>(
     handles: Vec<tokio::task::JoinHandle<(usize, T)>>,

@@ -13,217 +13,38 @@
 ///
 /// With a `query`, the frontier is best-first instead: links that match the
 /// question are fetched first.
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
-use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 use url::Url;
+
+mod frontier;
+mod types;
+
+pub use types::{CrawlConfig, CrawlResult, CrawlState, PageResult, PageSink};
+
+use frontier::{
+    ANSWERED_AFTER, Ask, Frontier, Page, Quiet, dedup_key, pace_key, page_key, root_domain,
+    without_fragment,
+};
+pub(crate) use frontier::{
+    as_https, is_page_path, normalize, origin_key, path_allowed, validate_glob,
+};
+#[cfg(test)]
+use frontier::{glob_match, pattern_match};
 
 use crate::client::{FetchClient, FetchConfig};
 use crate::error::FetchError;
 use crate::robots::{RobotsRules, USER_AGENT_TOKEN};
 use crate::sitemap;
-
-/// Controls crawl scope, depth, concurrency, and politeness.
-#[derive(Debug, Clone)]
-pub struct CrawlConfig {
-    /// Fetch configuration (browser profile, proxy, timeout, etc.)
-    pub fetch: FetchConfig,
-    /// How deep to follow links. 1 = only immediate links from seed page.
-    pub max_depth: usize,
-    /// Cap on total pages fetched (including the seed). `None` = no cap:
-    /// crawl until the frontier is exhausted, cancelled, or the caller stops
-    /// consuming.
-    ///
-    /// A page cap is a *policy* choice — quota, budget, patience — and belongs
-    /// to whoever is paying for the crawl, not to the engine. Callers that need
-    /// one set it; callers that want the whole site pass `None`. Pair `None`
-    /// with [`stream_only`](Self::stream_only) so memory stays flat.
-    pub max_pages: Option<usize>,
-    /// Max concurrent in-flight requests.
-    pub concurrency: usize,
-    /// Minimum time between the starts of two requests to the same host
-    /// (host and port, `http://` and `https://` together), shared by all
-    /// workers. Each host is paced on its own, so a slow host never holds
-    /// back another, and `concurrency` still caps the requests in flight
-    /// across all hosts. A robots.txt `Crawl-delay` raises it for its host,
-    /// up to 30 seconds. While robots.txt is respected, every redirect hop
-    /// is a request of its own and is spaced too; without it the client
-    /// follows redirects inside one fetch and those hops are not spaced.
-    /// The first page waits one interval after the start host's robots.txt
-    /// and sitemap requests, which are not spaced among themselves, and the
-    /// one robots.txt request to each other host is not spaced.
-    /// `Duration::ZERO` means no spacing.
-    pub delay: Duration,
-    /// Only follow URLs whose path starts with this prefix (e.g. "/docs/").
-    pub path_prefix: Option<String>,
-    /// Seed BFS frontier from sitemap discovery before crawling.
-    pub use_sitemap: bool,
-    /// Glob patterns for paths to include. If non-empty, only matching URLs are crawled.
-    /// E.g. `["/api/*", "/guides/*"]` -- matched against the URL path.
-    pub include_patterns: Vec<String>,
-    /// Glob patterns for paths to exclude. Checked after include_patterns.
-    /// E.g. `["/changelog/*", "/blog/*"]` -- matching URLs are skipped.
-    pub exclude_patterns: Vec<String>,
-    /// Follow links on subdomains of the seed domain (e.g. blog.example.com
-    /// when crawling example.com). Default: false (same-origin only).
-    pub allow_subdomains: bool,
-    /// Follow links to entirely different domains. Default: false.
-    /// When true, the crawler becomes cross-origin. Use with caution.
-    pub allow_external_links: bool,
-    /// Optional channel sender for streaming per-page results as they complete.
-    /// When set, each `PageResult` is sent on this channel immediately after extraction.
-    pub progress_tx: Option<tokio::sync::broadcast::Sender<PageResult>>,
-    /// When set to `true`, the crawler breaks out of the main loop early.
-    /// Callers (e.g. a Ctrl+C handler) can flip this to request graceful cancellation.
-    pub cancel_flag: Option<Arc<AtomicBool>>,
-    /// Drop each `PageResult` after reporting it instead of collecting it into
-    /// [`CrawlResult::pages`].
-    ///
-    /// This is what makes a large crawl possible at all. Retention is O(pages ×
-    /// page size), and an extracted page runs to ~90 KB, so a 5 000-page crawl
-    /// holds roughly 440 MB and a 50 000-page crawl roughly 4.4 GB — the crawl
-    /// only returns once it is finished, so that is all live at once. The page
-    /// ceiling exists to bound that, not because the crawl itself cannot go
-    /// further.
-    ///
-    /// Set this with [`progress_tx`](Self::progress_tx) to stream results to
-    /// the consumer as they complete and keep peak memory flat regardless of
-    /// page count. `total`/`ok`/`errors` are still counted, so the summary is
-    /// unaffected; only `pages` comes back empty.
-    ///
-    /// Defaults to `false`, so existing callers keep collecting.
-    pub stream_only: bool,
-    /// Skip URLs that the site's robots.txt disallows for webclaw, and honour
-    /// its `Crawl-delay`. Defaults to `true`.
-    pub respect_robots: bool,
-    /// While crawling, write the crawl state to this file about once a second,
-    /// so a crash or kill can resume from it via [`Crawler::load_state`].
-    /// Pages still in flight are saved back into the frontier. When each host
-    /// was last requested is not saved, so a resumed crawl starts each host's
-    /// [`delay`](Self::delay) spacing afresh.
-    pub checkpoint: Option<std::path::PathBuf>,
-    /// Called for every finished page, in order, before the page counts as
-    /// done in a checkpoint. Unlike `progress_tx` it never drops a page, so
-    /// output written here survives a crash together with the checkpoint.
-    pub on_page: Option<PageSink>,
-    /// A question to crawl for. Links are fetched best match first, scored
-    /// by the question's words in their text, URL path and surrounding block
-    /// and by how well the page linking to them answers it; ties go to the
-    /// shallower link. Each page gets a [`PageResult::relevance`] and keeps
-    /// only the parts that answer the question, as with
-    /// [`webclaw_core::focus_extraction`]. The first 32 distinct words of the
-    /// question count, and a query without letters or digits counts as none.
-    pub query: Option<String>,
-    /// With a [`query`](Self::query), stop starting new pages once a page
-    /// rated at least 0.8 has been fetched and the 8 pages fetched after it
-    /// rated no higher. Pages already in flight still finish, and
-    /// [`max_pages`](Self::max_pages) still caps the crawl. [`Crawler::new`]
-    /// refuses it without a query that has a letter or digit.
-    pub stop_when_answered: bool,
-}
-
-/// A callback that receives each finished page; see [`CrawlConfig::on_page`].
-#[derive(Clone)]
-pub struct PageSink(pub Arc<dyn Fn(&PageResult) + Send + Sync>);
-
-impl std::fmt::Debug for PageSink {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PageSink")
-    }
-}
-
-impl Default for CrawlConfig {
-    fn default() -> Self {
-        Self {
-            fetch: FetchConfig::default(),
-            max_depth: 1,
-            max_pages: Some(50),
-            concurrency: 5,
-            delay: Duration::from_millis(100),
-            path_prefix: None,
-            use_sitemap: false,
-            include_patterns: Vec::new(),
-            exclude_patterns: Vec::new(),
-            allow_subdomains: false,
-            allow_external_links: false,
-            progress_tx: None,
-            cancel_flag: None,
-            stream_only: false,
-            respect_robots: true,
-            checkpoint: None,
-            on_page: None,
-            query: None,
-            stop_when_answered: false,
-        }
-    }
-}
-
-/// Aggregated results from a crawl run.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct CrawlResult {
-    pub pages: Vec<PageResult>,
-    pub total: usize,
-    pub ok: usize,
-    pub errors: usize,
-    /// URLs left unfetched because robots.txt disallows them.
-    #[serde(default)]
-    pub skipped_by_robots: usize,
-    pub elapsed_secs: f64,
-    /// URLs visited during this crawl (for resume state).
-    #[serde(skip)]
-    pub visited: HashSet<String>,
-    /// Remaining frontier when crawl was cancelled (for resume state).
-    #[serde(skip)]
-    pub remaining_frontier: Vec<(String, usize)>,
-}
-
-/// Outcome of extracting a single page during the crawl.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PageResult {
-    pub url: String,
-    pub depth: usize,
-    pub extraction: Option<webclaw_core::ExtractionResult>,
-    pub error: Option<String>,
-    #[serde(skip)]
-    pub elapsed: Duration,
-    /// How well the page answers [`CrawlConfig::query`], from 0 to 1. Set
-    /// only when the crawl has a query.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub relevance: Option<f64>,
-}
-
-/// Serializable crawl state for resume after Ctrl+C cancellation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CrawlState {
-    pub seed_url: String,
-    pub visited: Vec<String>,
-    pub frontier: Vec<(String, usize)>,
-    pub completed_pages: usize,
-    pub max_pages: usize,
-    pub max_depth: usize,
-    /// Priority of each frontier URL in a query crawl, so a resumed crawl
-    /// keeps its order.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub scores: HashMap<String, f64>,
-    /// The query those scores answer. A resume with another query, or none,
-    /// ignores them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub query: Option<String>,
-    /// In a query crawl, the best page rating so far and the pages finished
-    /// since, so a resume with [`CrawlConfig::stop_when_answered`] stops
-    /// where the crawl would have stopped without the interruption.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub best_relevance: Option<(f64, usize)>,
-}
-
 /// Recursive crawler that wraps a shared [`FetchClient`].
 pub struct Crawler {
     client: Arc<FetchClient>,
@@ -237,28 +58,6 @@ pub struct Crawler {
     robots: std::sync::Mutex<HashMap<String, Arc<RobotsRules>>>,
     ask: Option<Arc<Ask>>,
 }
-
-struct Ask {
-    question: webclaw_core::Question,
-    query: String,
-}
-
-impl Ask {
-    fn new(query: Option<&str>) -> Option<Arc<Self>> {
-        let query = query?;
-        Some(Arc::new(Self {
-            question: webclaw_core::Question::new(query)?,
-            query: query.to_string(),
-        }))
-    }
-}
-
-/// Frontier ceiling used when [`CrawlConfig::max_pages`] is `None`.
-///
-/// Not a page limit — see the frontier-trim comment in `crawl`. At roughly
-/// 100 bytes per queued URL this is on the order of 50 MB of pending
-/// frontier, which is the point at which holding more queued work costs more
-/// than it is worth.
 const UNCAPPED_FRONTIER_LIMIT: usize = 500_000;
 
 impl Crawler {
@@ -714,12 +513,14 @@ impl Crawler {
                     if let Some(path) = checkpoint {
                         self.write_checkpoint(
                             path,
-                            start_url,
-                            &visited,
-                            &frontier,
-                            &in_flight_urls,
-                            resumed_pages + completed,
-                            &quiet,
+                            CheckpointSnapshot {
+                                seed_url: start_url,
+                                visited: &visited,
+                                frontier: &frontier,
+                                in_flight: &in_flight_urls,
+                                completed_pages: resumed_pages + completed,
+                                quiet: &quiet,
+                            },
                         );
                     }
                     last_checkpoint = Instant::now();
@@ -864,12 +665,14 @@ impl Crawler {
             {
                 self.write_checkpoint(
                     path,
-                    start_url,
-                    &visited,
-                    &frontier,
-                    &in_flight_urls,
-                    resumed_pages + completed,
-                    &quiet,
+                    CheckpointSnapshot {
+                        seed_url: start_url,
+                        visited: &visited,
+                        frontier: &frontier,
+                        in_flight: &in_flight_urls,
+                        completed_pages: resumed_pages + completed,
+                        quiet: &quiet,
+                    },
                 );
                 last_checkpoint = Instant::now();
                 dirty = false;
@@ -881,12 +684,14 @@ impl Crawler {
         {
             self.write_checkpoint(
                 path,
-                start_url,
-                &visited,
-                &frontier,
-                &in_flight_urls,
-                resumed_pages + completed,
-                &quiet,
+                CheckpointSnapshot {
+                    seed_url: start_url,
+                    visited: &visited,
+                    frontier: &frontier,
+                    in_flight: &in_flight_urls,
+                    completed_pages: resumed_pages + completed,
+                    quiet: &quiet,
+                },
             );
         }
 
@@ -911,24 +716,15 @@ impl Crawler {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn write_checkpoint(
-        &self,
-        path: &Path,
-        seed_url: &str,
-        visited: &HashSet<String>,
-        frontier: &Frontier,
-        in_flight: &HashMap<String, (usize, f64)>,
-        completed_pages: usize,
-        quiet: &Quiet,
-    ) {
-        let in_flight_keys: HashSet<String> = in_flight.keys().map(|u| dedup_key(u)).collect();
+    fn write_checkpoint(&self, path: &Path, snap: CheckpointSnapshot<'_>) {
+        let in_flight_keys: HashSet<String> = snap.in_flight.keys().map(|u| dedup_key(u)).collect();
         let mut scores: HashMap<String, f64> = HashMap::new();
         let mut pending = Vec::new();
-        for (url, (depth, score)) in in_flight
+        for (url, (depth, score)) in snap
+            .in_flight
             .iter()
             .map(|(url, entry)| (url.clone(), *entry))
-            .chain(frontier.snapshot())
+            .chain(snap.frontier.snapshot())
         {
             if score > 0.0 {
                 let best = scores.entry(url.clone()).or_default();
@@ -937,15 +733,18 @@ impl Crawler {
             pending.push((url, depth));
         }
         let state = CrawlState {
-            seed_url: seed_url.to_string(),
-            visited: visited.difference(&in_flight_keys).cloned().collect(),
+            seed_url: snap.seed_url.to_string(),
+            visited: snap.visited.difference(&in_flight_keys).cloned().collect(),
             frontier: pending,
-            completed_pages,
+            completed_pages: snap.completed_pages,
             max_pages: self.config.max_pages.unwrap_or(0),
             max_depth: self.config.max_depth,
             scores,
             query: self.ask.as_ref().map(|a| a.query.clone()),
-            best_relevance: self.ask.as_ref().map(|_| (quiet.best, quiet.since)),
+            best_relevance: self
+                .ask
+                .as_ref()
+                .map(|_| (snap.quiet.best, snap.quiet.since)),
         };
         if let Err(e) = Self::write_state(path, &state) {
             warn!(error = %e, "checkpoint failed");
@@ -1038,160 +837,14 @@ const CANCEL_POLL: Duration = Duration::from_millis(100);
 // ponytail: a fixed 1s interval rewrites the whole visited set each time; space it out by size if crawls past ~100k pages make it costly.
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
 
-const ANSWERED_RELEVANCE: f64 = 0.8;
-const ANSWERED_AFTER: usize = 8;
-
-#[derive(Default)]
-struct Quiet {
-    best: f64,
-    since: usize,
+struct CheckpointSnapshot<'a> {
+    seed_url: &'a str,
+    visited: &'a HashSet<String>,
+    frontier: &'a Frontier,
+    in_flight: &'a HashMap<String, (usize, f64)>,
+    completed_pages: usize,
+    quiet: &'a Quiet,
 }
-
-impl Quiet {
-    fn answered(&mut self, relevance: f64) -> bool {
-        if relevance > self.best {
-            self.best = relevance;
-            self.since = 0;
-        } else {
-            self.since += 1;
-        }
-        self.best >= ANSWERED_RELEVANCE && self.since >= ANSWERED_AFTER
-    }
-}
-
-type FrontierKey = (Reverse<u64>, usize, i64);
-
-#[derive(Default)]
-struct Frontier {
-    queue: BTreeMap<FrontierKey, String>,
-    hosts: HashMap<String, BTreeSet<FrontierKey>>,
-    back: i64,
-    front: i64,
-    evict: bool,
-}
-
-impl Frontier {
-    fn key(score: f64, depth: usize, seq: i64) -> FrontierKey {
-        let score = if score.is_finite() && score > 0.0 {
-            score
-        } else {
-            0.0
-        };
-        (Reverse(score.to_bits()), depth, seq)
-    }
-
-    fn insert(&mut self, key: FrontierKey, url: String) {
-        self.hosts
-            .entry(pace_key(&url).unwrap_or_default())
-            .or_default()
-            .insert(key);
-        self.queue.insert(key, url);
-    }
-
-    fn remove(&mut self, key: &FrontierKey) -> Option<String> {
-        let url = self.queue.remove(key)?;
-        let host = pace_key(&url).unwrap_or_default();
-        if let Some(keys) = self.hosts.get_mut(&host) {
-            keys.remove(key);
-            if keys.is_empty() {
-                self.hosts.remove(&host);
-            }
-        }
-        Some(url)
-    }
-
-    fn push_back(&mut self, url: String, depth: usize, score: f64) {
-        self.insert(Self::key(score, depth, self.back), url);
-        self.back += 1;
-    }
-
-    fn push_front(&mut self, url: String, depth: usize, score: f64) {
-        self.front -= 1;
-        self.insert(Self::key(score, depth, self.front), url);
-    }
-
-    fn push_capped(&mut self, url: String, depth: usize, score: f64, cap: usize) -> bool {
-        if self.queue.len() >= cap {
-            let key = Self::key(score, depth, self.back);
-            match self.queue.last_key_value() {
-                Some((&last, _)) if self.evict && key < last => {
-                    self.remove(&last);
-                }
-                _ => return false,
-            }
-        }
-        self.push_back(url, depth, score);
-        true
-    }
-
-    // ponytail: each pop looks at the head of every queued host; keep the heads in a heap if a crawl queues thousands of hosts at once.
-    fn pop(
-        &mut self,
-        deepest_allowed: usize,
-        mut ready: impl FnMut(&str) -> bool,
-    ) -> Option<(String, usize, f64)> {
-        let key = self
-            .hosts
-            .iter()
-            .filter_map(|(host, keys)| {
-                keys.first()
-                    .filter(|(_, depth, _)| *depth <= deepest_allowed)
-                    .filter(|_| ready(host))
-            })
-            .min()
-            .copied()?;
-        let url = self.remove(&key)?;
-        let (Reverse(score), depth, _) = key;
-        Some((url, depth, f64::from_bits(score)))
-    }
-
-    fn len(&self) -> usize {
-        self.queue.len()
-    }
-
-    fn snapshot(&self) -> Vec<(String, (usize, f64))> {
-        self.queue
-            .iter()
-            .map(|((Reverse(score), depth, _), url)| {
-                (url.clone(), (*depth, f64::from_bits(*score)))
-            })
-            .collect()
-    }
-
-    fn into_vec(self) -> Vec<(String, usize)> {
-        self.queue
-            .into_iter()
-            .map(|((_, depth, _), url)| (url, depth))
-            .collect()
-    }
-}
-
-struct Page {
-    extraction: Result<webclaw_core::ExtractionResult, String>,
-    links: Vec<webclaw_core::Anchor>,
-    redirect: Option<String>,
-    words: Option<webclaw_core::PageWords>,
-}
-
-impl Page {
-    fn failed(error: String) -> Self {
-        Self {
-            extraction: Err(error),
-            links: Vec::new(),
-            redirect: None,
-            words: None,
-        }
-    }
-
-    fn read(mut self, ask: &Ask) -> Self {
-        if let Ok(e) = &mut self.extraction {
-            self.words = Some(ask.question.read(&e.content.markdown, &self.links));
-            webclaw_core::focus_extraction(e, &ask.query);
-        }
-        self
-    }
-}
-
 fn failed_crawl(start_url: &str, error: String) -> CrawlResult {
     CrawlResult {
         pages: vec![PageResult {
@@ -1255,215 +908,6 @@ async fn fetch_page(
         words: None,
     }
 }
-
-/// Canonical origin string for comparing same-origin: "scheme://host[:port]".
-pub(crate) fn origin_key(url: &Url) -> String {
-    let port_suffix = match url.port() {
-        Some(p) => format!(":{p}"),
-        None => String::new(),
-    };
-    let host = url.host_str().unwrap_or("");
-    let host = host.strip_prefix("www.").unwrap_or(host);
-    format!("{}://{}{}", url.scheme(), host, port_suffix)
-}
-
-/// Extract the root domain from a URL for subdomain comparison.
-/// "blog.docs.example.com" -> "example.com", "example.co.uk" -> "example.co.uk" (best-effort).
-///
-/// Uses a simple heuristic: take the last two labels, or three if the second-to-last
-/// is short (<=3 chars, likely a country SLD like "co.uk", "com.au").
-fn root_domain(url: &Url) -> String {
-    let host = url.host_str().unwrap_or("");
-    let host = host.strip_prefix("www.").unwrap_or(host);
-    let labels: Vec<&str> = host.split('.').collect();
-
-    if labels.len() <= 2 {
-        return host.to_ascii_lowercase();
-    }
-
-    // Heuristic for two-part TLDs (co.uk, com.au, org.br, etc.)
-    let sld = labels[labels.len() - 2];
-    if labels.len() >= 3 && sld.len() <= 3 {
-        labels[labels.len() - 3..].join(".").to_ascii_lowercase()
-    } else {
-        labels[labels.len() - 2..].join(".").to_ascii_lowercase()
-    }
-}
-
-/// Normalize a URL for dedup: strip fragment, remove trailing slash (except root "/"),
-/// lowercase scheme + host. Preserves query params and path case.
-fn without_fragment(url: &Url) -> String {
-    let mut url = url.clone();
-    url.set_fragment(None);
-    url.to_string()
-}
-
-fn dedup_key(url: &str) -> String {
-    Url::parse(url).map_or_else(|_| url.to_string(), |u| page_key(&u))
-}
-
-fn page_key(url: &Url) -> String {
-    normalize(&as_https(url))
-}
-
-pub(crate) fn as_https(url: &Url) -> Url {
-    let mut url = url.clone();
-    if url.scheme() == "http" {
-        let _ = url.set_scheme("https");
-    }
-    url
-}
-
-fn pace_key(url: &str) -> Option<String> {
-    Url::parse(url)
-        .ok()
-        .map(|u| as_https(&u).origin().ascii_serialization())
-}
-
-pub(crate) fn normalize(url: &Url) -> String {
-    let scheme = url.scheme();
-    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
-    let port_suffix = match url.port() {
-        Some(p) => format!(":{p}"),
-        None => String::new(),
-    };
-
-    let mut path = url.path().to_string();
-    if path.len() > 1 && path.ends_with('/') {
-        path.pop();
-    }
-
-    let query = match url.query() {
-        Some(q) => format!("?{q}"),
-        None => String::new(),
-    };
-
-    // Fragment intentionally omitted
-    format!("{scheme}://{host}{port_suffix}{path}{query}")
-}
-
-/// Maximum number of `**` wildcards allowed in a single user glob. Each
-/// additional `**` multiplies the backtracking fan-out of `glob_match_inner`
-/// against adversarial paths; 4 is a practical ceiling for legitimate
-/// nested include/exclude patterns and still keeps the matcher linear-ish.
-const MAX_GLOB_DOUBLESTAR: usize = 4;
-
-/// Maximum glob pattern length. Keeps a single pattern from taking
-/// megabytes of RAM if someone copy-pastes garbage into --include.
-const MAX_GLOB_LEN: usize = 1024;
-
-/// Validate a user-supplied glob pattern before it hits the matcher.
-/// Rejects patterns that would drive `glob_match_inner` into pathological
-/// backtracking (too many `**`, excessive length).
-pub(crate) fn validate_glob(pat: &str) -> Result<(), FetchError> {
-    if pat.len() > MAX_GLOB_LEN {
-        return Err(FetchError::Build(format!(
-            "glob pattern exceeds {MAX_GLOB_LEN} chars ({} given)",
-            pat.len()
-        )));
-    }
-    // Count non-overlapping occurrences of `**`.
-    let bytes = pat.as_bytes();
-    let mut count = 0usize;
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'*' && bytes[i + 1] == b'*' {
-            count += 1;
-            // Skip run of consecutive `*` so `***` counts as one.
-            while i < bytes.len() && bytes[i] == b'*' {
-                i += 1;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    if count > MAX_GLOB_DOUBLESTAR {
-        return Err(FetchError::Build(format!(
-            "glob pattern has {count} `**` wildcards (max {MAX_GLOB_DOUBLESTAR})"
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) fn is_page_path(path: &str) -> bool {
-    const SKIP_EXTENSIONS: &[&str] = &[
-        ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".css", ".js", ".zip",
-        ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".xml", ".rss", ".mp3", ".mp4",
-        ".avi", ".mov", ".woff", ".woff2", ".ttf", ".eot", ".msi", ".pkg", ".exe", ".dmg", ".deb",
-        ".rpm", ".apk", ".iso",
-    ];
-    !SKIP_EXTENSIONS.iter().any(|ext| path.ends_with(ext))
-}
-
-pub(crate) fn path_allowed(
-    path: &str,
-    prefix: Option<&str>,
-    include: &[String],
-    exclude: &[String],
-) -> bool {
-    prefix.is_none_or(|p| path.starts_with(p))
-        && (include.is_empty() || include.iter().any(|pat| pattern_match(pat, path)))
-        && !exclude.iter().any(|pat| pattern_match(pat, path))
-}
-
-fn pattern_match(pattern: &str, path: &str) -> bool {
-    if !pattern.contains(['*', '?']) {
-        return path.contains(pattern);
-    }
-    if pattern.starts_with('*') && !pattern.starts_with("**") {
-        let tail = if pattern.ends_with('*') && !pattern.ends_with("**") {
-            "*"
-        } else {
-            ""
-        };
-        return glob_match(&format!("*{pattern}{tail}"), path);
-    }
-    glob_match(pattern, path)
-}
-
-/// Simple glob matching for URL paths. Supports:
-/// - `*` matches any characters within a single path segment (no `/`)
-/// - `**` matches any characters including `/` (any number of segments)
-/// - Literal characters match exactly
-///
-/// Examples:
-/// - `/api/*` matches `/api/users` but not `/api/users/123`
-/// - `/api/**` matches `/api/users`, `/api/users/123`, `/api/a/b/c`
-/// - `/docs/*/intro` matches `/docs/v2/intro`
-fn glob_match(pattern: &str, path: &str) -> bool {
-    let (pat, text) = (pattern.as_bytes(), path.as_bytes());
-    let mut memo = vec![None; (pat.len() + 1) * (text.len() + 1)];
-    glob_at(pat, text, 0, 0, &mut memo)
-}
-
-fn glob_at(pat: &[u8], text: &[u8], p: usize, t: usize, memo: &mut [Option<bool>]) -> bool {
-    let key = p * (text.len() + 1) + t;
-    if let Some(hit) = memo[key] {
-        return hit;
-    }
-    let hit = if t == text.len() {
-        pat[p..].iter().all(|&c| c == b'*')
-    } else if pat.get(p) == Some(&b'*') && pat.get(p + 1) == Some(&b'*') {
-        let mut q = p;
-        while pat.get(q) == Some(&b'*') {
-            q += 1;
-        }
-        if pat.get(q) == Some(&b'/') {
-            q += 1;
-        }
-        q >= pat.len() || (t..=text.len()).any(|s| glob_at(pat, text, q, s, memo))
-    } else if pat.get(p) == Some(&b'*') {
-        glob_at(pat, text, p + 1, t, memo)
-            || (text[t] != b'/' && glob_at(pat, text, p, t + 1, memo))
-    } else if p < pat.len() && (pat[p] == text[t] || pat[p] == b'?') {
-        glob_at(pat, text, p + 1, t + 1, memo)
-    } else {
-        false
-    };
-    memo[key] = Some(hit);
-    hit
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1695,12 +1139,14 @@ mod tests {
         let in_flight = HashMap::from([("https://example.com/a/".to_string(), (1, 0.0))]);
         crawler.write_checkpoint(
             &path,
-            "https://example.com/",
-            &visited,
-            &frontier,
-            &in_flight,
-            7,
-            &Quiet::default(),
+            CheckpointSnapshot {
+                seed_url: "https://example.com/",
+                visited: &visited,
+                frontier: &frontier,
+                in_flight: &in_flight,
+                completed_pages: 7,
+                quiet: &Quiet::default(),
+            },
         );
         let state = Crawler::load_state(&path).unwrap();
         std::fs::remove_dir_all(&dir).ok();
@@ -1961,12 +1407,14 @@ mod tests {
         let visited = HashSet::from(["https://example.com".to_string()]);
         writer.write_checkpoint(
             &path,
-            "https://example.com/",
-            &visited,
-            &frontier,
-            &HashMap::new(),
-            1,
-            &Quiet::default(),
+            CheckpointSnapshot {
+                seed_url: "https://example.com/",
+                visited: &visited,
+                frontier: &frontier,
+                in_flight: &HashMap::new(),
+                completed_pages: 1,
+                quiet: &Quiet::default(),
+            },
         );
         let state = Crawler::load_state(&path).unwrap();
         std::fs::remove_dir_all(&dir).ok();

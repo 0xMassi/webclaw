@@ -1089,17 +1089,31 @@ impl FetchClient {
     /// String path would mangle them. Callers detect the gzip magic
     /// (`0x1f 0x8b`) and gunzip before parsing.
     ///
-    /// Same retries as [`Self::fetch`], bounded by
-    /// [`FetchConfig::total_timeout`]. Returns `(status, body)`.
+    /// One attempt, bounded by [`FetchConfig::total_timeout`], for callers
+    /// that run their own fallback on a failure. Returns `(status, body)`.
     pub async fn fetch_raw(&self, url: &str) -> Result<(u16, bytes::Bytes), FetchError> {
-        self.with_retries(url, |pick| async move {
-            let parsed_url = crate::url_security::validate_public_http_url(url).await?;
-            let url = parsed_url.as_str();
-            let client = self.client_for(url, pick);
-            let response = self.send(client, url, &[], false).await?;
-            Ok((response.status(), response.into_body()))
-        })
-        .await
+        self.within_budget(Instant::now(), url, self.fetch_raw_once(url, None))
+            .await
+    }
+
+    pub(crate) async fn fetch_raw_with_retries(
+        &self,
+        url: &str,
+    ) -> Result<(u16, bytes::Bytes), FetchError> {
+        self.with_retries(url, |pick| self.fetch_raw_once(url, pick))
+            .await
+    }
+
+    async fn fetch_raw_once(
+        &self,
+        url: &str,
+        pick: Option<usize>,
+    ) -> Result<(u16, bytes::Bytes), FetchError> {
+        let parsed_url = crate::url_security::validate_public_http_url(url).await?;
+        let url = parsed_url.as_str();
+        let client = self.client_for(url, pick);
+        let response = self.send(client, url, &[], false).await?;
+        Ok((response.status(), response.into_body()))
     }
 
     /// Fetch a URL then extract structured content.

@@ -34,6 +34,7 @@ pub mod reddit;
 pub mod select;
 pub mod structured_data;
 pub mod tables;
+pub(crate) mod text;
 pub mod types;
 pub mod xpath;
 pub mod youtube;

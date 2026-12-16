@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::sync::LazyLock as Lazy;
 
 /// YouTube video metadata extraction from `ytInitialPlayerResponse` embedded JSON.
@@ -208,10 +209,11 @@ pub fn parse_timed_text(xml: &str) -> String {
 fn format_markdown(meta: &VideoMeta) -> String {
     let mut md = format!("# {}\n\n", meta.title);
 
-    md.push_str(&format!(
+    let _ = write!(
+        md,
         "**Channel:** {} | **Views:** {} | **Published:** {} | **Duration:** {}\n\n",
         meta.author, meta.view_count, meta.upload_date, meta.duration
-    ));
+    );
 
     if !meta.description.is_empty() {
         md.push_str("## Description\n\n");

@@ -1,5 +1,6 @@
 /// Whitespace cleanup, HTML entity decoding, invisible Unicode stripping,
 /// leaked JS removal, CSS artifact filtering, and text-level noise removal.
+use std::fmt::Write as _;
 use std::sync::LazyLock as Lazy;
 
 use regex::Regex;
@@ -650,11 +651,12 @@ pub(crate) fn collapse_word_lists(input: &str) -> String {
                 let dump_preview: Vec<&str> =
                     words[start_idx..start_idx + 3.min(dump_len)].to_vec();
                 if prose_part.is_empty() {
-                    out.push_str(&format!(
+                    let _ = write!(
+                        out,
                         "{} ... and {} more",
                         dump_preview.join(" "),
                         dump_len - dump_preview.len()
-                    ));
+                    );
                 } else {
                     out.push_str(&prose_part.join(" "));
                 }

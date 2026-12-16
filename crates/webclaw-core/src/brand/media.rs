@@ -1,13 +1,26 @@
 //! Brand name, logo, favicon, and OG image extraction from the HTML DOM.
 
-use scraper::{Html, Selector};
+use scraper::Html;
 use url::Url;
+
+use crate::text::{contains_ascii_ci, ends_with_ascii_ci};
 
 use super::LogoVariant;
 
 pub(super) fn find_logo(doc: &Html, base_url: Option<&Url>) -> Option<String> {
-    if let Some(url) = find_logo_in_scope(doc, base_url, "header img, nav img") {
-        return Some(url);
+    for el in doc.select(selector!("header img, nav img")) {
+        let class = el.value().attr("class").unwrap_or("");
+        let id = el.value().attr("id").unwrap_or("");
+        let alt = el.value().attr("alt").unwrap_or("");
+        let Some(src) = el.value().attr("src") else {
+            continue;
+        };
+        if contains_ascii_ci(class, "logo")
+            || contains_ascii_ci(id, "logo")
+            || contains_ascii_ci(alt, "logo")
+        {
+            return Some(resolve_url(src, base_url));
+        }
     }
 
     // Strategy 2: <a href="/"> containing an <img> (homepage link with image)
@@ -26,24 +39,6 @@ pub(super) fn find_logo(doc: &Html, base_url: Option<&Url>) -> Option<String> {
     None
 }
 
-pub(super) fn find_logo_in_scope(
-    doc: &Html,
-    base_url: Option<&Url>,
-    selector_str: &str,
-) -> Option<String> {
-    let selector = Selector::parse(selector_str).ok()?;
-    for el in doc.select(&selector) {
-        let class = el.value().attr("class").unwrap_or("");
-        let id = el.value().attr("id").unwrap_or("");
-        let alt = el.value().attr("alt").unwrap_or("");
-        let src = el.value().attr("src")?;
-        if contains_ci(class, "logo") || contains_ci(id, "logo") || contains_ci(alt, "logo") {
-            return Some(resolve_url(src, base_url));
-        }
-    }
-    None
-}
-
 // ---------------------------------------------------------------------------
 // Favicon detection
 // ---------------------------------------------------------------------------
@@ -53,7 +48,7 @@ pub(super) fn find_favicon(doc: &Html, base_url: Option<&Url>) -> Option<String>
         .find(|el| {
             el.value()
                 .attr("rel")
-                .is_some_and(|r| r.to_lowercase().contains("icon"))
+                .is_some_and(|r| contains_ascii_ci(r, "icon"))
         })
         .and_then(|el| el.value().attr("href"))
         .map(|href| resolve_url(href, base_url))
@@ -111,16 +106,10 @@ pub(super) fn clean_title_to_brand(title: &str) -> String {
             let right = title[pos + sep.len()..].trim();
             // Common suffixes that indicate the left part is the page name, not the brand
             let page_suffixes = ["home", "homepage", "official", "welcome"];
-            if page_suffixes
-                .iter()
-                .any(|s| left.to_lowercase().ends_with(s))
-            {
+            if page_suffixes.iter().any(|s| ends_with_ascii_ci(left, s)) {
                 return left.to_string();
             }
-            if page_suffixes
-                .iter()
-                .any(|s| right.to_lowercase().ends_with(s))
-            {
+            if page_suffixes.iter().any(|s| ends_with_ascii_ci(right, s)) {
                 return left.to_string();
             }
             // Take the shorter part (brand names tend to be shorter than page titles)
@@ -153,10 +142,10 @@ pub(super) fn find_all_logos(doc: &Html, base_url: Option<&Url>) -> Vec<LogoVari
 
     // Favicons (rel="icon", rel="shortcut icon")
     for el in doc.select(selector!("link[rel]")) {
-        let rel = el.value().attr("rel").unwrap_or("").to_lowercase();
+        let rel = el.value().attr("rel").unwrap_or("");
         if let Some(href) = el.value().attr("href")
-            && rel.contains("icon")
-            && !rel.contains("apple")
+            && contains_ascii_ci(rel, "icon")
+            && !contains_ascii_ci(rel, "apple")
         {
             add(resolve_url(href, base_url), "favicon");
         }
@@ -180,7 +169,9 @@ pub(super) fn find_all_logos(doc: &Html, base_url: Option<&Url>) -> Vec<LogoVari
         let class = el.value().attr("class").unwrap_or("");
         let id = el.value().attr("id").unwrap_or("");
         let alt = el.value().attr("alt").unwrap_or("");
-        if (contains_ci(class, "logo") || contains_ci(id, "logo") || contains_ci(alt, "logo"))
+        if (contains_ascii_ci(class, "logo")
+            || contains_ascii_ci(id, "logo")
+            || contains_ascii_ci(alt, "logo"))
             && let Some(src) = el.value().attr("src")
         {
             add(resolve_url(src, base_url), "logo");
@@ -235,10 +226,6 @@ pub(super) fn find_og_image(doc: &Html, base_url: Option<&Url>) -> Option<String
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-pub(super) fn contains_ci(haystack: &str, needle: &str) -> bool {
-    haystack.to_lowercase().contains(&needle.to_lowercase())
-}
 
 pub(super) fn resolve_url(src: &str, base_url: Option<&Url>) -> String {
     match base_url {

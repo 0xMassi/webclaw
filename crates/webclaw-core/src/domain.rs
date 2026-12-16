@@ -3,6 +3,8 @@
 /// domain-specific prompts or post-processing.
 use serde::{Deserialize, Serialize};
 
+use crate::text::contains_ascii_ci;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DomainType {
@@ -93,16 +95,6 @@ fn detect_from_url(url: &str) -> Option<DomainType> {
     }
 
     None
-}
-
-/// Zero-allocation ASCII case-insensitive substring check.
-fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() {
-        return true;
-    }
-    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 /// Fallback: check HTML for structural hints when URL isn't enough.

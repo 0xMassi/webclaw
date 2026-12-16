@@ -781,4 +781,21 @@ mod tests {
         let brand = extract_brand(&html, None);
         assert!(brand.colors.len() <= 10, "should cap at 10 colors");
     }
+
+    #[test]
+    fn test_find_logo_skips_header_img_without_src() {
+        let html = r#"
+            <html><body>
+                <header>
+                    <img class="lazy-avatar" data-src="/avatar.png" />
+                    <img class="site-logo" src="/images/logo.svg" alt="Acme" />
+                </header>
+            </body></html>
+        "#;
+        let brand = extract_brand(html, Some("https://acme.example"));
+        assert_eq!(
+            brand.logo_url.as_deref(),
+            Some("https://acme.example/images/logo.svg")
+        );
+    }
 }

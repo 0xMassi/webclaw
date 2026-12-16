@@ -1,17 +1,8 @@
 /// Metadata extraction from HTML <head>.
 /// Prioritizes Open Graph and Twitter Card tags, falls back to standard meta tags.
-use scraper::{Html, Selector};
+use scraper::Html;
 
 use crate::types::Metadata;
-
-/// Selectors are cheap to compile but we call them often — cache with LazyLock.
-macro_rules! selector {
-    ($s:expr) => {{
-        use std::sync::LazyLock as Lazy;
-        static SEL: Lazy<Selector> = Lazy::new(|| Selector::parse($s).unwrap());
-        &*SEL
-    }};
-}
 
 pub fn extract(doc: &Html, url: Option<&str>) -> Metadata {
     let title = og_meta(doc, "og:title")

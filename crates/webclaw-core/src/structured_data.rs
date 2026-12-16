@@ -31,25 +31,9 @@ pub fn extract_magento_gallery(doc: &Html) -> Option<Value> {
     })
 }
 
-/// Zero-allocation ASCII case-insensitive substring search.
-fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() {
-        return Some(0);
-    }
-    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
-}
-
-/// Zero-allocation ASCII case-insensitive reverse substring search.
-fn rfind_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() {
-        return Some(h.len());
-    }
-    h.windows(n.len()).rposition(|w| w.eq_ignore_ascii_case(n))
-}
+use crate::text::{
+    find_ascii_ci as find_ascii_case_insensitive, rfind_ascii_ci as rfind_ascii_case_insensitive,
+};
 
 /// Extract all JSON-LD blocks from raw HTML.
 ///

@@ -107,4 +107,46 @@ if hits:
 print("OK: zero to_lowercase().find() byte-offset slice hazards")
 PY
 
+# 6. Only cloud.rs in webclaw-fetch may use reqwest:: (all target-site fetches go through wreq).
+python3 - <<'PY'
+import glob, re, sys
+
+hits = []
+for p in sorted(glob.glob("crates/webclaw-fetch/src/**/*.rs", recursive=True)):
+    if p == "crates/webclaw-fetch/src/cloud.rs":
+        continue
+    with open(p, encoding="utf-8") as f:
+        for lineno, line in enumerate(f, 1):
+            if re.match(r'\s*#\[cfg\(test\)\]', line):
+                break
+            stripped = line.strip()
+            if stripped.startswith("//"):
+                continue
+            if re.search(r'\breqwest::', stripped):
+                hits.append(f"{p}:{lineno}: {stripped}")
+if hits:
+    sys.exit("Only crates/webclaw-fetch/src/cloud.rs may use reqwest::\n  " + "\n  ".join(hits))
+print("OK: reqwest:: in webclaw-fetch is isolated to cloud.rs")
+PY
+
+# 7. Prevent bypassing crate-wide panic/unwrap_used/expect_used denials outside literal-only macros.rs.
+python3 - <<'PY'
+import glob, re, sys
+
+hits = []
+allow_re = re.compile(r'#\[allow\([^)]*clippy::(unwrap_used|expect_used|panic)\b')
+for p in sorted(glob.glob("crates/*/src/**/*.rs", recursive=True)):
+    if p.endswith("/macros.rs"):
+        continue
+    with open(p, encoding="utf-8") as f:
+        for lineno, line in enumerate(f, 1):
+            if re.match(r'\s*#\[cfg\(test\)\]', line):
+                break
+            if allow_re.search(line):
+                hits.append(f"{p}:{lineno}: {line.strip()}")
+if hits:
+    sys.exit("Do not bypass clippy::panic/unwrap_used/expect_used outside macros.rs:\n  " + "\n  ".join(hits))
+print("OK: zero bypasses of panic/unwrap_used/expect_used denials in production code")
+PY
+
 echo "All architecture invariants verified."

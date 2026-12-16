@@ -27,9 +27,6 @@
 //! "og_fallback"` payload so the caller can tell they got a degraded
 //! shape (no view count, duration, captions).
 
-use std::sync::OnceLock;
-
-use regex::Regex;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
@@ -356,9 +353,7 @@ fn extract_player_response(html: &str) -> Option<Value> {
     // Same regex as webclaw_core::youtube. Duplicated here because
     // core's regex is module-private. Kept in lockstep; changes are
     // rare and we cover with tests in both places.
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE
-        .get_or_init(|| Regex::new(r"var\s+ytInitialPlayerResponse\s*=\s*(\{.+?\})\s*;").unwrap());
+    let re = cached_regex!(r"var\s+ytInitialPlayerResponse\s*=\s*(\{.+?\})\s*;");
     let json_str = re.captures(html)?.get(1)?.as_str();
     serde_json::from_str(json_str).ok()
 }
@@ -368,10 +363,7 @@ fn extract_player_response(html: &str) -> Option<Value> {
 // ---------------------------------------------------------------------------
 
 fn meta_name(html: &str, name: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r#"(?i)<meta[^>]+name="([^"]+)"[^>]+content="([^"]+)""#).unwrap()
-    });
+    let re = cached_regex!(r#"(?i)<meta[^>]+name="([^"]+)"[^>]+content="([^"]+)""#);
     for c in re.captures_iter(html) {
         if c.get(1).is_some_and(|m| m.as_str() == name) {
             return c.get(2).map(|m| m.as_str().to_string());

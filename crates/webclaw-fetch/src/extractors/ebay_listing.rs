@@ -8,9 +8,6 @@
 //! interruption" page. We route through `cloud::smart_fetch_html` so
 //! both paths resolve to the same parser.
 
-use std::sync::OnceLock;
-
-use regex::Regex;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
@@ -156,11 +153,8 @@ fn is_ebay_host(host: &str) -> bool {
 /// URLs. IDs are 10-15 digits today, but we accept any all-digit
 /// trailing segment so the extractor stays forward-compatible.
 fn parse_item_id(url: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        // /itm/(optional-slug/)?(digits)([/?#]|end)
-        Regex::new(r"/itm/(?:[^/]+/)?(\d{8,})(?:[/?#]|$)").unwrap()
-    });
+    // /itm/(optional-slug/)?(digits)([/?#]|end)
+    let re = cached_regex!(r"/itm/(?:[^/]+/)?(\d{8,})(?:[/?#]|$)");
     re.captures(url)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())

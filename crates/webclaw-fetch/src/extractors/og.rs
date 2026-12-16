@@ -13,17 +13,13 @@
 //! raw value, so decoding is opt-in per call site to preserve output.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
 
 use regex::Regex;
 
 /// Matches `<meta property="og:<name>" content="<value>">`, case-insensitive.
 /// Capture 1 is the property suffix (after `og:`), capture 2 is the content.
 fn og_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"(?i)<meta[^>]+property="og:([a-z_]+)"[^>]+content="([^"]+)""#).unwrap()
-    })
+    cached_regex!(r#"(?i)<meta[^>]+property="og:([a-z_]+)"[^>]+content="([^"]+)""#)
 }
 
 /// Return the raw content of the first `og:<prop>` meta tag, if present.

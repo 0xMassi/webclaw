@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
-use super::common::host_of;
+use super::common::{fetch_json_api, host_of};
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -36,21 +36,8 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
         .ok_or_else(|| FetchError::Build(format!("crates.io: cannot parse name from '{url}'")))?;
 
     let api_url = format!("https://crates.io/api/v1/crates/{name}");
-    let resp = client.fetch(&api_url).await?;
-    if resp.status == 404 {
-        return Err(FetchError::Build(format!(
-            "crates.io: crate '{name}' not found"
-        )));
-    }
-    if resp.status != 200 {
-        return Err(FetchError::Build(format!(
-            "crates.io api returned status {}",
-            resp.status
-        )));
-    }
-
-    let body: CratesResponse = serde_json::from_str(&resp.html)
-        .map_err(|e| FetchError::BodyDecode(format!("crates.io parse: {e}")))?;
+    let body: CratesResponse =
+        fetch_json_api(client, "crates.io", &api_url, &format!("crate '{name}'")).await?;
 
     let c = body.crate_;
     let latest_version = body

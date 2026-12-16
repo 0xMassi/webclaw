@@ -9,9 +9,7 @@
 //! and pretty post URLs (`/posts/{user}_{slug}-{id}-{suffix}`) by
 //! pulling the trailing numeric id and converting to an activity URN.
 
-use regex::Regex;
 use serde_json::{Value, json};
-use std::sync::OnceLock;
 
 use super::ExtractorInfo;
 use super::common::{host_of, html_decode};
@@ -104,9 +102,7 @@ fn extract_urn(url: &str) -> Option<String> {
     // /posts/{user}_{slug}-{19-digit-id}-{4-char-hash}/ — id is the second-
     // to-last segment after the last `-`.
     if url.contains("/posts/") {
-        static RE: OnceLock<Regex> = OnceLock::new();
-        let re =
-            RE.get_or_init(|| Regex::new(r"/posts/[^/]*?-(\d{15,})-[A-Za-z0-9]{2,}/?").unwrap());
+        let re = cached_regex!(r"/posts/[^/]*?-(\d{15,})-[A-Za-z0-9]{2,}/?");
         if let Some(c) = re.captures(url)
             && let Some(id) = c.get(1)
         {
@@ -124,13 +120,9 @@ fn extract_urn(url: &str) -> Option<String> {
 /// inside `<p class="attributed-text-segment-list__content ...">{text}</p>`
 /// where the inner content can include nested `<a>` tags for links.
 fn parse_post_body(html: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(
-            r#"(?s)<p[^>]+class="[^"]*attributed-text-segment-list__content[^"]*"[^>]*>(.*?)</p>"#,
-        )
-        .unwrap()
-    });
+    let re = cached_regex!(
+        r#"(?s)<p[^>]+class="[^"]*attributed-text-segment-list__content[^"]*"[^>]*>(.*?)</p>"#
+    );
     let inner = re.captures(html).and_then(|c| c.get(1))?.as_str();
     Some(strip_tags(inner).trim().to_string())
 }
@@ -140,8 +132,7 @@ fn parse_post_body(html: &str) -> Option<String> {
 /// The chunk after the final `|` is the author display name. Falls back
 /// to the og:title minus the post body if there's no title.
 fn parse_author(html: &str) -> Option<String> {
-    static RE_TITLE: OnceLock<Regex> = OnceLock::new();
-    let re = RE_TITLE.get_or_init(|| Regex::new(r"<title>([^<]+)</title>").unwrap());
+    let re = cached_regex!(r"<title>([^<]+)</title>");
     let title = re.captures(html).and_then(|c| c.get(1))?.as_str();
     title
         .rsplit_once('|')
@@ -152,8 +143,7 @@ fn parse_author(html: &str) -> Option<String> {
 /// nested anchors so URLs don't disappear, and collapses runs of
 /// whitespace introduced by line wrapping.
 fn strip_tags(html: &str) -> String {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
+    let re = cached_regex!(r"<[^>]+>");
     let no_tags = re.replace_all(html, "").to_string();
     html_decode(&no_tags)
 }

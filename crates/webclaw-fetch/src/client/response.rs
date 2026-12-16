@@ -237,21 +237,11 @@ pub(super) const MAX_REFRESH_DELAY: Duration = Duration::from_secs(10);
 pub(super) const MAX_REFRESH_PAGE_BYTES: usize = 64 * 1024;
 
 pub(super) fn meta_refresh(html: &str, base: &str) -> Option<(Duration, String)> {
-    static NOSCRIPT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static REFRESH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     if html.len() > MAX_REFRESH_PAGE_BYTES {
         return None;
     }
-    let visible = NOSCRIPT
-        .get_or_init(|| regex::Regex::new(r"(?is)<noscript\b.*?</noscript\s*>").unwrap())
-        .replace_all(html, "");
-    let content = REFRESH
-        .get_or_init(|| {
-            regex::Regex::new(
-                r#"(?is)<meta\b[^>]*\bhttp-equiv\s*=\s*["']?refresh\b[^>]*\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)')"#,
-            )
-            .unwrap()
-        })
+    let visible = cached_regex!(r"(?is)<noscript\b.*?</noscript\s*>").replace_all(html, "");
+    let content = cached_regex!(r#"(?is)<meta\b[^>]*\bhttp-equiv\s*=\s*["']?refresh\b[^>]*\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)')"#)
         .captures(&visible)
         .and_then(|c| c.get(1).or_else(|| c.get(2)))?
         .as_str();
@@ -306,12 +296,8 @@ pub(super) fn is_challenge_html(html: &str) -> bool {
     if len > 15_000 || len == 0 {
         return false;
     }
-    let lower = html.to_lowercase();
-    if lower.contains("<title>challenge page</title>") {
+    if crate::cloud::contains_ignore_case(html, "<title>challenge page</title>") {
         return true;
     }
-    if lower.contains("bazadebezolkohpepadr") && len < 5_000 {
-        return true;
-    }
-    false
+    len < 5_000 && crate::cloud::contains_ignore_case(html, "bazadebezolkohpepadr")
 }

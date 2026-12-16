@@ -17,12 +17,9 @@ const MAX_STYLESHEETS: usize = 10;
 const STYLESHEET_CONCURRENCY: usize = 4;
 const MAX_STYLESHEET_BYTES: usize = 2_000_000;
 
-static STYLESHEET_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)<link[^>]+rel=["']stylesheet["'][^>]+href=["']([^"']+)["']|<link[^>]+href=["']([^"']+)["'][^>]+rel=["']stylesheet["']"#,
-    )
-    .expect("valid stylesheet link regex")
-});
+static STYLESHEET_LINK_RE: LazyLock<Regex> = static_regex!(
+    r#"(?i)<link[^>]+rel=["']stylesheet["'][^>]+href=["']([^"']+)["']|<link[^>]+href=["']([^"']+)["'][^>]+rel=["']stylesheet["']"#
+);
 
 /// Extract up to `MAX_STYLESHEETS` (10) resolved external stylesheet URLs from HTML.
 pub fn extract_stylesheet_urls(html: &str, base_url: &str) -> Vec<String> {

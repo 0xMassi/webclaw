@@ -114,6 +114,16 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Stopped = Arc<Mutex<Option<String>>>;
 
+struct VisitRequest<'a> {
+    url: &'a str,
+    prefetched: Option<Prefetched<'a>>,
+    options: &'a RenderOptions,
+    actions: &'a [Action],
+    capture: Option<&'a NetworkCapture>,
+    viewport: Option<(i64, i64)>,
+    stop: Option<Stopped>,
+}
+
 struct Visited<T> {
     value: T,
     status: u16,
@@ -580,13 +590,15 @@ impl Renderer {
         let start = Instant::now();
         let visited = self
             .visit(
-                url,
-                prefetched,
-                options,
-                actions,
-                capture,
-                None,
-                None,
+                VisitRequest {
+                    url,
+                    prefetched,
+                    options,
+                    actions,
+                    capture,
+                    viewport: None,
+                    stop: None,
+                },
                 async |page| page.content().await,
             )
             .await?;
@@ -615,13 +627,15 @@ impl Renderer {
         let stop: Stopped = Arc::default();
         let visited = self
             .visit(
-                url,
-                prefetched,
-                options,
-                &[],
-                None,
-                None,
-                Some(stop.clone()),
+                VisitRequest {
+                    url,
+                    prefetched,
+                    options,
+                    actions: &[],
+                    capture: None,
+                    viewport: None,
+                    stop: Some(stop.clone()),
+                },
                 async |page| page.content().await,
             )
             .await;
@@ -678,18 +692,21 @@ impl Renderer {
             params.format(CaptureScreenshotFormat::Png)
         };
         let params = params.build();
+        let shot_options = RenderOptions {
+            block: Block::default(),
+            ..options.clone()
+        };
         let visited = self
             .visit(
-                url,
-                None,
-                &RenderOptions {
-                    block: Block::default(),
-                    ..options.clone()
+                VisitRequest {
+                    url,
+                    prefetched: None,
+                    options: &shot_options,
+                    actions,
+                    capture: None,
+                    viewport: Some(SCREENSHOT_VIEWPORT),
+                    stop: None,
                 },
-                actions,
-                None,
-                Some(SCREENSHOT_VIEWPORT),
-                None,
                 async move |page| page.screenshot(params).await,
             )
             .await?;
@@ -750,18 +767,21 @@ impl Renderer {
             .transfer_mode(PrintToPdfTransferMode::ReturnAsStream)
             .generate_tagged_pdf(false)
             .build();
+        let print_options = RenderOptions {
+            block: Block::default(),
+            ..options.clone()
+        };
         let visited = self
             .visit(
-                url,
-                prefetched,
-                &RenderOptions {
-                    block: Block::default(),
-                    ..options.clone()
+                VisitRequest {
+                    url,
+                    prefetched,
+                    options: &print_options,
+                    actions,
+                    capture: None,
+                    viewport: Some(SCREENSHOT_VIEWPORT),
+                    stop: None,
                 },
-                actions,
-                None,
-                Some(SCREENSHOT_VIEWPORT),
-                None,
                 async move |page| Ok(copy_pdf(page, params, out).await),
             )
             .await
@@ -806,18 +826,21 @@ impl Renderer {
         actions: &[Action],
         out: &mut (dyn std::io::Write + Send),
     ) -> Result<(Mhtml, Vec<serde_json::Value>), FetchError> {
+        let save_options = RenderOptions {
+            block: Block::default(),
+            ..options.clone()
+        };
         let visited = self
             .visit(
-                url,
-                prefetched,
-                &RenderOptions {
-                    block: Block::default(),
-                    ..options.clone()
+                VisitRequest {
+                    url,
+                    prefetched,
+                    options: &save_options,
+                    actions,
+                    capture: None,
+                    viewport: Some(SCREENSHOT_VIEWPORT),
+                    stop: None,
                 },
-                actions,
-                None,
-                Some(SCREENSHOT_VIEWPORT),
-                None,
                 async move |page| Ok(copy_mhtml(page, out).await),
             )
             .await
@@ -830,29 +853,19 @@ impl Renderer {
         Ok((saved, visited.scripts))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn visit<T>(
         &self,
-        url: &str,
-        prefetched: Option<Prefetched<'_>>,
-        options: &RenderOptions,
-        actions: &[Action],
-        capture: Option<&NetworkCapture>,
-        viewport: Option<(i64, i64)>,
-        stop: Option<Stopped>,
+        req: VisitRequest<'_>,
         read: impl AsyncFnOnce(&chromiumoxide::Page) -> Result<T, chromiumoxide::error::CdpError>,
     ) -> Result<Visited<T>, FetchError> {
         let private = !self.persistent
-            && options
+            && req
+                .options
                 .headers
                 .iter()
                 .any(|(name, _)| name.eq_ignore_ascii_case("cookie"));
         if !private {
-            return self
-                .visit_in(
-                    None, url, prefetched, options, actions, capture, viewport, stop, read,
-                )
-                .await;
+            return self.visit_in(None, req, read).await;
         }
         let context = self
             .browser
@@ -861,36 +874,26 @@ impl Renderer {
             .map_err(browser_error)?
             .result
             .browser_context_id;
-        let visited = self
-            .visit_in(
-                Some(context.clone()),
-                url,
-                prefetched,
-                options,
-                actions,
-                capture,
-                viewport,
-                stop,
-                read,
-            )
-            .await;
+        let visited = self.visit_in(Some(context.clone()), req, read).await;
         let _ = self.browser.dispose_browser_context(context).await;
         visited
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn visit_in<T>(
         &self,
         context: Option<BrowserContextId>,
-        url: &str,
-        prefetched: Option<Prefetched<'_>>,
-        options: &RenderOptions,
-        actions: &[Action],
-        capture: Option<&NetworkCapture>,
-        viewport: Option<(i64, i64)>,
-        stop: Option<Stopped>,
+        req: VisitRequest<'_>,
         read: impl AsyncFnOnce(&chromiumoxide::Page) -> Result<T, chromiumoxide::error::CdpError>,
     ) -> Result<Visited<T>, FetchError> {
+        let VisitRequest {
+            url,
+            prefetched,
+            options,
+            actions,
+            capture,
+            viewport,
+            stop,
+        } = req;
         let target = crate::url_security::validate_public_http_url(url).await?;
         let url = target.to_string();
         let private = context.is_some();

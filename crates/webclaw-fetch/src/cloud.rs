@@ -467,45 +467,48 @@ pub fn is_bot_protected(html: &str, headers: &HeaderMap) -> bool {
 }
 
 fn blocked(html: &str, headers: &HeaderMap, widgets_block: bool) -> bool {
-    let html_lower = html.to_lowercase();
-    if is_cloudflare_challenge(&html_lower, headers) || headers.get("cf-mitigated").is_some() {
+    if is_cloudflare_challenge(html, headers) || headers.get("cf-mitigated").is_some() {
         return true;
     }
-    if (html_lower.contains("just a moment") || html_lower.contains("checking your browser"))
-        && html_lower.contains("cf-spinner")
+    if contains_ignore_case(html, "cf-spinner")
+        && (contains_ignore_case(html, "just a moment")
+            || contains_ignore_case(html, "checking your browser"))
     {
         return true;
     }
     if widgets_block
-        && (html_lower.contains("cf-turnstile")
-            || html_lower.contains("challenges.cloudflare.com/turnstile"))
         && html.len() < 100_000
+        && (contains_ignore_case(html, "cf-turnstile")
+            || contains_ignore_case(html, "challenges.cloudflare.com/turnstile"))
     {
         return true;
     }
-    if html_lower.contains("geo.captcha-delivery.com")
-        || html_lower.contains("captcha-delivery.com/captcha")
+    if contains_ignore_case(html, "geo.captcha-delivery.com")
+        || contains_ignore_case(html, "captcha-delivery.com/captcha")
     {
         return true;
     }
-    if html_lower.contains("awswaf-captcha") || html_lower.contains("aws-waf-client-browser") {
-        return true;
-    }
-    if html_lower.contains("interstitial-spinner")
-        && html_lower.contains("verifying your connection")
-        && html.len() < 10_000
+    if contains_ignore_case(html, "awswaf-captcha")
+        || contains_ignore_case(html, "aws-waf-client-browser")
     {
         return true;
     }
-    if html_lower.contains("hcaptcha.com")
-        && html_lower.contains("h-captcha")
-        && html.len() < 50_000
+    if html.len() < 10_000
+        && contains_ignore_case(html, "interstitial-spinner")
+        && contains_ignore_case(html, "verifying your connection")
+    {
+        return true;
+    }
+    if html.len() < 50_000
+        && contains_ignore_case(html, "hcaptcha.com")
+        && contains_ignore_case(html, "h-captcha")
     {
         return true;
     }
     let has_cf_headers = headers.get("cf-ray").is_some() || headers.get("cf-mitigated").is_some();
     has_cf_headers
-        && (html_lower.contains("just a moment") || html_lower.contains("checking your browser"))
+        && (contains_ignore_case(html, "just a moment")
+            || contains_ignore_case(html, "checking your browser"))
 }
 
 /// Whether a response is a Cloudflare challenge page: its body carries the

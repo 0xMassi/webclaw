@@ -6,9 +6,7 @@
 //! The same endpoint serves reels and IGTV under `/reel/{code}` and
 //! `/tv/{code}` URLs (we accept all three).
 
-use regex::Regex;
 use serde_json::{Value, json};
-use std::sync::OnceLock;
 
 use super::ExtractorInfo;
 use super::common::collapse_whitespace;
@@ -108,8 +106,7 @@ fn path_segment_for(kind: &str) -> &'static str {
 
 /// Username appears as the anchor text inside `<a class="CaptionUsername">`.
 fn parse_username(html: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r#"(?s)class="CaptionUsername"[^>]*>([^<]+)<"#).unwrap());
+    let re = cached_regex!(r#"(?s)class="CaptionUsername"[^>]*>([^<]+)<"#);
     re.captures(html)
         .and_then(|c| c.get(1))
         .map(|m| html_decode(m.as_str().trim()))
@@ -119,20 +116,15 @@ fn parse_username(html: &str) -> Option<String> {
 /// We grab the whole Caption block and strip out the username link, time
 /// node, and any trailing "Photo by" / "View ... on Instagram" boilerplate.
 fn parse_caption(html: &str) -> Option<String> {
-    static RE_OUTER: OnceLock<Regex> = OnceLock::new();
-    let outer = RE_OUTER
-        .get_or_init(|| Regex::new(r#"(?s)<div\s+class="Caption"[^>]*>(.*?)</div>"#).unwrap());
+    let outer = cached_regex!(r#"(?s)<div\s+class="Caption"[^>]*>(.*?)</div>"#);
     let block = outer.captures(html)?.get(1)?.as_str();
 
     // Strip everything wrapped in <a class="CaptionUsername">...</a>.
-    static RE_USER: OnceLock<Regex> = OnceLock::new();
-    let user_re = RE_USER
-        .get_or_init(|| Regex::new(r#"(?s)<a[^>]*class="CaptionUsername"[^>]*>.*?</a>"#).unwrap());
+    let user_re = cached_regex!(r#"(?s)<a[^>]*class="CaptionUsername"[^>]*>.*?</a>"#);
     let stripped = user_re.replace_all(block, "");
 
     // Then strip anything remaining tagged.
-    static RE_TAGS: OnceLock<Regex> = OnceLock::new();
-    let tag_re = RE_TAGS.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
+    let tag_re = cached_regex!(r"<[^>]+>");
     let text = tag_re.replace_all(&stripped, " ");
 
     let cleaned = collapse_whitespace(&html_decode(text.trim()));
@@ -146,18 +138,12 @@ fn parse_caption(html: &str) -> Option<String> {
 /// Thumbnail is the `<img class="EmbeddedMediaImage">` inside the embed
 /// (or the og:image as fallback).
 fn parse_thumbnail(html: &str) -> Option<String> {
-    static RE_IMG: OnceLock<Regex> = OnceLock::new();
-    let img_re = RE_IMG.get_or_init(|| {
-        Regex::new(r#"(?s)<img[^>]+class="[^"]*EmbeddedMediaImage[^"]*"[^>]+src="([^"]+)""#)
-            .unwrap()
-    });
+    let img_re =
+        cached_regex!(r#"(?s)<img[^>]+class="[^"]*EmbeddedMediaImage[^"]*"[^>]+src="([^"]+)""#);
     if let Some(m) = img_re.captures(html).and_then(|c| c.get(1)) {
         return Some(html_decode(m.as_str()));
     }
-    static RE_OG: OnceLock<Regex> = OnceLock::new();
-    let og_re = RE_OG.get_or_init(|| {
-        Regex::new(r#"(?i)<meta[^>]+property="og:image"[^>]+content="([^"]+)""#).unwrap()
-    });
+    let og_re = cached_regex!(r#"(?i)<meta[^>]+property="og:image"[^>]+content="([^"]+)""#);
     og_re
         .captures(html)
         .and_then(|c| c.get(1))

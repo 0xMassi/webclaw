@@ -20,9 +20,6 @@
 //! "Personalized Stainless Steel Tumbler") so callers always get a
 //! meaningful title. Degrades gracefully when the URL has no slug.
 
-use std::sync::OnceLock;
-
-use regex::Regex;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
@@ -171,8 +168,7 @@ fn is_etsy_host(host: &str) -> bool {
 /// Handles `/listing/{id}`, `/listing/{id}/{slug}`, and the localised
 /// `/{locale}/listing/{id}` shape (e.g. `/fr/listing/...`).
 fn parse_listing_id(url: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"/listing/(\d{6,})(?:[/?#]|$)").unwrap());
+    let re = cached_regex!(r"/listing/(\d{6,})(?:[/?#]|$)");
     re.captures(url)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())
@@ -182,8 +178,7 @@ fn parse_listing_id(url: &str) -> Option<String> {
 /// `personalized-stainless-steel-tumbler`. Returns `None` when the URL
 /// is the bare `/listing/{id}` shape.
 fn parse_slug(url: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"/listing/\d{6,}/([^/?#]+)").unwrap());
+    let re = cached_regex!(r"/listing/\d{6,}/([^/?#]+)");
     re.captures(url)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())
@@ -268,8 +263,7 @@ fn is_generic_description(d: &str) -> bool {
 /// `<a href="/shop/ShopName" ...>`. Grab the first one after the
 /// breadcrumb boundary.
 fn shop_url_from_html(html: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r#"href="(/shop/[A-Za-z0-9_-]+)""#).unwrap());
+    let re = cached_regex!(r#"href="(/shop/[A-Za-z0-9_-]+)""#);
     re.captures(html)
         .and_then(|c| c.get(1))
         .map(|m| format!("https://www.etsy.com{}", m.as_str()))

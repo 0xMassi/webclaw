@@ -36,9 +36,6 @@
 //! (`"jsonld"` / `"jsonld+og"` / `"og_fallback"`) tells the caller
 //! which branch produced the data.
 
-use std::sync::OnceLock;
-
-use regex::Regex;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
@@ -316,10 +313,7 @@ fn build_og_offer(html: &str) -> Option<Value> {
 /// Needed for namespaced OG variants like `product:price:amount` that
 /// the simple `og:*` matcher above doesn't cover.
 fn meta_property(html: &str, prop: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r#"(?i)<meta[^>]+property="([^"]+)"[^>]+content="([^"]+)""#).unwrap()
-    });
+    let re = cached_regex!(r#"(?i)<meta[^>]+property="([^"]+)"[^>]+content="([^"]+)""#);
     for c in re.captures_iter(html) {
         if c.get(1).is_some_and(|m| m.as_str() == prop) {
             return c.get(2).map(|m| html_unescape(m.as_str()));

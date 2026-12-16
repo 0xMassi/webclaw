@@ -271,12 +271,9 @@ fn parse_counts_from_og_description(desc: Option<&str>) -> (Option<i64>, Option<
         return (None, None, None);
     };
     let decoded = html_decode(text);
-    use regex::Regex;
-    use std::sync::OnceLock;
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"(?i)([\d.,]+[KMB]?)\s*Followers,\s*([\d.,]+[KMB]?)\s*Following,\s*([\d.,]+[KMB]?)\s*Posts").unwrap()
-    });
+    let re = cached_regex!(
+        r"(?i)([\d.,]+[KMB]?)\s*Followers,\s*([\d.,]+[KMB]?)\s*Following,\s*([\d.,]+[KMB]?)\s*Posts"
+    );
     if let Some(c) = re.captures(&decoded) {
         return (
             c.get(1).and_then(|m| parse_compact_number(m.as_str())),

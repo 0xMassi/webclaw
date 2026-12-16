@@ -1,7 +1,13 @@
 //! webclaw-fetch: HTTP client layer with browser TLS fingerprint impersonation.
 //! Uses wreq (BoringSSL) for browser-grade TLS + HTTP/2 fingerprinting.
 //! Automatically detects PDF responses and delegates to webclaw-pdf.
-#![cfg_attr(not(test), deny(clippy::exit, clippy::panic))]
+#![cfg_attr(
+    not(test),
+    deny(clippy::exit, clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
+
+#[macro_use]
+mod macros;
 
 #[cfg(feature = "browser")]
 mod actions;

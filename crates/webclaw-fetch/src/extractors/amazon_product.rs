@@ -26,9 +26,6 @@
 //! part of the response even when everything else is empty (tells
 //! callers the URL was at least recognised).
 
-use std::sync::OnceLock;
-
-use regex::Regex;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
@@ -204,10 +201,7 @@ fn is_amazon_host(host: &str) -> bool {
 /// - /product/{ASIN}
 /// - /exec/obidos/ASIN/{ASIN}
 fn parse_asin(url: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"/(?:dp|gp/product|product|ASIN)/([A-Z0-9]{10})(?:[/?#]|$)").unwrap()
-    });
+    let re = cached_regex!(r"/(?:dp|gp/product|product|ASIN)/([A-Z0-9]{10})(?:[/?#]|$)");
     re.captures(url)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())
@@ -223,16 +217,14 @@ fn parse_asin(url: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 fn dom_title(html: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r#"(?s)id="productTitle"[^>]*>([^<]+)<"#).unwrap());
+    let re = cached_regex!(r#"(?s)id="productTitle"[^>]*>([^<]+)<"#);
     re.captures(html)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().trim().to_string())
 }
 
 fn dom_image(html: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r#"id="landingImage"[^>]+src="([^"]+)""#).unwrap());
+    let re = cached_regex!(r#"id="landingImage"[^>]+src="([^"]+)""#);
     re.captures(html)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())

@@ -21,9 +21,6 @@
 //! payload. The response shape stays stable across both paths; a
 //! `data_source` field tells the caller which branch ran.
 
-use std::sync::OnceLock;
-
-use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -318,10 +315,7 @@ fn handle_from_author_url(u: &str) -> Option<String> {
 /// Pull `<meta property="article:published_time" content="...">` and
 /// similar structured meta tags.
 fn meta_property(html: &str, prop: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r#"(?i)<meta[^>]+property="([^"]+)"[^>]+content="([^"]+)""#).unwrap()
-    });
+    let re = cached_regex!(r#"(?i)<meta[^>]+property="([^"]+)"[^>]+content="([^"]+)""#);
     for c in re.captures_iter(html) {
         if c.get(1).is_some_and(|m| m.as_str() == prop) {
             return c.get(2).map(|m| m.as_str().to_string());
@@ -331,9 +325,7 @@ fn meta_property(html: &str, prop: &str) -> Option<String> {
 }
 
 fn canonical_url(html: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE
-        .get_or_init(|| Regex::new(r#"(?i)<link[^>]+rel="canonical"[^>]+href="([^"]+)""#).unwrap());
+    let re = cached_regex!(r#"(?i)<link[^>]+rel="canonical"[^>]+href="([^"]+)""#);
     re.captures(html)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())

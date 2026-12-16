@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
-use super::common::host_of;
+use super::common::{fetch_json_api, host_of};
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -68,21 +68,13 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
     })?;
 
     let api_url = format!("https://dev.to/api/articles/{username}/{slug}");
-    let resp = client.fetch(&api_url).await?;
-    if resp.status == 404 {
-        return Err(FetchError::Build(format!(
-            "dev_to: article '{username}/{slug}' not found"
-        )));
-    }
-    if resp.status != 200 {
-        return Err(FetchError::Build(format!(
-            "dev.to api returned status {}",
-            resp.status
-        )));
-    }
-
-    let a: Article = serde_json::from_str(&resp.html)
-        .map_err(|e| FetchError::BodyDecode(format!("dev.to parse: {e}")))?;
+    let a: Article = fetch_json_api(
+        client,
+        "dev_to",
+        &api_url,
+        &format!("article '{username}/{slug}'"),
+    )
+    .await?;
 
     Ok(json!({
         "url":               url,

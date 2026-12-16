@@ -1,5 +1,39 @@
 //! Shared lightweight helpers reused across vertical extractors.
 
+use serde::de::DeserializeOwned;
+
+use crate::error::FetchError;
+use crate::fetcher::Fetcher;
+
+/// Fetch a public JSON API endpoint and deserialize it, translating 404, 401
+/// (gated/auth-required), and non-200 statuses into actionable errors.
+pub(crate) async fn fetch_json_api<T: DeserializeOwned>(
+    client: &dyn Fetcher,
+    api_name: &str,
+    api_url: &str,
+    not_found_label: &str,
+) -> Result<T, FetchError> {
+    let resp = client.fetch(api_url).await?;
+    if resp.status == 404 {
+        return Err(FetchError::Build(format!(
+            "{api_name}: {not_found_label} not found"
+        )));
+    }
+    if resp.status == 401 {
+        return Err(FetchError::Build(format!(
+            "{api_name}: {not_found_label} requires authentication (gated)"
+        )));
+    }
+    if resp.status != 200 {
+        return Err(FetchError::Build(format!(
+            "{api_name} api returned status {}",
+            resp.status
+        )));
+    }
+    serde_json::from_str(&resp.html)
+        .map_err(|e| FetchError::BodyDecode(format!("{api_name} parse: {e}")))
+}
+
 /// Extract the lowercase-ready authority/host segment from a URL string without
 /// full URL parsing (fast path for vertical `matches()` predicates).
 pub(crate) fn host_of(url: &str) -> &str {

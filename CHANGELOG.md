@@ -7,6 +7,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 - **A proxy pool now retries through a different proxy.** With `--proxy-file` (or any `proxy_pool`), a fetch that fails on a network error, a 403, a 408 or 429, or a 500/502-504/520-524/530 is retried straight away through up to two other proxies from the pool before webclaw gives up. A single exit still retries once after a pause and keeps a 403, which the same address would only get again. Sitemap downloads, which had no retry, now follow the same rule; `FetchClient::fetch_raw` itself stays a single attempt for callers that run their own fallback. The classification is public as `webclaw_fetch::Failure`, so other callers can apply the same rule.
+- **YouTube transcripts come back in the video's spoken language.** On videos with dubbed audio tracks every caption track is auto-generated, and the `youtube_video` extractor took the first one, often Arabic. It now follows the caption track YouTube pairs with the default audio track, and falls back to the first manual track, then the first track.
 
 ## [0.7.10] - 2026-12-16
 

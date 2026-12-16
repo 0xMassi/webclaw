@@ -60,14 +60,30 @@ pub(crate) async fn response_json_capped(
 }
 
 pub(crate) async fn error_snippet(mut resp: reqwest::Response) -> String {
+    const MAX_SNIPPET_BYTES: usize = 4096;
     let mut bytes = Vec::new();
-    while bytes.len() < 4096 {
+    while bytes.len() < MAX_SNIPPET_BYTES {
         match resp.chunk().await {
-            Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+            Ok(Some(chunk)) => {
+                let remaining = MAX_SNIPPET_BYTES - bytes.len();
+                bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            }
             _ => break,
         }
     }
     String::from_utf8_lossy(&bytes).chars().take(500).collect()
+}
+
+/// Cap an untrusted payload snippet included in error messages so huge
+/// malformed responses never bloat errors or logs.
+pub(crate) fn truncate_for_error(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let preview: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
+    }
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ pub struct OpenAiProvider {
     base_url: String,
     default_model: String,
     response_format: OpenAiResponseFormat,
+    provider_name: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +67,15 @@ impl OpenAiProvider {
         base_url: Option<String>,
         model: Option<String>,
     ) -> Option<Self> {
+        Self::with_name("openai", key_override, base_url, model)
+    }
+
+    pub(super) fn with_name(
+        provider_name: &'static str,
+        key_override: Option<String>,
+        base_url: Option<String>,
+        model: Option<String>,
+    ) -> Option<Self> {
         let key = load_api_key(key_override, "OPENAI_API_KEY")?;
 
         Some(Self {
@@ -73,9 +83,12 @@ impl OpenAiProvider {
             key,
             base_url: base_url
                 .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
-                .unwrap_or_else(|| "https://api.openai.com/v1".into()),
+                .unwrap_or_else(|| "https://api.openai.com/v1".into())
+                .trim_end_matches('/')
+                .to_string(),
             default_model: model.unwrap_or_else(|| "gpt-4o-mini".into()),
             response_format: OpenAiResponseFormat::from_env(),
+            provider_name,
         })
     }
 
@@ -133,7 +146,8 @@ impl LlmProvider for OpenAiProvider {
             let status = resp.status();
             let safe_text = super::error_snippet(resp).await;
             return Err(LlmError::ProviderError(format!(
-                "openai returned {status}: {safe_text}"
+                "{} returned {status}: {safe_text}",
+                self.provider_name
             )));
         }
 
@@ -143,9 +157,10 @@ impl LlmProvider for OpenAiProvider {
             .as_str()
             .map(String::from)
             .ok_or_else(|| {
-                LlmError::InvalidJson(
-                    "missing choices[0].message.content in openai response".into(),
-                )
+                LlmError::InvalidJson(format!(
+                    "missing choices[0].message.content in {} response",
+                    self.provider_name
+                ))
             })?;
 
         Ok(strip_thinking_tags(&raw))
@@ -156,7 +171,7 @@ impl LlmProvider for OpenAiProvider {
     }
 
     fn name(&self) -> &str {
-        "openai"
+        self.provider_name
     }
 }
 

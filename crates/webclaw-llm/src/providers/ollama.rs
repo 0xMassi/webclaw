@@ -21,7 +21,9 @@ impl OllamaProvider {
     pub fn new(base_url: Option<String>, model: Option<String>) -> Self {
         let base_url = base_url
             .or_else(|| std::env::var("OLLAMA_HOST").ok())
-            .unwrap_or_else(|| "http://localhost:11434".into());
+            .unwrap_or_else(|| "http://localhost:11434".into())
+            .trim_end_matches('/')
+            .to_string();
 
         let default_model = model
             .or_else(|| std::env::var("OLLAMA_MODEL").ok())
@@ -85,8 +87,9 @@ impl LlmProvider for OllamaProvider {
             .as_str()
             .map(String::from)
             .ok_or_else(|| {
+                let preview = super::truncate_for_error(&json.to_string(), 500);
                 LlmError::InvalidJson(format!(
-                    "missing message.content in ollama response: {json}"
+                    "missing message.content in ollama response: {preview}"
                 ))
             })?;
 

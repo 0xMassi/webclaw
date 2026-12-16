@@ -59,22 +59,13 @@ impl AnthropicProvider {
             format!("{}/messages", self.base_url)
         }
     }
-}
 
-#[async_trait]
-impl LlmProvider for AnthropicProvider {
-    async fn complete(&self, request: &CompletionRequest) -> Result<String, LlmError> {
-        let model = if request.model.is_empty() {
-            &self.default_model
-        } else {
-            &request.model
-        };
-
-        let system_content: Option<String> = request
+    fn request_body(&self, request: &CompletionRequest, model: &str) -> serde_json::Value {
+        let system_content: Option<&str> = request
             .messages
             .iter()
             .find(|m| m.role == "system")
-            .map(|m| m.content.clone());
+            .map(|m| m.content.as_str());
 
         let messages: Vec<serde_json::Value> = request
             .messages
@@ -89,9 +80,27 @@ impl LlmProvider for AnthropicProvider {
             "max_tokens": request.max_tokens.unwrap_or(4096),
         });
 
-        if let Some(system) = &system_content {
+        if let Some(system) = system_content {
             body["system"] = json!(system);
         }
+        if let Some(temp) = request.temperature {
+            body["temperature"] = json!(temp);
+        }
+
+        body
+    }
+}
+
+#[async_trait]
+impl LlmProvider for AnthropicProvider {
+    async fn complete(&self, request: &CompletionRequest) -> Result<String, LlmError> {
+        let model = if request.model.is_empty() {
+            &self.default_model
+        } else {
+            &request.model
+        };
+
+        let body = self.request_body(request, model);
 
         let resp = self
             .client
@@ -214,6 +223,32 @@ mod tests {
             provider.messages_url(),
             "https://proxy.example.test/v1/messages"
         );
+    }
+
+    #[test]
+    fn request_body_forwards_temperature_and_system() {
+        let provider = AnthropicProvider::new(Some("sk-ant-test".into()), None).unwrap();
+        let req = CompletionRequest {
+            model: String::new(),
+            messages: vec![
+                crate::provider::Message {
+                    role: "system".into(),
+                    content: "Be brief.".into(),
+                },
+                crate::provider::Message {
+                    role: "user".into(),
+                    content: "Hello".into(),
+                },
+            ],
+            temperature: Some(0.0),
+            max_tokens: Some(128),
+            json_mode: false,
+        };
+        let body = provider.request_body(&req, provider.default_model());
+        assert_eq!(body["system"], "Be brief.");
+        assert_eq!(body["temperature"], 0.0);
+        assert_eq!(body["max_tokens"], 128);
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
     }
 
     // Env var fallback tests mutate process-global state and race with parallel tests.

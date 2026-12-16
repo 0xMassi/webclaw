@@ -6,6 +6,10 @@
 /// Models like qwen3 wrap internal chain-of-thought reasoning in these tags.
 /// Handles multiline content, multiple blocks, and partial/malformed tags.
 pub fn strip_thinking_tags(text: &str) -> String {
+    if !text.contains("<think>") && !text.contains("</think>") && !text.contains("/think") {
+        return text.trim().to_string();
+    }
+
     let mut result = String::with_capacity(text.len());
     let mut remaining = text;
 
@@ -26,13 +30,19 @@ pub fn strip_thinking_tags(text: &str) -> String {
     result.push_str(remaining);
 
     // Clean up: leftover </think> or /think fragments from partial responses
-    let result = result.replace("</think>", "");
-    let result = result.replace("/think", "");
+    if result.contains("</think>") {
+        result = result.replace("</think>", "");
+    }
+    if result.contains("/think") {
+        result = result.replace("/think", "");
+    }
 
     // Collapse leading whitespace left behind after stripping
     let trimmed = result.trim();
     if trimmed.is_empty() {
         String::new()
+    } else if trimmed.len() == result.len() {
+        result
     } else {
         trimmed.to_string()
     }

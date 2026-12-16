@@ -9,6 +9,8 @@ use crate::clean::strip_thinking_tags;
 use crate::error::LlmError;
 use crate::provider::{CompletionRequest, LlmProvider};
 
+use super::shared_http_client;
+
 pub struct OllamaProvider {
     client: reqwest::Client,
     base_url: String,
@@ -26,11 +28,7 @@ impl OllamaProvider {
             .unwrap_or_else(|| "qwen3:8b".into());
 
         Self {
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(120))
-                .connect_timeout(Duration::from_secs(10))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+            client: shared_http_client(),
             base_url,
             default_model,
         }

@@ -23,6 +23,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
+use super::common::host_of;
+use super::common::html_decode;
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -241,15 +243,6 @@ fn null_value() -> Value {
 // URL parsing
 // ---------------------------------------------------------------------------
 
-fn host_of(url: &str) -> &str {
-    url.split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("")
-}
-
 fn parse_username(url: &str) -> Option<String> {
     let path = url.split("://").nth(1)?.split_once('/').map(|(_, p)| p)?;
     let stripped = path.split(['?', '#']).next()?.trim_end_matches('/');
@@ -330,17 +323,6 @@ fn parse_compact_number(s: &str) -> Option<i64> {
     };
     let cleaned: String = num_str.chars().filter(|c| *c != ',').collect();
     cleaned.parse::<f64>().ok().map(|f| (f * mul as f64) as i64)
-}
-
-fn html_decode(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#064;", "@")
-        .replace("&#x2022;", "•")
-        .replace("&hellip;", "…")
 }
 
 // ---------------------------------------------------------------------------

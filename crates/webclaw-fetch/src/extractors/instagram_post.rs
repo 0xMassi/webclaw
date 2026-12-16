@@ -11,6 +11,9 @@ use serde_json::{Value, json};
 use std::sync::OnceLock;
 
 use super::ExtractorInfo;
+use super::common::collapse_whitespace;
+use super::common::host_of;
+use super::common::html_decode;
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -71,15 +74,6 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
 // ---------------------------------------------------------------------------
 // URL parsing
 // ---------------------------------------------------------------------------
-
-fn host_of(url: &str) -> &str {
-    url.split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("")
-}
 
 /// Returns `(kind, shortcode)` where kind ∈ {`post`, `reel`, `tv`}.
 fn parse_shortcode(url: &str) -> Option<(&'static str, String)> {
@@ -168,21 +162,6 @@ fn parse_thumbnail(html: &str) -> Option<String> {
         .captures(html)
         .and_then(|c| c.get(1))
         .map(|m| html_decode(m.as_str()))
-}
-
-fn html_decode(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#064;", "@")
-        .replace("&#x2022;", "•")
-        .replace("&hellip;", "…")
-}
-
-fn collapse_whitespace(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]

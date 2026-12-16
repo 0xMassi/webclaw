@@ -32,8 +32,9 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
+use super::common::host_of;
 use super::og::parse_og;
-use crate::cloud::{self, CloudError};
+use crate::cloud;
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -55,7 +56,7 @@ pub fn matches(url: &str) -> bool {
 pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchError> {
     let fetched = cloud::smart_fetch_html(client, client.cloud(), url)
         .await
-        .map_err(cloud_to_fetch_err)?;
+        .map_err(FetchError::from)?;
 
     let mut data = parse(&fetched.html, url)?;
     if let Some(obj) = data.as_object_mut() {
@@ -144,22 +145,9 @@ pub fn parse(html: &str, url: &str) -> Result<Value, FetchError> {
     }))
 }
 
-fn cloud_to_fetch_err(e: CloudError) -> FetchError {
-    FetchError::Build(e.to_string())
-}
-
 // ---------------------------------------------------------------------------
 // URL helpers
 // ---------------------------------------------------------------------------
-
-fn host_of(url: &str) -> &str {
-    url.split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("")
-}
 
 /// Pull the target domain from `trustpilot.com/review/{domain}`.
 fn parse_review_domain(url: &str) -> Option<String> {

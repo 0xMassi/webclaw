@@ -5,7 +5,24 @@ pub mod ollama;
 pub mod openai;
 pub mod orcarouter;
 
+use std::sync::LazyLock;
+use std::time::Duration;
+
 use crate::error::LlmError;
+
+/// Shared `reqwest::Client` (Arc-backed connection pool) reused across all LLM
+/// providers so constructing a `ProviderChain` does not spin up four separate
+/// TLS/HTTP connection pools.
+pub(crate) fn shared_http_client() -> reqwest::Client {
+    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    });
+    CLIENT.clone()
+}
 
 /// Load an API key from an explicit override or an environment variable.
 /// Returns `None` if neither is set or the value is empty.

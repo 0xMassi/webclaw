@@ -1,7 +1,12 @@
 //! Conservative checks for empty pages and recognizable access/error screens.
 //! These describe the returned content, not whether a target can be retrieved.
+use std::sync::LazyLock;
+
 use crate::ExtractionResult;
 use thiserror::Error;
+
+static BODY_SELECTOR: LazyLock<scraper::Selector> =
+    LazyLock::new(|| scraper::Selector::parse("body").expect("valid body selector"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ContentIssue {
@@ -32,10 +37,7 @@ impl ContentIssue {
 pub fn visible_word_count(html: &str) -> usize {
     const HIDDEN: [&str; 5] = ["script", "style", "noscript", "template", "svg"];
     let document = scraper::Html::parse_document(html);
-    let Some(body) = document
-        .select(&scraper::Selector::parse("body").expect("valid selector"))
-        .next()
-    else {
+    let Some(body) = document.select(&BODY_SELECTOR).next() else {
         return 0;
     };
     body.descendants()
@@ -54,9 +56,17 @@ pub fn visible_word_count(html: &str) -> usize {
 /// Empty output is intentional only when the caller selected a DOM scope.
 /// Main-content mode without a matching region falls back to automatic extraction.
 pub fn allows_empty_content(html: &str, options: &crate::ExtractionOptions) -> bool {
+    if !options.include_selectors.is_empty() {
+        return true;
+    }
+    options.only_main_content
+        && crate::extractor::has_main_content(&scraper::Html::parse_document(html))
+}
+
+/// Same as [`allows_empty_content`] for callers that already hold a parsed DOM.
+pub fn allows_empty_content_doc(doc: &scraper::Html, options: &crate::ExtractionOptions) -> bool {
     !options.include_selectors.is_empty()
-        || (options.only_main_content
-            && crate::extractor::has_main_content(&scraper::Html::parse_document(html)))
+        || (options.only_main_content && crate::extractor::has_main_content(doc))
 }
 
 const CONSENT_URL_FRAGMENTS: &[&str] = &[
@@ -78,13 +88,6 @@ const CONSENT_TITLES: &[&str] = &[
     "consent required",
 ];
 
-/// Whether the extraction is a GDPR/cookie consent wall instead of the
-/// requested page.
-///
-/// True when `metadata.url` (set it to the final URL after redirects) points
-/// at a known consent host or path, such as `consent.google.com`, or when the
-/// title starts with an English consent-wall phrase and the page has at most
-/// 50 words. Providers localize their consent pages, so the URL is the primary
 fn consent_match_target(url: &str) -> String {
     match url::Url::parse(url) {
         Ok(parsed) => format!(
@@ -99,6 +102,13 @@ fn consent_match_target(url: &str) -> String {
     }
 }
 
+/// Whether the extraction is a GDPR/cookie consent wall instead of the
+/// requested page.
+///
+/// True when `metadata.url` (set it to the final URL after redirects) points
+/// at a known consent host or path, such as `consent.google.com`, or when the
+/// title starts with an English consent-wall phrase and the page has at most
+/// 50 words. Providers localize their consent pages, so the URL is the primary
 /// signal and the title a best-effort fallback.
 pub fn is_consent_wall(result: &ExtractionResult) -> bool {
     if let Some(ref url) = result.metadata.url {

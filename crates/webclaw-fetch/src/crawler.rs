@@ -320,13 +320,18 @@ impl Crawler {
     pub fn preload_robots(&self, origin: &str, rules: RobotsRules) {
         self.robots
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(origin.to_string(), Arc::new(rules));
     }
 
     async fn robots_for(&self, url: &Url) -> Arc<RobotsRules> {
         let origin = url.origin().ascii_serialization();
-        if let Some(rules) = self.robots.lock().unwrap().get(&origin) {
+        if let Some(rules) = self
+            .robots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&origin)
+        {
             return Arc::clone(rules);
         }
         let rules = match self.client.fetch_raw(&format!("{origin}/robots.txt")).await {
@@ -346,7 +351,7 @@ impl Crawler {
         let rules = Arc::new(rules);
         self.robots
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(origin, Arc::clone(&rules));
         rules
     }

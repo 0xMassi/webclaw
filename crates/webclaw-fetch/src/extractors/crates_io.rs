@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
+use super::common::host_of;
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -80,15 +81,6 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
         "created_at":          c.created_at,
         "updated_at":          c.updated_at,
     }))
-}
-
-fn host_of(url: &str) -> &str {
-    url.split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("")
 }
 
 fn parse_name(url: &str) -> Option<String> {

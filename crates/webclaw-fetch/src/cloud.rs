@@ -172,6 +172,12 @@ impl From<CloudError> for String {
     }
 }
 
+impl From<CloudError> for crate::FetchError {
+    fn from(err: CloudError) -> Self {
+        Self::Build(err.to_string())
+    }
+}
+
 fn truncate(text: &str, max: usize) -> &str {
     match text.char_indices().nth(max) {
         Some((byte_pos, _)) => &text[..byte_pos],
@@ -230,7 +236,7 @@ impl CloudClient {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
             .build()
-            .expect("reqwest client builder failed with default settings");
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             api_key: api_key.into(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
@@ -379,15 +385,38 @@ fn html_escape_text(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+const MAX_CLOUD_BODY_BYTES: usize = 50 * 1024 * 1024;
+
+async fn read_reqwest_body_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CloudError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(CloudError::ParseFailed(format!(
+            "cloud response body {len} bytes exceeds cap {max_bytes}"
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(CloudError::ParseFailed(format!(
+                "cloud response body exceeds cap {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 async fn parse_cloud_response(resp: reqwest::Response) -> Result<Value, CloudError> {
     let status = resp.status();
+    let bytes = read_reqwest_body_capped(resp, MAX_CLOUD_BODY_BYTES).await?;
     if status.is_success() {
-        return resp
-            .json()
-            .await
-            .map_err(|e| CloudError::ParseFailed(e.to_string()));
+        return serde_json::from_slice(&bytes).map_err(|e| CloudError::ParseFailed(e.to_string()));
     }
-    let body = resp.text().await.unwrap_or_default();
+    let body = String::from_utf8_lossy(&bytes).into_owned();
     Err(CloudError::from_status_and_body(status.as_u16(), body))
 }
 

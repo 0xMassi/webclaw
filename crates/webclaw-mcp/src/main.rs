@@ -86,8 +86,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     #[cfg(all(unix, feature = "browser"))]
-    webclaw_fetch::render::close_profiles_on_terminate();
-    let mcp = WebclawMcp::new().await;
+    tokio::spawn(async {
+        if webclaw_fetch::render::wait_for_terminate_and_close_profiles().await {
+            std::process::exit(143);
+        }
+    });
+    let mcp = match WebclawMcp::new().await {
+        Ok(mcp) => mcp,
+        Err(message) => fail(&message),
+    };
     let close_browser = mcp.close_browser();
     match http {
         Some(addr) => serve_http(mcp, addr, token).await?,
@@ -248,7 +255,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = http_app(
-            WebclawMcp::new().await,
+            WebclawMcp::new().await.expect("mcp init"),
             loopback,
             token.map(str::to_string),
             StreamableHttpServerConfig::default(),

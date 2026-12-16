@@ -8,7 +8,7 @@ exclude = ["testdata/*"]
 
 [dependencies]
 webclaw-core = { workspace = true }
-webclaw-pdf = { path = "../webclaw-pdf" }
+webclaw-pdf = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

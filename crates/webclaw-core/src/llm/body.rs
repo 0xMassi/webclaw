@@ -4,9 +4,7 @@
 /// token-efficient LLM text. Each step is implemented in a sibling module
 /// (cleanup, images, links) -- this module just wires them together in order.
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock as Lazy;
-
-use regex::Regex;
+use std::fmt::Write as _;
 
 use super::cleanup;
 use super::images;
@@ -139,7 +137,20 @@ pub(crate) fn process_body(markdown: &str) -> ProcessedBody {
 // Repeated phrase dedup
 // ---------------------------------------------------------------------------
 
-static HEADING_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(#{1,6})\s+(.+)$").unwrap());
+/// Parse an ATX markdown heading line (`# .. ######` followed by whitespace and text).
+fn parse_heading(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = &trimmed[hashes..];
+    if !rest.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let text = rest.trim_start();
+    (!text.is_empty()).then_some((&trimmed[..hashes], text))
+}
 
 /// Responsive HTML often produces "Read more Read more Read more" after link
 /// stripping. Collapse N consecutive identical phrases into one.
@@ -288,10 +299,7 @@ fn dedup_heading_paragraph(input: &str) -> String {
     let mut i = 0;
 
     while i < lines.len() {
-        if let Some(h_caps) = HEADING_RE.captures(lines[i].trim()) {
-            let heading_text = h_caps.get(2).unwrap().as_str().trim();
-            let heading_prefix = h_caps.get(1).unwrap().as_str();
-
+        if let Some((heading_prefix, heading_text)) = parse_heading(lines[i]) {
             // Look ahead past blank lines for the next non-blank line
             let mut j = i + 1;
             while j < lines.len() && lines[j].trim().is_empty() {
@@ -300,13 +308,14 @@ fn dedup_heading_paragraph(input: &str) -> String {
 
             if j < lines.len() {
                 let next_text = lines[j].trim();
-                if !HEADING_RE.is_match(next_text) && text_is_duplicate(heading_text, next_text) {
+                if parse_heading(next_text).is_none() && text_is_duplicate(heading_text, next_text)
+                {
                     let merged = if next_text.len() > heading_text.len() {
                         next_text
                     } else {
                         heading_text
                     };
-                    out.push_str(&format!("{heading_prefix} {merged}\n"));
+                    let _ = writeln!(out, "{heading_prefix} {merged}");
                     i = j + 1;
                     continue;
                 }
@@ -339,11 +348,7 @@ fn dedup_text_against_headings(input: &str) -> String {
 
     let heading_texts: HashSet<String> = lines
         .iter()
-        .filter_map(|line| {
-            HEADING_RE
-                .captures(line.trim())
-                .map(|caps| caps.get(2).unwrap().as_str().trim().to_lowercase())
-        })
+        .filter_map(|line| parse_heading(line).map(|(_, text)| text.to_lowercase()))
         .collect();
 
     if heading_texts.is_empty() {
@@ -356,7 +361,7 @@ fn dedup_text_against_headings(input: &str) -> String {
         let trimmed = line.trim();
 
         // Keep blank lines and headings unconditionally
-        if trimmed.is_empty() || HEADING_RE.is_match(trimmed) {
+        if trimmed.is_empty() || parse_heading(trimmed).is_some() {
             out.push_str(line);
             out.push('\n');
             continue;
@@ -385,9 +390,7 @@ fn dedup_duplicate_headings(input: &str) -> String {
 
     let mut heading_positions: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, line) in lines.iter().enumerate() {
-        if let Some(caps) = HEADING_RE.captures(line.trim()) {
-            let level = caps.get(1).unwrap().as_str();
-            let text = caps.get(2).unwrap().as_str().trim();
+        if let Some((level, text)) = parse_heading(line) {
             let key = format!("{} {}", level, normalize_heading_key(text));
             if !key.is_empty() {
                 heading_positions.entry(key).or_default().push(i);
@@ -459,7 +462,7 @@ fn collect_following_content(lines: &[&str], heading_idx: usize) -> Vec<String> 
     }
     while i < lines.len() {
         let trimmed = lines[i].trim();
-        if trimmed.is_empty() || HEADING_RE.is_match(trimmed) {
+        if trimmed.is_empty() || parse_heading(trimmed).is_some() {
             break;
         }
         content.push(trimmed.to_string());
@@ -485,8 +488,7 @@ fn strip_empty_headings(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
 
     for line in input.lines() {
-        if let Some(h_caps) = HEADING_RE.captures(line.trim()) {
-            let heading_text = h_caps.get(2).unwrap().as_str().trim();
+        if let Some((_, heading_text)) = parse_heading(line) {
             // Strip empty headings, headings with only invisible chars (ZWJ, NBSP),
             // and noise headings like "Footer", "Header", "Navigation"
             if heading_text.is_empty()

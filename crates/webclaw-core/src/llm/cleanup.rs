@@ -26,7 +26,11 @@ pub(crate) fn decode_html_entities(input: &str) -> String {
 
     ENTITY_RE
         .replace_all(input, |caps: &regex::Captures| {
-            let entity = caps.get(1).unwrap().as_str();
+            let Some(entity) = caps.get(1).map(|m| m.as_str()) else {
+                return caps
+                    .get(0)
+                    .map_or_else(String::new, |m| m.as_str().to_string());
+            };
             match entity {
                 "nbsp" => " ".to_string(),
                 "amp" => "&".to_string(),

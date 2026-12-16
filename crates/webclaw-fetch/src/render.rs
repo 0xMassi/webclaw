@@ -1688,20 +1688,22 @@ type OpenProfile = (std::sync::Weak<Browser>, std::path::PathBuf, bool);
 
 static OPEN_PROFILES: Mutex<Vec<OpenProfile>> = Mutex::new(Vec::new());
 
-/// On Unix, when the process gets SIGTERM, shut down every browser it
-/// launched and exit with status 143, so a stopped process leaves no Chrome
-/// running and no profile locked. Call it once, from inside a Tokio runtime.
+/// On Unix, wait for SIGTERM and shut down every browser launched by this
+/// process, returning `true` when SIGTERM was received (or `false` if the
+/// signal handler could not be installed).
+///
+/// Binary crates should spawn this and exit with status 143 once it returns
+/// `true`; keeping process termination out of the library lets embedded
+/// callers coordinate their own graceful shutdown.
 #[cfg(unix)]
-pub fn close_profiles_on_terminate() {
+pub async fn wait_for_terminate_and_close_profiles() -> bool {
     use tokio::signal::unix::{SignalKind, signal};
     let Ok(mut terminate) = signal(SignalKind::terminate()) else {
-        return;
+        return false;
     };
-    tokio::spawn(async move {
-        terminate.recv().await;
-        close_profiles().await;
-        std::process::exit(143);
-    });
+    terminate.recv().await;
+    close_profiles().await;
+    true
 }
 
 /// Shut down every browser this process launched and wait up to five

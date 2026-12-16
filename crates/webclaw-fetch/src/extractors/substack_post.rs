@@ -28,8 +28,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
+use super::common::host_of;
+use super::jsonld_product::{find_by_type_in, get_first_image, get_text};
 use super::og::parse_og;
-use crate::cloud::{self, CloudError};
+use crate::cloud;
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -174,7 +176,7 @@ async fn html_fallback(
 ) -> Result<Value, FetchError> {
     let fetched = cloud::smart_fetch_html(client, client.cloud(), url)
         .await
-        .map_err(cloud_to_fetch_err)?;
+        .map_err(FetchError::from)?;
 
     let mut data = parse_html(&fetched.html, url, api_url, slug);
     if let Some(obj) = data.as_object_mut() {
@@ -278,15 +280,6 @@ fn extract_authors(v: &Value) -> Vec<Value> {
 // URL helpers
 // ---------------------------------------------------------------------------
 
-fn host_of(url: &str) -> &str {
-    url.split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("")
-}
-
 fn parse_slug(url: &str) -> Option<String> {
     let after = url.split("/p/").nth(1)?;
     let stripped = after
@@ -353,74 +346,16 @@ fn canonical_url(html: &str) -> Option<String> {
 fn find_article_jsonld(html: &str) -> Option<Value> {
     let blocks = webclaw_core::structured_data::extract_json_ld(html);
     for b in blocks {
-        if let Some(found) = find_article_in(&b) {
+        if let Some(found) = find_by_type_in(&b, |s| {
+            matches!(
+                s,
+                "Article" | "NewsArticle" | "BlogPosting" | "ScholarlyArticle"
+            )
+        }) {
             return Some(found);
         }
     }
     None
-}
-
-fn find_article_in(v: &Value) -> Option<Value> {
-    if is_article_type(v) {
-        return Some(v.clone());
-    }
-    if let Some(graph) = v.get("@graph").and_then(|g| g.as_array()) {
-        for item in graph {
-            if let Some(found) = find_article_in(item) {
-                return Some(found);
-            }
-        }
-    }
-    if let Some(arr) = v.as_array() {
-        for item in arr {
-            if let Some(found) = find_article_in(item) {
-                return Some(found);
-            }
-        }
-    }
-    None
-}
-
-fn is_article_type(v: &Value) -> bool {
-    let Some(t) = v.get("@type") else {
-        return false;
-    };
-    let is_art = |s: &str| {
-        matches!(
-            s,
-            "Article" | "NewsArticle" | "BlogPosting" | "SocialMediaPosting"
-        )
-    };
-    match t {
-        Value::String(s) => is_art(s),
-        Value::Array(arr) => arr.iter().any(|x| x.as_str().is_some_and(is_art)),
-        _ => false,
-    }
-}
-
-fn get_text(v: &Value, key: &str) -> Option<String> {
-    v.get(key).and_then(|x| match x {
-        Value::String(s) => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        _ => None,
-    })
-}
-
-fn get_first_image(v: &Value) -> Option<String> {
-    match v.get("image")? {
-        Value::String(s) => Some(s.clone()),
-        Value::Array(arr) => arr.iter().find_map(|x| match x {
-            Value::String(s) => Some(s.clone()),
-            Value::Object(_) => x.get("url").and_then(|u| u.as_str()).map(String::from),
-            _ => None,
-        }),
-        Value::Object(o) => o.get("url").and_then(|u| u.as_str()).map(String::from),
-        _ => None,
-    }
-}
-
-fn cloud_to_fetch_err(e: CloudError) -> FetchError {
-    FetchError::Build(e.to_string())
 }
 
 // ---------------------------------------------------------------------------

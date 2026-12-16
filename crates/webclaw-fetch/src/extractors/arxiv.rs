@@ -10,6 +10,8 @@ use quick_xml::events::Event;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
+use super::common::collapse_whitespace;
+use super::common::host_of;
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -75,15 +77,6 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn host_of(url: &str) -> &str {
-    url.split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("")
-}
-
 /// Parse an arxiv id from a URL. Strips the version suffix (`v2`, `v3`)
 /// and the `.pdf` extension when present.
 fn parse_id(url: &str) -> Option<String> {
@@ -106,10 +99,6 @@ fn parse_id(url: &str) -> Option<String> {
     } else {
         Some(no_version.to_string())
     }
-}
-
-fn collapse_whitespace(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[derive(Default)]

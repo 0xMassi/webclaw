@@ -92,6 +92,9 @@ fn main_content_node<'a>(doc: &'a Html, exclude: &HashSet<NodeId>) -> Option<Ele
     }))
 }
 
+static NOSCRIPT_SELECTOR: std::sync::LazyLock<Selector> =
+    std::sync::LazyLock::new(|| Selector::parse("noscript").expect("valid noscript selector"));
+
 // A no-script version can be the only readable representation of a page. Keep
 // recovery inside the selected subtree and apply exclusions again to its HTML.
 fn convert_selected(
@@ -105,55 +108,66 @@ fn convert_selected(
     if word_count(&result.0) >= 30 || exclude.contains(&element.id()) {
         return result;
     }
-    let selector = Selector::parse("noscript").unwrap();
-    for fallback in element.select(&selector).take(MAX_NOSCRIPT_FALLBACKS) {
+    let parsed_excludes = parse_selectors(
+        &options.exclude_selectors[..options.exclude_selectors.len().min(MAX_SELECTORS)],
+    );
+    for fallback in element
+        .select(&NOSCRIPT_SELECTOR)
+        .take(MAX_NOSCRIPT_FALLBACKS)
+    {
         if exclude.contains(&fallback.id()) || noise::is_noise_descendant(fallback) {
             continue;
         }
-        let html = if fallback.child_elements().next().is_none() {
-            fallback.text().collect::<String>()
-        } else {
-            fallback.inner_html()
+        let Some(candidate) = decode_noscript_fallback(doc, fallback, base_url, &parsed_excludes)
+        else {
+            continue;
         };
-        let mut decoded = doc.clone();
-        for child in fallback.children() {
-            decoded.tree.get_mut(child.id()).unwrap().detach();
-        }
-        let fragment = Html::parse_fragment(&html);
-        let fragment_id = decoded
-            .tree
-            .get_mut(fallback.id())
-            .unwrap()
-            .append_subtree(fragment.tree)
-            .id();
-        let wrapper_id = decoded
-            .tree
-            .get(fragment_id)
-            .unwrap()
-            .first_child()
-            .unwrap()
-            .id();
-        decoded
-            .tree
-            .get_mut(fallback.id())
-            .unwrap()
-            .reparent_from_id_append(wrapper_id);
-        decoded.tree.get_mut(fragment_id).unwrap().detach();
-        decoded.tree.get_mut(wrapper_id).unwrap().detach();
-        let decoded_exclude = build_exclude_set(&decoded, &options.exclude_selectors);
-        if let scraper::node::Node::Element(element) =
-            decoded.tree.get_mut(fallback.id()).unwrap().value()
-        {
-            element.name.local = "section".into();
-        }
-        let decoded_fallback = ElementRef::wrap(decoded.tree.get(fallback.id()).unwrap()).unwrap();
-        let candidate = markdown::convert(decoded_fallback, base_url, &decoded_exclude);
         let words = word_count(&candidate.0);
         if words >= 5 && words > word_count(&result.0) {
             result = candidate;
         }
     }
     result
+}
+
+fn decode_noscript_fallback(
+    doc: &Html,
+    fallback: ElementRef<'_>,
+    base_url: Option<&Url>,
+    parsed_excludes: &[Selector],
+) -> Option<(String, String, markdown::ConvertedAssets)> {
+    let html = if fallback.child_elements().next().is_none() {
+        fallback.text().collect::<String>()
+    } else {
+        fallback.inner_html()
+    };
+    let mut decoded = doc.clone();
+    for child in fallback.children() {
+        decoded.tree.get_mut(child.id())?.detach();
+    }
+    let fragment = Html::parse_fragment(&html);
+    let fragment_id = decoded
+        .tree
+        .get_mut(fallback.id())?
+        .append_subtree(fragment.tree)
+        .id();
+    let wrapper_id = decoded.tree.get(fragment_id)?.first_child()?.id();
+    decoded
+        .tree
+        .get_mut(fallback.id())?
+        .reparent_from_id_append(wrapper_id);
+    decoded.tree.get_mut(fragment_id)?.detach();
+    decoded.tree.get_mut(wrapper_id)?.detach();
+    let decoded_exclude = build_exclude_set_from_selectors(&decoded, parsed_excludes);
+    if let scraper::node::Node::Element(element) = decoded.tree.get_mut(fallback.id())?.value() {
+        element.name.local = "section".into();
+    }
+    let decoded_fallback = ElementRef::wrap(decoded.tree.get(fallback.id())?)?;
+    Some(markdown::convert(
+        decoded_fallback,
+        base_url,
+        &decoded_exclude,
+    ))
 }
 
 const MAX_SELECTORS: usize = 100;
@@ -168,17 +182,14 @@ fn build_exclude_set(doc: &Html, selectors: &[String]) -> HashSet<NodeId> {
             MAX_SELECTORS
         );
     }
+    let parsed = parse_selectors(&selectors[..selectors.len().min(MAX_SELECTORS)]);
+    build_exclude_set_from_selectors(doc, &parsed)
+}
 
+fn build_exclude_set_from_selectors(doc: &Html, selectors: &[Selector]) -> HashSet<NodeId> {
     let mut exclude = HashSet::new();
-    for selector_str in selectors.iter().take(MAX_SELECTORS) {
-        let Ok(selector) = Selector::parse(selector_str) else {
-            warn!(
-                selector = selector_str.as_str(),
-                "invalid CSS selector, skipping"
-            );
-            continue;
-        };
-        for el in doc.select(&selector) {
+    for selector in selectors {
+        for el in doc.select(selector) {
             // Add the element itself and all descendants
             exclude.insert(el.id());
             for descendant in el.descendants() {

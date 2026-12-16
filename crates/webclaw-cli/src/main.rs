@@ -1830,77 +1830,6 @@ async fn run_select(cli: &Cli) -> Result<(), String> {
     Ok(())
 }
 
-/// Fetch external stylesheets referenced in HTML and inject them as `<style>` blocks.
-/// This allows brand extraction to see colors/fonts from external CSS files.
-async fn enrich_html_with_stylesheets(html: &str, base_url: &str) -> String {
-    let base = match url::Url::parse(base_url) {
-        Ok(u) => u,
-        Err(_) => return html.to_string(),
-    };
-
-    // Extract stylesheet hrefs from <link rel="stylesheet" href="...">
-    let re = regex::Regex::new(
-        r#"<link[^>]+rel=["']stylesheet["'][^>]+href=["']([^"']+)["']|<link[^>]+href=["']([^"']+)["'][^>]+rel=["']stylesheet["']"#
-    ).unwrap();
-
-    let hrefs: Vec<String> = re
-        .captures_iter(html)
-        .filter_map(|cap| {
-            let href = cap.get(1).or(cap.get(2))?;
-            Some(
-                base.join(href.as_str())
-                    .map(|u| u.to_string())
-                    .unwrap_or_else(|_| href.as_str().to_string()),
-            )
-        })
-        .take(10)
-        .collect();
-
-    if hrefs.is_empty() {
-        return html.to_string();
-    }
-
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap_or_default();
-
-    let mut extra_css = String::new();
-    for href in &hrefs {
-        if webclaw_fetch::url_security::validate_public_http_url(href)
-            .await
-            .is_err()
-        {
-            continue;
-        }
-        if let Ok(resp) = client.get(href).send().await
-            && resp.status().is_success()
-            && let Ok(body) = resp.text().await
-            && !body.trim_start().starts_with("<!")
-            && body.len() < 2_000_000
-        {
-            extra_css.push_str("\n<style>\n");
-            extra_css.push_str(&body);
-            extra_css.push_str("\n</style>\n");
-        }
-    }
-
-    if extra_css.is_empty() {
-        return html.to_string();
-    }
-
-    if let Some(pos) = html.to_lowercase().find("</head>") {
-        let mut enriched = String::with_capacity(html.len() + extra_css.len());
-        enriched.push_str(&html[..pos]);
-        enriched.push_str(&extra_css);
-        enriched.push_str(&html[pos..]);
-        enriched
-    } else {
-        format!("{extra_css}{html}")
-    }
-}
-
 fn format_frontmatter(meta: &Metadata) -> String {
     let mut lines = vec!["---".to_string()];
 
@@ -2416,7 +2345,10 @@ async fn run_crawl(cli: &Cli) -> Result<(), String> {
             }
             report_page_problems(page);
             if keep_urls {
-                streamed_urls.lock().unwrap().push(page.url.clone());
+                streamed_urls
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(page.url.clone());
             }
         }))
     });
@@ -2570,7 +2502,10 @@ async fn run_crawl(cli: &Cli) -> Result<(), String> {
     }
 
     if let Some(ref webhook_url) = cli.webhook {
-        let streamed = streamed_urls.lock().unwrap().clone();
+        let streamed = streamed_urls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let urls: Vec<&str> = if stream_jsonl {
             streamed.iter().map(String::as_str).collect()
         } else {
@@ -2922,32 +2857,30 @@ fn fire_webhook(url: &str, payload: &serde_json::Value) -> tokio::task::JoinHand
         serde_json::to_string(payload).unwrap_or_default()
     };
     tokio::spawn(async move {
-        if let Err(e) = webclaw_fetch::url_security::validate_public_http_url(&url).await {
-            eprintln!("[webhook] refusing unsafe URL: {e}");
-            return;
-        }
-        match reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-        {
-            Ok(c) => match c
-                .post(&url)
-                .header("Content-Type", "application/json")
-                .body(body)
-                .send()
-                .await
-            {
-                Ok(resp) => {
-                    eprintln!(
-                        "[webhook] POST {} -> {}",
-                        url.chars().take(60).collect::<String>(),
-                        resp.status()
-                    );
-                }
-                Err(e) => eprintln!("[webhook] POST failed: {e}"),
-            },
-            Err(e) => eprintln!("[webhook] client error: {e}"),
+        let config = FetchConfig {
+            timeout: std::time::Duration::from_secs(10),
+            follow_redirects: false,
+            ..FetchConfig::default()
+        };
+        let client = match FetchClient::new(config) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[webhook] client error: {e}");
+                return;
+            }
+        };
+        match client.post_json(&url, &body, &[]).await {
+            Ok(resp) => {
+                eprintln!(
+                    "[webhook] POST {} -> {}",
+                    url.chars().take(60).collect::<String>(),
+                    resp.status
+                );
+            }
+            Err(webclaw_fetch::FetchError::InvalidUrl(e)) => {
+                eprintln!("[webhook] refusing unsafe URL: {e}");
+            }
+            Err(e) => eprintln!("[webhook] POST failed: {e}"),
         }
     })
 }
@@ -3211,7 +3144,15 @@ async fn run_diff(cli: &Cli, snapshot_path: &str) -> Result<(), String> {
 
 async fn run_brand(cli: &Cli) -> Result<(), String> {
     let result = fetch_html(cli).await?;
-    let enriched = enrich_html_with_stylesheets(&result.html, &result.url).await;
+    let mut css_config = build_fetch_config(cli);
+    css_config.timeout = std::time::Duration::from_secs(5);
+    css_config.follow_redirects = false;
+    let enriched = match FetchClient::new(css_config) {
+        Ok(client) => {
+            webclaw_fetch::enrich_html_with_stylesheets(&client, &result.html, &result.url).await
+        }
+        Err(_) => result.html.clone(),
+    };
     let brand = webclaw_core::brand::extract_brand(
         &enriched,
         Some(result.url.as_str()).filter(|s| !s.is_empty()),
@@ -3677,7 +3618,11 @@ async fn run() {
         exit(1);
     }
     #[cfg(all(unix, feature = "browser"))]
-    webclaw_fetch::render::close_profiles_on_terminate();
+    tokio::spawn(async {
+        if webclaw_fetch::render::wait_for_terminate_and_close_profiles().await {
+            std::process::exit(143);
+        }
+    });
     #[cfg(feature = "browser")]
     if cli.browser_profile.is_some()
         && let Some(render) = build_fetch_config(&cli).render

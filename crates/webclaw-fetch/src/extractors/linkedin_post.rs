@@ -14,6 +14,8 @@ use serde_json::{Value, json};
 use std::sync::OnceLock;
 
 use super::ExtractorInfo;
+use super::common::host_of;
+use super::common::html_decode;
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -168,19 +170,6 @@ fn parse_author(html: &str) -> Option<String> {
         .map(|(_, name)| html_decode(name.trim()))
 }
 
-/// Replace the small set of HTML entities LinkedIn (and Instagram, etc.)
-/// stuff into OG content attributes.
-fn html_decode(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#064;", "@")
-        .replace("&#x2022;", "•")
-        .replace("&hellip;", "…")
-}
-
 /// Crude HTML tag stripper for the post body. Preserves text inside
 /// nested anchors so URLs don't disappear, and collapses runs of
 /// whitespace introduced by line wrapping.
@@ -189,15 +178,6 @@ fn strip_tags(html: &str) -> String {
     let re = RE.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
     let no_tags = re.replace_all(html, "").to_string();
     html_decode(&no_tags)
-}
-
-fn host_of(url: &str) -> &str {
-    url.split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("")
 }
 
 #[cfg(test)]

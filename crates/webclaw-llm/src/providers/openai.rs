@@ -1,6 +1,4 @@
 /// OpenAI provider — works with api.openai.com and any OpenAI-compatible endpoint.
-use std::time::Duration;
-
 use async_trait::async_trait;
 use serde_json::json;
 
@@ -8,7 +6,7 @@ use crate::clean::strip_thinking_tags;
 use crate::error::LlmError;
 use crate::provider::{CompletionRequest, LlmProvider};
 
-use super::load_api_key;
+use super::{load_api_key, shared_http_client};
 
 pub struct OpenAiProvider {
     client: reqwest::Client,
@@ -71,11 +69,7 @@ impl OpenAiProvider {
         let key = load_api_key(key_override, "OPENAI_API_KEY")?;
 
         Some(Self {
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(120))
-                .connect_timeout(Duration::from_secs(10))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+            client: shared_http_client(),
             key,
             base_url: base_url
                 .or_else(|| std::env::var("OPENAI_BASE_URL").ok())

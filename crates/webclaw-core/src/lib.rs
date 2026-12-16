@@ -201,12 +201,12 @@ fn extract_uncancelled(
         });
     }
 
-    let mut doc = cancel::parse_document(html);
-    noise::strip_hidden(&mut doc);
-
     let base_url = url
         .map(|u| Url::parse(u).map_err(|_| ExtractError::InvalidUrl(u.to_string())))
         .transpose()?;
+
+    let mut doc = cancel::parse_document(html);
+    noise::strip_hidden(&mut doc);
 
     let mut meta = metadata::extract(&doc, url);
 

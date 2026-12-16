@@ -12,7 +12,7 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use serde_json::json;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use webclaw_fetch::cloud::{self, CloudClient, SmartFetchResult};
 
@@ -349,7 +349,7 @@ fn capture(params: &ScreenshotParams) -> Result<Capture, String> {
 
 #[tool_router]
 impl WebclawMcp {
-    pub async fn new() -> Self {
+    pub async fn new() -> Result<Self, String> {
         let mut config = webclaw_fetch::FetchConfig::default();
 
         if let Ok(proxy) = std::env::var("WEBCLAW_PROXY") {
@@ -370,13 +370,8 @@ impl WebclawMcp {
         }
 
         let cloud = CloudClient::from_env();
-        let mut fetch_client = match webclaw_fetch::FetchClient::new(config.clone()) {
-            Ok(client) => client,
-            Err(e) => {
-                error!("failed to build FetchClient: {e}");
-                std::process::exit(1);
-            }
-        };
+        let mut fetch_client = webclaw_fetch::FetchClient::new(config.clone())
+            .map_err(|e| format!("failed to build FetchClient: {e}"))?;
         if let Some(c) = &cloud {
             fetch_client = fetch_client.with_cloud(c.clone());
         }
@@ -399,14 +394,14 @@ impl WebclawMcp {
             );
         }
 
-        Self {
+        Ok(Self {
             tool_router: Self::tool_router(),
             fetch_config: config,
             fetch_client: Arc::new(fetch_client),
             firefox_client: Arc::new(OnceLock::new()),
             llm_chain,
             cloud,
-        }
+        })
     }
 
     /// Shuts down the browser this server launched for rendering, once awaited.
@@ -1160,7 +1155,7 @@ impl WebclawMcp {
         }
 
         // No local LLM — fall back to cloud API directly
-        if self.llm_chain.is_none() {
+        let Some(chain) = self.llm_chain.as_deref() else {
             let cloud = self.cloud.as_ref().ok_or(
                 "No LLM providers available. Set OPENAI_API_KEY, ANTHROPIC_API_KEY, or WEBCLAW_API_KEY for cloud fallback.",
             )?;
@@ -1173,9 +1168,7 @@ impl WebclawMcp {
             }
             let resp = cloud.post("extract", body).await?;
             return Ok(serde_json::to_string_pretty(&resp).unwrap_or_default());
-        }
-
-        let chain = self.llm_chain.as_deref().unwrap();
+        };
 
         let llm_content = match self.smart_fetch_llm(&params.url).await? {
             SmartFetchResult::Local(extraction) | SmartFetchResult::Unrendered(extraction) => {
@@ -1193,11 +1186,12 @@ impl WebclawMcp {
             webclaw_llm::extract::extract_json(&llm_content, schema, chain, None)
                 .await
                 .map_err(|e| format!("LLM extraction failed: {e}"))?
-        } else {
-            let prompt = params.prompt.as_deref().unwrap();
+        } else if let Some(prompt) = params.prompt.as_deref() {
             webclaw_llm::extract::extract_with_prompt(&llm_content, prompt, chain, None)
                 .await
                 .map_err(|e| format!("LLM extraction failed: {e}"))?
+        } else {
+            return Err("Provide either `schema` or `prompt` for extraction.".into());
         };
 
         Ok(serde_json::to_string_pretty(&data).unwrap_or_default())
@@ -1345,8 +1339,18 @@ impl WebclawMcp {
             }
         }
 
-        let identity =
-            webclaw_core::brand::extract_brand(&fetch_result.html, Some(&fetch_result.url));
+        let enriched = webclaw_fetch::enrich_html_with_stylesheets(
+            &self.fetch_client,
+            &fetch_result.html,
+            &fetch_result.url,
+        )
+        .await;
+        let final_url = fetch_result.url;
+        let identity = tokio::task::spawn_blocking(move || {
+            webclaw_core::brand::extract_brand(&enriched, Some(&final_url))
+        })
+        .await
+        .map_err(|e| format!("Brand extraction worker failed: {e}"))?;
 
         Ok(serde_json::to_string_pretty(&identity).unwrap_or_default())
     }

@@ -3,11 +3,22 @@
 //! The fetch layer maps Reddit page URLs to their `.rss` feed; this module
 //! turns that feed into markdown, and a comment thread into [`RedditThread`].
 
+use std::sync::LazyLock;
+
 use scraper::{ElementRef, Html, Selector};
 use serde::Serialize;
 use sxd_document::dom::{ChildOfElement, ChildOfRoot, Element};
 
 use crate::{Content, DomainData, DomainType, ExtractionResult, Metadata};
+
+static FORM_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("form").expect("valid form selector"));
+static INPUT_NAME_VALUE_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("input[name][value]").expect("valid input selector"));
+static DIV_MD_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("div.md").expect("valid div.md selector"));
+static ANCHOR_HREF_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("a[href]").expect("valid a[href] selector"));
 
 #[derive(Serialize)]
 pub struct RedditPost {
@@ -109,7 +120,7 @@ pub fn challenge_answer(html: &str, page_url: &str) -> Option<String> {
     }
     let doc = Html::parse_document(html);
     let form = doc
-        .select(&Selector::parse("form").ok()?)
+        .select(&FORM_SEL)
         .find(|f| f.inner_html().contains("jsc_token"))?;
     let page = url::Url::parse(page_url).ok()?;
     let mut answer = page.join(form.value().attr("action")?).ok()?;
@@ -117,7 +128,7 @@ pub fn challenge_answer(html: &str, page_url: &str) -> Option<String> {
         let mut query = answer.query_pairs_mut();
         query.clear();
         query.append_pair("solution", &format!("{seed}{seed}"));
-        for input in form.select(&Selector::parse("input[name][value]").ok()?) {
+        for input in form.select(&INPUT_NAME_VALUE_SEL) {
             let (Some(name), Some(value)) =
                 (input.value().attr("name"), input.value().attr("value"))
             else {
@@ -457,19 +468,17 @@ fn to_post(e: &Entry, num_comments: usize) -> RedditPost {
 }
 
 fn entry_body(e: &Entry) -> Option<String> {
-    let sel = Selector::parse("div.md").ok()?;
     e.content
-        .select(&sel)
+        .select(&DIV_MD_SEL)
         .next()
         .map(md_to_markdown)
         .filter(|s| !s.is_empty())
 }
 
 fn external_link(e: &Entry) -> Option<String> {
-    let sel = Selector::parse("a[href]").ok()?;
     let href = e
         .content
-        .select(&sel)
+        .select(&ANCHOR_HREF_SEL)
         .find(|a| a.text().collect::<String>().trim() == "[link]")?
         .value()
         .attr("href")?;

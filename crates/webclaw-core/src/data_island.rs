@@ -271,10 +271,9 @@ fn extract_contentful_node(
             let content = map.get("content")?.as_array()?;
             let mut parts = Vec::new();
             for child in content {
-                if let Some(chunk) = child
-                    .as_object()
-                    .and_then(|m| m.get("nodeType").and_then(|v| v.as_str()))
-                    .and_then(|nt| extract_contentful_node(child.as_object().unwrap(), nt))
+                if let Some(obj) = child.as_object()
+                    && let Some(nt) = obj.get("nodeType").and_then(|v| v.as_str())
+                    && let Some(chunk) = extract_contentful_node(obj, nt)
                 {
                     if let Some(h) = &chunk.heading {
                         parts.push(format!("## {h}"));

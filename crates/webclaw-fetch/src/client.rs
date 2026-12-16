@@ -128,6 +128,30 @@ impl FetchResult {
     }
 }
 
+fn extract_result(
+    fetched: &FetchResult,
+    options: &webclaw_core::ExtractionOptions,
+    pdf_mode: PdfMode,
+) -> Result<webclaw_core::ExtractionResult, FetchError> {
+    FetchError::check_status(fetched.status)?;
+    if fetched.document_bytes.is_some() {
+        return extract_fetched(fetched, options, pdf_mode);
+    }
+    if crate::linkedin::is_linkedin_post(&fetched.url)
+        && let Some(result) = crate::linkedin::extract_linkedin_post(&fetched.html, &fetched.url)
+    {
+        return Ok(result);
+    }
+    let extraction = extract_fetched(fetched, options, pdf_mode)?;
+    if let Some(issue) = webclaw_core::quality::content_issue(&extraction)
+        && (issue != webclaw_core::quality::ContentIssue::Empty
+            || !webclaw_core::quality::allows_empty_content(&fetched.html, options))
+    {
+        return Err(issue.into());
+    }
+    Ok(extraction)
+}
+
 fn extract_fetched(
     fetched: &FetchResult,
     options: &webclaw_core::ExtractionOptions,
@@ -295,6 +319,35 @@ fn check_body_ceiling(buffered: usize, next_chunk: usize) -> Result<(), FetchErr
         )));
     }
     Ok(())
+}
+
+/// Read a `wreq::Response` body into memory while enforcing a hard byte cap
+/// across decompressed chunks.
+pub(crate) async fn read_wreq_body_capped(
+    resp: wreq::Response,
+    max_bytes: u64,
+) -> Result<Vec<u8>, FetchError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes
+    {
+        return Err(FetchError::BodyDecode(format!(
+            "response body {len} bytes exceeds cap {max_bytes}"
+        )));
+    }
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk =
+            chunk.map_err(|e| FetchError::BodyDecode(format!("response read error: {e}")))?;
+        let total = (buf.len() as u64).saturating_add(chunk.len() as u64);
+        if total > max_bytes {
+            return Err(FetchError::BodyDecode(format!(
+                "response body exceeds cap {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 impl Response {
@@ -549,7 +602,10 @@ impl FetchClient {
                 .proxy_pool
                 .iter()
                 .map(|proxy| {
-                    let v = *variants.choose(&mut rng).unwrap();
+                    let v = variants
+                        .choose(&mut rng)
+                        .copied()
+                        .unwrap_or(BrowserVariant::Chrome);
                     crate::tls::build_client(
                         v,
                         config.timeout,
@@ -1094,6 +1150,9 @@ impl FetchClient {
     /// [`Self::extract`], then, with `FetchConfig::render` set, render the
     /// page when it seems to need JavaScript and keep whichever extraction
     /// has more text. Returns the page that extraction came from.
+    ///
+    /// Runs synchronous CPU-bound extraction (HTML/DOM/QuickJS/PDF/DOCX) on
+    /// Tokio's blocking pool so async worker threads are never starved.
     pub async fn extract_page(
         &self,
         fetched: FetchResult,
@@ -1104,14 +1163,11 @@ impl FetchClient {
     ) {
         if let Some(solved) = self.solve_challenge(&fetched).await {
             return match solved {
-                Ok(page) => {
-                    let extracted = self.extract(&page, options);
-                    (page, extracted)
-                }
+                Ok(page) => self.extract_owned_blocking(page, options).await,
                 Err(e) => (fetched, Err(e)),
             };
         }
-        let extracted = self.extract(&fetched, options);
+        let (fetched, extracted) = self.extract_owned_blocking(fetched, options).await;
         let words = match &extracted {
             Ok(result) => result.metadata.word_count,
             Err(FetchError::Content(_)) => 0,
@@ -1120,12 +1176,43 @@ impl FetchClient {
         let Some(rendered) = self.render_if_needed(&fetched, words).await else {
             return (fetched, extracted);
         };
-        let from_render = self.extract(&rendered, options);
+        let (rendered, from_render) = self.extract_owned_blocking(rendered, options).await;
         let rendered_words = from_render.as_ref().map_or(0, |r| r.metadata.word_count);
         if rendered_words > words {
             (rendered, from_render)
         } else {
             (fetched, extracted)
+        }
+    }
+
+    async fn extract_owned_blocking(
+        &self,
+        fetched: FetchResult,
+        options: &webclaw_core::ExtractionOptions,
+    ) -> (
+        FetchResult,
+        Result<webclaw_core::ExtractionResult, FetchError>,
+    ) {
+        let opts = options.clone();
+        let pdf_mode = self.pdf_mode.clone();
+        match tokio::task::spawn_blocking(move || {
+            let res = extract_result(&fetched, &opts, pdf_mode);
+            (fetched, res)
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(e) => (
+                FetchResult {
+                    url: String::new(),
+                    status: 0,
+                    html: String::new(),
+                    headers: http::HeaderMap::new(),
+                    elapsed: Duration::ZERO,
+                    document_bytes: None,
+                },
+                Err(FetchError::Build(format!("extraction worker failed: {e}"))),
+            ),
         }
     }
 
@@ -1177,24 +1264,7 @@ impl FetchClient {
         fetched: &FetchResult,
         options: &webclaw_core::ExtractionOptions,
     ) -> Result<webclaw_core::ExtractionResult, FetchError> {
-        FetchError::check_status(fetched.status)?;
-        if fetched.document_bytes.is_some() {
-            return extract_fetched(fetched, options, self.pdf_mode.clone());
-        }
-        if crate::linkedin::is_linkedin_post(&fetched.url)
-            && let Some(result) =
-                crate::linkedin::extract_linkedin_post(&fetched.html, &fetched.url)
-        {
-            return Ok(result);
-        }
-        let extraction = extract_fetched(fetched, options, self.pdf_mode.clone())?;
-        if let Some(issue) = webclaw_core::quality::content_issue(&extraction)
-            && (issue != webclaw_core::quality::ContentIssue::Empty
-                || !webclaw_core::quality::allows_empty_content(&fetched.html, options))
-        {
-            return Err(issue.into());
-        }
-        Ok(extraction)
+        extract_result(fetched, options, self.pdf_mode.clone())
     }
 
     /// Fetch multiple URLs concurrently with bounded parallelism.

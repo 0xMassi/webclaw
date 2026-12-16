@@ -95,17 +95,27 @@ fn detect_from_url(url: &str) -> Option<DomainType> {
     None
 }
 
+/// Zero-allocation ASCII case-insensitive substring check.
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
 /// Fallback: check HTML for structural hints when URL isn't enough.
 fn detect_from_dom(html: &str) -> DomainType {
-    let lower = html.to_lowercase();
-
     // Article signals: <article> tag, schema.org Article type
-    if lower.contains("<article") || lower.contains("schema.org/article") {
+    if contains_ascii_ci(html, "<article") || contains_ascii_ci(html, "schema.org/article") {
         return DomainType::Article;
     }
 
     // Documentation signals
-    if lower.contains("docsearch") || lower.contains("sidebar-nav") || lower.contains("doc-content")
+    if contains_ascii_ci(html, "docsearch")
+        || contains_ascii_ci(html, "sidebar-nav")
+        || contains_ascii_ci(html, "doc-content")
     {
         return DomainType::Documentation;
     }

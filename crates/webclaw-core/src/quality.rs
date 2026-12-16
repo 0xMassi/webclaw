@@ -5,8 +5,7 @@ use std::sync::LazyLock;
 use crate::ExtractionResult;
 use thiserror::Error;
 
-static BODY_SELECTOR: LazyLock<scraper::Selector> =
-    LazyLock::new(|| scraper::Selector::parse("body").expect("valid body selector"));
+static BODY_SELECTOR: LazyLock<scraper::Selector> = static_selector!("body");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ContentIssue {

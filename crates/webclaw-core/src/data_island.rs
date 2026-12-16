@@ -10,9 +10,8 @@ use std::sync::LazyLock as Lazy;
 use scraper::{Html, Selector};
 use tracing::debug;
 
-static SCRIPT_JSON_SELECTOR: Lazy<Selector> =
-    Lazy::new(|| Selector::parse("script[type='application/json']").unwrap());
-static PAGE_PROPS_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("[data-page]").unwrap());
+static SCRIPT_JSON_SELECTOR: Lazy<Selector> = static_selector!("script[type='application/json']");
+static PAGE_PROPS_SELECTOR: Lazy<Selector> = static_selector!("[data-page]");
 
 /// Below this word count, try data islands for supplemental content.
 /// Set high enough to cover marketing homepages with partial SSR (e.g., Notion

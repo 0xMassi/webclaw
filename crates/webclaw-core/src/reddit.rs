@@ -12,14 +12,10 @@ use sxd_document::dom::{ChildOfElement, ChildOfRoot, Element};
 
 use crate::{Content, DomainData, DomainType, ExtractionResult, Metadata};
 
-static FORM_SEL: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("form").expect("valid form selector"));
-static INPUT_NAME_VALUE_SEL: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("input[name][value]").expect("valid input selector"));
-static DIV_MD_SEL: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("div.md").expect("valid div.md selector"));
-static ANCHOR_HREF_SEL: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("a[href]").expect("valid a[href] selector"));
+static FORM_SEL: LazyLock<Selector> = static_selector!("form");
+static INPUT_NAME_VALUE_SEL: LazyLock<Selector> = static_selector!("input[name][value]");
+static DIV_MD_SEL: LazyLock<Selector> = static_selector!("div.md");
+static ANCHOR_HREF_SEL: LazyLock<Selector> = static_selector!("a[href]");
 
 #[derive(Serialize)]
 pub struct RedditPost {
@@ -68,9 +64,8 @@ pub fn is_reddit_url(url: &str) -> bool {
 /// by comment id. The tree lists the first page of comments, so comments it
 /// leaves out keep `None`, and so does the post.
 pub fn apply_comment_scores(thread: &mut RedditThread, comment_tree: &str) {
-    static COMMENT: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
-        Selector::parse("shreddit-comment[thingid][score]").expect("valid selector")
-    });
+    static COMMENT: std::sync::LazyLock<Selector> =
+        static_selector!("shreddit-comment[thingid][score]");
     let doc = Html::parse_document(comment_tree);
     let scores: std::collections::HashMap<&str, i64> = doc
         .select(&COMMENT)
@@ -180,9 +175,7 @@ fn post_from_html(el: ElementRef, body: Option<String>) -> Option<RedditPost> {
 /// Extract one comment, keeping nested replies separate from its body.
 /// The caller is responsible for matching the post and parent identifiers.
 pub fn comment_from_html(c: scraper::ElementRef<'_>, op: &str) -> Option<RedditComment> {
-    static COMMENT_BODY: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
-        Selector::parse(r#"[slot="comment"]"#).expect("valid selector")
-    });
+    static COMMENT_BODY: std::sync::LazyLock<Selector> = static_selector!(r#"[slot="comment"]"#);
     let id = attr(c, "thingid")?;
     let own = format!("{id}-comment-rtjson-content");
     let body = c
@@ -212,16 +205,11 @@ pub fn comment_from_html(c: scraper::ElementRef<'_>, op: &str) -> Option<RedditC
 }
 
 fn thread_from_html(doc: &Html, url: &str) -> Option<RedditThread> {
-    static POST: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
-        Selector::parse("shreddit-post[post-title]").expect("valid selector")
-    });
-    static BODY: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
-        Selector::parse(r#"shreddit-post [slot="text-body"] .md, shreddit-post [slot="text-body"]"#)
-            .expect("valid selector")
-    });
-    static COMMENT: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
-        Selector::parse("shreddit-comment[thingid]").expect("valid selector")
-    });
+    static POST: std::sync::LazyLock<Selector> = static_selector!("shreddit-post[post-title]");
+    static BODY: std::sync::LazyLock<Selector> = static_selector!(
+        r#"shreddit-post [slot="text-body"] .md, shreddit-post [slot="text-body"]"#
+    );
+    static COMMENT: std::sync::LazyLock<Selector> = static_selector!("shreddit-comment[thingid]");
     let body = doc
         .select(&BODY)
         .next()
@@ -247,11 +235,8 @@ fn thread_from_html(doc: &Html, url: &str) -> Option<RedditThread> {
 }
 
 fn listing_from_html(doc: &Html, url: &str) -> Option<ExtractionResult> {
-    static POST: std::sync::LazyLock<Selector> = std::sync::LazyLock::new(|| {
-        Selector::parse("shreddit-post[post-title]").expect("valid selector")
-    });
-    static TITLE: std::sync::LazyLock<Selector> =
-        std::sync::LazyLock::new(|| Selector::parse("h1").expect("valid selector"));
+    static POST: std::sync::LazyLock<Selector> = static_selector!("shreddit-post[post-title]");
+    static TITLE: std::sync::LazyLock<Selector> = static_selector!("h1");
     let posts: Vec<RedditPost> = doc
         .select(&POST)
         .filter_map(|el| post_from_html(el, None))
@@ -723,8 +708,7 @@ fn render_node(el: ElementRef, out: &mut String, depth: usize) {
             out.push_str("\n```\n\n");
         }
         "figure" if el.value().classes().any(|name| name == "rte-media") => {
-            static IMAGE: std::sync::LazyLock<Selector> =
-                std::sync::LazyLock::new(|| Selector::parse("a[href] img").unwrap());
+            static IMAGE: std::sync::LazyLock<Selector> = static_selector!("a[href] img");
             let image = el
                 .select(&IMAGE)
                 .next()

@@ -4,10 +4,8 @@ use std::sync::LazyLock;
 use scraper::{Html, Selector};
 use serde_json::{Map, Value};
 
-static PRODUCT_META: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("meta[property^='product:']").unwrap());
-static MAGENTO_INIT: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("script[type='text/x-magento-init']").unwrap());
+static PRODUCT_META: LazyLock<Selector> = static_selector!("meta[property^='product:']");
+static MAGENTO_INIT: LazyLock<Selector> = static_selector!("script[type='text/x-magento-init']");
 
 pub fn extract_product_meta(doc: &Html) -> Option<Value> {
     let mut meta = Map::new();

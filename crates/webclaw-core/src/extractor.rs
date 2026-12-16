@@ -22,22 +22,18 @@ const MAX_FOOTER_LINKS: usize = 500;
 const MAX_NOSCRIPT_FALLBACKS: usize = 5;
 
 static CANDIDATE_SELECTOR: Lazy<Selector> =
-    Lazy::new(|| Selector::parse("article, main, [role='main'], div, section, td").unwrap());
-static BODY_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("body").unwrap());
-static H1_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("h1").unwrap());
-static H2_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("h2").unwrap());
-static A_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("a").unwrap());
-static ANNOUNCEMENT_SELECTOR: Lazy<Selector> =
-    Lazy::new(|| Selector::parse("[role='region'][aria-label]").unwrap());
-static FOOTER_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("footer").unwrap());
-static FOOTER_HEADING_SELECTOR: Lazy<Selector> =
-    Lazy::new(|| Selector::parse("h2, h3, h4, h5, h6").unwrap());
+    static_selector!("article, main, [role='main'], div, section, td");
+static BODY_SELECTOR: Lazy<Selector> = static_selector!("body");
+static H1_SELECTOR: Lazy<Selector> = static_selector!("h1");
+static H2_SELECTOR: Lazy<Selector> = static_selector!("h2");
+static A_SELECTOR: Lazy<Selector> = static_selector!("a");
+static ANNOUNCEMENT_SELECTOR: Lazy<Selector> = static_selector!("[role='region'][aria-label]");
+static FOOTER_SELECTOR: Lazy<Selector> = static_selector!("footer");
+static FOOTER_HEADING_SELECTOR: Lazy<Selector> = static_selector!("h2, h3, h4, h5, h6");
 
-static MAIN_CONTENT_SELECTOR: Lazy<Selector> =
-    Lazy::new(|| Selector::parse("article, main, [role='main']").unwrap());
-static MAIN_SELECTOR: Lazy<Selector> =
-    Lazy::new(|| Selector::parse("main, [role='main']").unwrap());
-static ARTICLE_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("article").unwrap());
+static MAIN_CONTENT_SELECTOR: Lazy<Selector> = static_selector!("article, main, [role='main']");
+static MAIN_SELECTOR: Lazy<Selector> = static_selector!("main, [role='main']");
+static ARTICLE_SELECTOR: Lazy<Selector> = static_selector!("article");
 
 pub(crate) fn has_main_content(doc: &Html) -> bool {
     doc.select(&MAIN_CONTENT_SELECTOR).next().is_some()
@@ -93,8 +89,7 @@ fn main_content_node<'a>(doc: &'a Html, exclude: &HashSet<NodeId>) -> Option<Ele
     }))
 }
 
-static NOSCRIPT_SELECTOR: std::sync::LazyLock<Selector> =
-    std::sync::LazyLock::new(|| Selector::parse("noscript").expect("valid noscript selector"));
+static NOSCRIPT_SELECTOR: std::sync::LazyLock<Selector> = static_selector!("noscript");
 
 // A no-script version can be the only readable representation of a page. Keep
 // recovery inside the selected subtree and apply exclusions again to its HTML.

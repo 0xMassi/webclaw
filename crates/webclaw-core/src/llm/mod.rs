@@ -9,6 +9,7 @@ mod cleanup;
 mod images;
 mod links;
 mod metadata;
+mod sanitize;
 
 use std::fmt::Write as _;
 use std::io;

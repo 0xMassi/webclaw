@@ -19,19 +19,13 @@ pub(crate) fn host_of(url: &str) -> &str {
         .unwrap_or("")
 }
 
-/// Decode common HTML entities found inside attribute values and OG meta tags.
+/// Decode common HTML entities found inside attribute values and OG meta tags
+/// using the shared single-pass entity decoder.
 pub(crate) fn html_decode(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
     }
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#064;", "@")
-        .replace("&#x2022;", "•")
-        .replace("&hellip;", "…")
+    super::og::html_unescape(s)
 }
 
 /// Collapse runs of ASCII/Unicode whitespace into single spaces and trim edges.

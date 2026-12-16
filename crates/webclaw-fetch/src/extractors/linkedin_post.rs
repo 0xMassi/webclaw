@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use std::sync::OnceLock;
 
 use super::ExtractorInfo;
-use super::common::host_of;
-use super::common::html_decode;
+use super::common::{host_of, html_decode};
+use super::og::parse_og;
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -55,10 +55,10 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
     }
 
     let html = &resp.html;
-    let og = parse_og_tags(html);
+    let og = parse_og(html);
     let body = parse_post_body(html);
     let author = parse_author(html);
-    let canonical_url = og.get("url").cloned().unwrap_or_else(|| embed_url.clone());
+    let canonical_url = og.unescaped("url").unwrap_or_else(|| embed_url.clone());
 
     Ok(json!({
         "url":               url,
@@ -66,11 +66,11 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
         "urn":               urn,
         "canonical_url":     canonical_url,
         "data_completeness": "embed",
-        "title":             og.get("title").cloned(),
+        "title":             og.unescaped("title"),
         "body":              body,
         "author_name":       author,
-        "image_url":         og.get("image").cloned(),
-        "site_name":         og.get("site_name").cloned().unwrap_or_else(|| "LinkedIn".into()),
+        "image_url":         og.unescaped("image"),
+        "site_name":         og.unescaped("site_name").unwrap_or_else(|| "LinkedIn".into()),
     }))
 }
 
@@ -119,28 +119,6 @@ fn extract_urn(url: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 // HTML scraping
 // ---------------------------------------------------------------------------
-
-/// Pull `og:foo` → value pairs out of `<meta property="og:..." content="...">`.
-/// Returns lowercased keys with leading `og:` stripped.
-fn parse_og_tags(html: &str) -> std::collections::HashMap<String, String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r#"(?i)<meta[^>]+property="og:([a-z_]+)"[^>]+content="([^"]+)""#).unwrap()
-    });
-    let mut out = std::collections::HashMap::new();
-    for c in re.captures_iter(html) {
-        let k = c
-            .get(1)
-            .map(|m| m.as_str().to_lowercase())
-            .unwrap_or_default();
-        let v = c
-            .get(2)
-            .map(|m| html_decode(m.as_str()))
-            .unwrap_or_default();
-        out.entry(k).or_insert(v);
-    }
-    out
-}
 
 /// Extract the post body text from the embed page. LinkedIn renders it
 /// inside `<p class="attributed-text-segment-list__content ...">{text}</p>`
@@ -222,13 +200,13 @@ mod tests {
     fn parse_og_tags_basic() {
         let html = r#"<meta property="og:image" content="https://x.com/a.png">
 <meta property="og:url" content="https://example.com/x">"#;
-        let og = parse_og_tags(html);
+        let og = parse_og(html);
         assert_eq!(
-            og.get("image").map(String::as_str),
+            og.unescaped("image").as_deref(),
             Some("https://x.com/a.png")
         );
         assert_eq!(
-            og.get("url").map(String::as_str),
+            og.unescaped("url").as_deref(),
             Some("https://example.com/x")
         );
     }

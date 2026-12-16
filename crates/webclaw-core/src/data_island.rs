@@ -4,6 +4,7 @@
 /// as JSON inside script tags rather than in visible DOM elements. This module
 /// walks those JSON blobs and recovers text content as a fallback when normal
 /// DOM extraction yields sparse results.
+use std::fmt::Write as _;
 use std::sync::LazyLock as Lazy;
 
 use scraper::{Html, Selector};
@@ -119,7 +120,7 @@ pub fn try_extract(doc: &Html, dom_word_count: usize, existing_markdown: &str) -
     let mut md = String::new();
     for chunk in &all_chunks {
         if let Some(ref h) = chunk.heading {
-            md.push_str(&format!("\n## {h}\n\n"));
+            let _ = write!(md, "\n## {h}\n\n");
         }
         md.push_str(&chunk.body);
         md.push_str("\n\n");

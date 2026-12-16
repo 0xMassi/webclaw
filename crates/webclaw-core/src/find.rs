@@ -6,6 +6,7 @@
 //! is left out when one of its child elements matches too.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 use ego_tree::NodeId;
 use ego_tree::iter::Edge;
@@ -537,7 +538,7 @@ fn ident(name: &str) -> String {
         match c {
             '\0' => out.push('\u{FFFD}'),
             c if c.is_ascii_control() || leading_digit => {
-                out.push_str(&format!("\\{:x} ", c as u32))
+                let _ = write!(out, "\\{:x} ", c as u32);
             }
             'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' => out.push(c),
             c if !c.is_ascii() => out.push(c),

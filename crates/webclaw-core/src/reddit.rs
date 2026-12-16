@@ -3,6 +3,7 @@
 //! The fetch layer maps Reddit page URLs to their `.rss` feed; this module
 //! turns that feed into markdown, and a comment thread into [`RedditThread`].
 
+use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 use scraper::{ElementRef, Html, Selector};
@@ -265,10 +266,10 @@ fn listing_from_html(doc: &Html, url: &str) -> Option<ExtractionResult> {
         .filter(|t| !t.is_empty());
     let mut out = String::new();
     if let Some(title) = &title {
-        out.push_str(&format!("# {title}\n\n"));
+        let _ = write!(out, "# {title}\n\n");
     }
     for p in &posts {
-        out.push_str(&format!("## [{}]({})\n\n", p.title, p.permalink));
+        let _ = write!(out, "## [{}]({})\n\n", p.title, p.permalink);
         let mut line = vec![format!("**u/{}**", p.author)];
         line.extend(p.subreddit.as_ref().map(|s| format!("r/{s}")));
         line.extend(p.score.map(pt_label));
@@ -281,7 +282,7 @@ fn listing_from_html(doc: &Html, url: &str) -> Option<ExtractionResult> {
         out.push_str(&line.join(" · "));
         out.push_str("\n\n");
         if let Some(link) = &p.url {
-            out.push_str(&format!("[Link]({link})\n\n"));
+            let _ = write!(out, "[Link]({link})\n\n");
         }
     }
     let mut listing = result(collapse_blank_lines(out.trim_end()), url, title, None, None);
@@ -524,7 +525,7 @@ pub fn to_markdown(thread: &RedditThread) -> String {
     let mut out = String::new();
 
     if let Some(p) = &thread.post {
-        out.push_str(&format!("# {}\n\n", p.title));
+        let _ = write!(out, "# {}\n\n", p.title);
         let mut line = vec![format!("**u/{}**", p.author)];
         line.extend(p.subreddit.as_ref().map(|s| format!("r/{s}")));
         line.extend(p.score.map(pt_label));
@@ -540,7 +541,7 @@ pub fn to_markdown(thread: &RedditThread) -> String {
             out.push_str("\n\n");
         }
         if let Some(link) = &p.url {
-            out.push_str(&format!("[Link]({link})\n\n"));
+            let _ = write!(out, "[Link]({link})\n\n");
         }
         out.push_str("---\n\n");
     }
@@ -558,10 +559,10 @@ pub fn to_markdown(thread: &RedditThread) -> String {
 fn listing_markdown(feed: &Feed) -> String {
     let mut out = String::new();
     if let Some(title) = &feed.title {
-        out.push_str(&format!("# {title}\n\n"));
+        let _ = write!(out, "# {title}\n\n");
     }
     for e in &feed.entries {
-        out.push_str(&format!("## [{}]({})\n\n", e.title, e.link));
+        let _ = write!(out, "## [{}]({})\n\n", e.title, e.link);
         let mut line = vec![format!("**u/{}**", e.author)];
         line.extend(e.subreddit.as_ref().map(|s| format!("r/{s}")));
         line.extend(e.published.clone());
@@ -572,7 +573,7 @@ fn listing_markdown(feed: &Feed) -> String {
             out.push_str("\n\n");
         }
         if let Some(link) = external_link(e) {
-            out.push_str(&format!("[Link]({link})\n\n"));
+            let _ = write!(out, "[Link]({link})\n\n");
         }
     }
     collapse_blank_lines(out.trim_end())
@@ -588,7 +589,7 @@ fn render_comment(c: &RedditComment, out: &mut String, nest: usize) {
         format!("**u/{}**", c.author)
     }];
     line.extend(c.score.map(pt_label));
-    out.push_str(&format!("{q}{}\n", line.join(" · ")));
+    let _ = writeln!(out, "{q}{}", line.join(" · "));
     for l in c.body.lines() {
         if l.is_empty() {
             out.push_str(&blank);
@@ -692,21 +693,21 @@ fn render_node(el: ElementRef, out: &mut String, depth: usize) {
             let t: String = el.text().collect();
             let t = t.trim();
             if !t.is_empty() {
-                out.push_str(&format!("**{t}**"));
+                let _ = write!(out, "**{t}**");
             }
         }
         "em" | "i" => {
             let t: String = el.text().collect();
             let t = t.trim();
             if !t.is_empty() {
-                out.push_str(&format!("*{t}*"));
+                let _ = write!(out, "*{t}*");
             }
         }
         "del" | "s" | "strike" => {
             let t: String = el.text().collect();
             let t = t.trim();
             if !t.is_empty() {
-                out.push_str(&format!("~~{t}~~"));
+                let _ = write!(out, "~~{t}~~");
             }
         }
         "code" => {
@@ -736,7 +737,7 @@ fn render_node(el: ElementRef, out: &mut String, depth: usize) {
                         && !url.contains(char::is_whitespace)
                 });
             if let Some(url) = image {
-                out.push_str(&format!("![img]({url})\n\n"));
+                let _ = write!(out, "![img]({url})\n\n");
             } else {
                 render_children(el, out, depth);
             }
@@ -750,10 +751,10 @@ fn render_node(el: ElementRef, out: &mut String, depth: usize) {
                     if out.ends_with("](") && text == href {
                         out.push_str(text);
                     } else {
-                        out.push_str(&format!("[{text}]({href})"));
+                        let _ = write!(out, "[{text}]({href})");
                     }
                 } else if href.starts_with('/') {
-                    out.push_str(&format!("[{text}](https://www.reddit.com{href})"));
+                    let _ = write!(out, "[{text}](https://www.reddit.com{href})");
                 } else {
                     out.push_str(text);
                 }
@@ -833,7 +834,7 @@ fn render_list(list: ElementRef, ordered: bool, indent: usize, out: &mut String,
         } else {
             "- ".to_string()
         };
-        out.push_str(&format!("{pad}{marker}{}\n", inline.trim()));
+        let _ = writeln!(out, "{pad}{marker}{}", inline.trim());
 
         for child in li.children().filter_map(ElementRef::wrap) {
             match child.value().name() {

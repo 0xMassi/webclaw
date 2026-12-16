@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
+use super::github_common::{fetch_github_json, is_github_host, path_segments};
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -21,32 +22,13 @@ pub const INFO: ExtractorInfo = ExtractorInfo {
 };
 
 pub fn matches(url: &str) -> bool {
-    let host = url
-        .split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("");
-    if host != "github.com" && host != "www.github.com" {
+    if !is_github_host(url) {
         return false;
     }
     // Path must be exactly /{owner}/{repo} (or with trailing slash). Reject
     // sub-pages (issues, pulls, blob, etc.) so we don't claim URLs the
-    // future github_issue / github_pr extractors will handle.
-    let path = url
-        .split("://")
-        .nth(1)
-        .and_then(|s| s.split_once('/'))
-        .map(|(_, p)| p)
-        .unwrap_or("");
-    let stripped = path
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("")
-        .trim_end_matches('/');
-    let segs: Vec<&str> = stripped.split('/').filter(|s| !s.is_empty()).collect();
-    segs.len() == 2 && !RESERVED_OWNERS.contains(&segs[0])
+    // github_issue / github_pr extractors handle.
+    path_segments(url).is_some_and(|segs| segs.len() == 2 && !RESERVED_OWNERS.contains(&segs[0]))
 }
 
 /// GitHub uses some top-level paths for non-repo pages.
@@ -76,26 +58,13 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
     })?;
 
     let api_url = format!("https://api.github.com/repos/{owner}/{repo}");
-    let resp = client.fetch(&api_url).await?;
-    if resp.status == 404 {
-        return Err(FetchError::Build(format!(
-            "github_repo: repo '{owner}/{repo}' not found"
-        )));
-    }
-    if resp.status == 403 {
-        return Err(FetchError::Build(
-            "github_repo: rate limited (60/hour unauth). Set GITHUB_TOKEN for 5,000/hour.".into(),
-        ));
-    }
-    if resp.status != 200 {
-        return Err(FetchError::Build(format!(
-            "github api returned status {}",
-            resp.status
-        )));
-    }
-
-    let r: Repo = serde_json::from_str(&resp.html)
-        .map_err(|e| FetchError::BodyDecode(format!("github api parse: {e}")))?;
+    let r: Repo = fetch_github_json(
+        client,
+        "github_repo",
+        &api_url,
+        &format!("repo '{owner}/{repo}'"),
+    )
+    .await?;
 
     Ok(json!({
         "url":              url,

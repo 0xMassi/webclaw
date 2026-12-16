@@ -48,7 +48,7 @@ pub(crate) fn parse_og(html: &str) -> OgMeta {
     let mut map: HashMap<String, String> = HashMap::new();
     for c in og_regex().captures_iter(html) {
         if let (Some(name), Some(content)) = (c.get(1), c.get(2)) {
-            map.entry(name.as_str().to_string())
+            map.entry(name.as_str().to_ascii_lowercase())
                 .or_insert_with(|| content.as_str().to_string());
         }
     }
@@ -105,6 +105,7 @@ fn decode_entity(name: &str) -> Option<char> {
         "gt" => Some('>'),
         "apos" => Some('\''),
         "nbsp" => Some('\u{a0}'),
+        "hellip" => Some('…'),
         _ => {
             let num = name.strip_prefix('#')?;
             let code = match num.strip_prefix(['x', 'X']) {

@@ -2,6 +2,7 @@
 /// Strips noise (nav, ads, sidebars), scores remaining nodes by text density
 /// and structural signals, then converts the best candidate to markdown.
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::LazyLock as Lazy;
 
 use ego_tree::NodeId;
@@ -655,7 +656,7 @@ fn recover_footer_cta(
             }
 
             debug!(heading = h2_text.as_str(), "recovered footer CTA heading");
-            markdown.push_str(&format!("\n\n## {h2_text}\n\n"));
+            let _ = write!(markdown, "\n\n## {h2_text}\n\n");
         }
 
         for a in footer.select(&A_SELECTOR).take(MAX_FOOTER_LINKS) {
@@ -681,7 +682,7 @@ fn recover_footer_cta(
                     href = href.as_str(),
                     "recovered footer CTA link"
                 );
-                markdown.push_str(&format!("[{text}]({href})\n\n"));
+                let _ = write!(markdown, "[{text}]({href})\n\n");
                 links.push(Link {
                     text: text.clone(),
                     href: href.clone(),
@@ -729,7 +730,7 @@ fn recover_footer_sitemap(
         let mut sitemap = String::from("\n\n---\n\n");
         for (heading, cat_links) in &categories {
             let names: Vec<&str> = cat_links.iter().map(|(t, _)| t.as_str()).collect();
-            sitemap.push_str(&format!("**{heading}**: {}\n", names.join(", ")));
+            let _ = writeln!(sitemap, "**{heading}**: {}", names.join(", "));
 
             for (text, href) in cat_links {
                 links.push(Link {

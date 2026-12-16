@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
+use super::github_common::{fetch_github_json, is_github_host, path_segments};
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -19,17 +20,7 @@ pub const INFO: ExtractorInfo = ExtractorInfo {
 };
 
 pub fn matches(url: &str) -> bool {
-    let host = url
-        .split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("");
-    if host != "github.com" && host != "www.github.com" {
-        return false;
-    }
-    parse_release(url).is_some()
+    is_github_host(url) && parse_release(url).is_some()
 }
 
 pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchError> {
@@ -38,27 +29,13 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
     })?;
 
     let api_url = format!("https://api.github.com/repos/{owner}/{repo}/releases/tags/{tag}");
-    let resp = client.fetch(&api_url).await?;
-    if resp.status == 404 {
-        return Err(FetchError::Build(format!(
-            "github_release: release '{owner}/{repo}@{tag}' not found"
-        )));
-    }
-    if resp.status == 403 {
-        return Err(FetchError::Build(
-            "github_release: rate limited (60/hour unauth). Set GITHUB_TOKEN for 5,000/hour."
-                .into(),
-        ));
-    }
-    if resp.status != 200 {
-        return Err(FetchError::Build(format!(
-            "github api returned status {}",
-            resp.status
-        )));
-    }
-
-    let r: Release = serde_json::from_str(&resp.html)
-        .map_err(|e| FetchError::BodyDecode(format!("github release parse: {e}")))?;
+    let r: Release = fetch_github_json(
+        client,
+        "github_release",
+        &api_url,
+        &format!("release '{owner}/{repo}@{tag}'"),
+    )
+    .await?;
 
     let assets: Vec<Value> = r
         .assets
@@ -96,9 +73,7 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
 }
 
 fn parse_release(url: &str) -> Option<(String, String, String)> {
-    let path = url.split("://").nth(1)?.split_once('/').map(|(_, p)| p)?;
-    let stripped = path.split(['?', '#']).next()?.trim_end_matches('/');
-    let segs: Vec<&str> = stripped.split('/').filter(|s| !s.is_empty()).collect();
+    let segs = path_segments(url)?;
     // /{owner}/{repo}/releases/tag/{tag}
     if segs.len() < 5 {
         return None;

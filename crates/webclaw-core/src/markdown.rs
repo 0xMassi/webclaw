@@ -2,6 +2,7 @@
 /// Walks the DOM tree and emits clean markdown, resolving relative URLs
 /// against the provided base URL when available.
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::sync::LazyLock as Lazy;
 
 use ego_tree::NodeId;
@@ -47,16 +48,12 @@ pub fn convert(
     let md = {
         let _noise = noise::cache_scope();
         let mut buf = MdBuf::with_capacity(4096);
-        write_node_to_md(
-            element,
+        let mut ctx = MdCtx {
             base_url,
-            &mut assets,
-            0,
+            assets: &mut assets,
             exclude,
-            0,
-            false,
-            &mut buf,
-        );
+        };
+        write_node_to_md(element, &mut ctx, 0, 0, false, &mut buf);
         buf.into_string()
     };
     let (lines, _) = split_code(&md);
@@ -137,6 +134,13 @@ impl MdBuf {
 }
 
 /// Recursive descent through the DOM, emitting markdown for each node.
+/// Shared immutable + mutable conversion state threaded through recursive DOM walks.
+struct MdCtx<'a> {
+    base_url: Option<&'a Url>,
+    assets: &'a mut ConvertedAssets,
+    exclude: &'a HashSet<NodeId>,
+}
+
 fn node_to_md(
     element: ElementRef<'_>,
     base_url: Option<&Url>,
@@ -146,30 +150,30 @@ fn node_to_md(
     depth: usize,
 ) -> String {
     let mut buf = MdBuf::with_capacity(64);
-    write_node_to_md(
-        element, base_url, assets, list_depth, exclude, depth, false, &mut buf,
-    );
+    let mut ctx = MdCtx {
+        base_url,
+        assets,
+        exclude,
+    };
+    write_node_to_md(element, &mut ctx, list_depth, depth, false, &mut buf);
     buf.into_string()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn write_node_to_md(
     element: ElementRef<'_>,
-    base_url: Option<&Url>,
-    assets: &mut ConvertedAssets,
+    ctx: &mut MdCtx<'_>,
     list_depth: usize,
-    exclude: &HashSet<NodeId>,
     depth: usize,
     ancestors_checked: bool,
     out: &mut MdBuf,
 ) {
-    if crate::cancel::requested() || exclude.contains(&element.id()) {
+    if crate::cancel::requested() || ctx.exclude.contains(&element.id()) {
         return;
     }
 
     // Guard against deeply nested DOM trees (e.g., Express.co.uk live blogs).
     if depth > MAX_DOM_DEPTH {
-        out.push_str(&collect_text_excluding(element, exclude));
+        out.push_str(&collect_text_excluding(element, ctx.exclude));
         return;
     }
 
@@ -179,7 +183,7 @@ fn write_node_to_md(
         // Still collect images and links from noise elements — they're useful
         // metadata even though we don't include the noise text in markdown.
         // We strip noise text but preserve link/image references as metadata.
-        collect_assets_from_noise(element, base_url, assets);
+        collect_assets_from_noise(element, ctx.base_url, ctx.assets);
         return;
     }
 
@@ -195,7 +199,7 @@ fn write_node_to_md(
                 "h5" => "\n\n##### ",
                 _ => "\n\n###### ",
             };
-            let text = inline_text(element, base_url, assets, exclude, depth);
+            let text = inline_text(element, ctx.base_url, ctx.assets, ctx.exclude, depth);
             out.push_str(prefix);
             out.push_str(&text);
             out.push_str("\n\n");
@@ -203,7 +207,7 @@ fn write_node_to_md(
 
         // Paragraph
         "p" => {
-            let text = inline_text(element, base_url, assets, exclude, depth);
+            let text = inline_text(element, ctx.base_url, ctx.assets, ctx.exclude, depth);
             out.push_str("\n\n");
             out.push_str(&text);
             out.push_str("\n\n");
@@ -211,15 +215,15 @@ fn write_node_to_md(
 
         // Links
         "a" => {
-            let text = inline_text(element, base_url, assets, exclude, depth);
+            let text = inline_text(element, ctx.base_url, ctx.assets, ctx.exclude, depth);
             let href = element
                 .value()
                 .attr("href")
-                .map(|h| resolve_url(h, base_url))
+                .map(|h| resolve_url(h, ctx.base_url))
                 .unwrap_or_default();
 
             if !text.is_empty() && !href.is_empty() {
-                assets.links.push(Link {
+                ctx.assets.links.push(Link {
                     text: text.clone(),
                     href: href.clone(),
                 });
@@ -251,7 +255,7 @@ fn write_node_to_md(
             let src = if raw_src.starts_with("data:") || raw_src.starts_with("blob:") {
                 String::new()
             } else {
-                resolve_url(raw_src, base_url)
+                resolve_url(raw_src, ctx.base_url)
             };
 
             // Try srcset for better resolution image
@@ -261,14 +265,14 @@ fn write_node_to_md(
                     .value()
                     .attr("srcset")
                     .and_then(pick_best_srcset)
-                    .map(|s| resolve_url(&s, base_url))
+                    .map(|s| resolve_url(&s, ctx.base_url))
                     .unwrap_or_default()
             } else {
                 src
             };
 
             if !src.is_empty() {
-                assets.images.push(Image {
+                ctx.assets.images.push(Image {
                     alt: alt.clone(),
                     src: src.clone(),
                 });
@@ -284,11 +288,16 @@ fn write_node_to_md(
         // in <b>), treat as a container instead of inline bold.
         "strong" | "b" => {
             if cell_has_block_content(element) {
-                write_children_to_md(
-                    element, base_url, assets, list_depth, exclude, depth, true, out,
-                );
+                write_children_to_md(element, ctx, list_depth, depth, true, out);
             } else {
-                let inner = inline_text_checked(element, base_url, assets, exclude, depth, true);
+                let inner = inline_text_checked(
+                    element,
+                    ctx.base_url,
+                    ctx.assets,
+                    ctx.exclude,
+                    depth,
+                    true,
+                );
                 if inner.trim().is_empty() {
                     out.push_str(&inner);
                 } else {
@@ -300,11 +309,16 @@ fn write_node_to_md(
         // Italic — same block-content check as bold.
         "em" | "i" => {
             if cell_has_block_content(element) {
-                write_children_to_md(
-                    element, base_url, assets, list_depth, exclude, depth, true, out,
-                );
+                write_children_to_md(element, ctx, list_depth, depth, true, out);
             } else {
-                let inner = inline_text_checked(element, base_url, assets, exclude, depth, true);
+                let inner = inline_text_checked(
+                    element,
+                    ctx.base_url,
+                    ctx.assets,
+                    ctx.exclude,
+                    depth,
+                    true,
+                );
                 if inner.trim().is_empty() {
                     out.push_str(&inner);
                 } else {
@@ -349,7 +363,7 @@ fn write_node_to_md(
             };
 
             let code = code.trim_matches('\n').to_string();
-            assets.code_blocks.push(CodeBlock {
+            ctx.assets.code_blocks.push(CodeBlock {
                 language: lang.clone(),
                 code: code.clone(),
             });
@@ -364,7 +378,14 @@ fn write_node_to_md(
 
         // Blockquote
         "blockquote" => {
-            let inner = children_to_md(element, base_url, assets, list_depth, exclude, depth);
+            let inner = children_to_md(
+                element,
+                ctx.base_url,
+                ctx.assets,
+                list_depth,
+                ctx.exclude,
+                depth,
+            );
             out.push_str("\n\n");
             for (i, line) in inner.trim().lines().enumerate() {
                 if i > 0 {
@@ -378,7 +399,15 @@ fn write_node_to_md(
 
         // Unordered list
         "ul" => {
-            let items = list_items(element, base_url, assets, list_depth, false, exclude, depth);
+            let items = list_items(
+                element,
+                ctx.base_url,
+                ctx.assets,
+                list_depth,
+                false,
+                ctx.exclude,
+                depth,
+            );
             out.push_str("\n\n");
             out.push_str(&items);
             out.push_str("\n\n");
@@ -386,7 +415,15 @@ fn write_node_to_md(
 
         // Ordered list
         "ol" => {
-            let items = list_items(element, base_url, assets, list_depth, true, exclude, depth);
+            let items = list_items(
+                element,
+                ctx.base_url,
+                ctx.assets,
+                list_depth,
+                true,
+                ctx.exclude,
+                depth,
+            );
             out.push_str("\n\n");
             out.push_str(&items);
             out.push_str("\n\n");
@@ -394,7 +431,7 @@ fn write_node_to_md(
 
         // List item — handled by ul/ol parent, but if encountered standalone:
         "li" => {
-            let text = inline_text(element, base_url, assets, exclude, depth);
+            let text = inline_text(element, ctx.base_url, ctx.assets, ctx.exclude, depth);
             out.push_str("- ");
             out.push_str(&text);
             out.push('\n');
@@ -408,16 +445,14 @@ fn write_node_to_md(
 
         // Table
         "table" => {
-            let tbl = table_to_md(element, base_url, assets, exclude, depth);
+            let tbl = table_to_md(element, ctx.base_url, ctx.assets, ctx.exclude, depth);
             out.push_str("\n\n");
             out.push_str(&tbl);
             out.push_str("\n\n");
         }
 
         // Divs and other containers — just recurse into the same buffer
-        _ => write_children_to_md(
-            element, base_url, assets, list_depth, exclude, depth, true, out,
-        ),
+        _ => write_children_to_md(element, ctx, list_depth, depth, true, out),
     }
 }
 
@@ -431,19 +466,19 @@ fn children_to_md(
     depth: usize,
 ) -> String {
     let mut buf = MdBuf::with_capacity(64);
-    write_children_to_md(
-        element, base_url, assets, list_depth, exclude, depth, false, &mut buf,
-    );
+    let mut ctx = MdCtx {
+        base_url,
+        assets,
+        exclude,
+    };
+    write_children_to_md(element, &mut ctx, list_depth, depth, false, &mut buf);
     buf.into_string()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn write_children_to_md(
     element: ElementRef<'_>,
-    base_url: Option<&Url>,
-    assets: &mut ConvertedAssets,
+    ctx: &mut MdCtx<'_>,
     list_depth: usize,
-    exclude: &HashSet<NodeId>,
     depth: usize,
     ancestors_checked: bool,
     out: &mut MdBuf,
@@ -456,16 +491,7 @@ fn write_children_to_md(
             Node::Element(_) => {
                 if let Some(child_el) = ElementRef::wrap(child) {
                     out.mark_sibling_boundary();
-                    write_node_to_md(
-                        child_el,
-                        base_url,
-                        assets,
-                        list_depth,
-                        exclude,
-                        depth + 1,
-                        ancestors_checked,
-                        out,
-                    );
+                    write_node_to_md(child_el, ctx, list_depth, depth + 1, ancestors_checked, out);
                 }
             }
             Node::Text(text) if !text.is_empty() => {
@@ -501,6 +527,11 @@ fn inline_text_checked(
     if crate::cancel::requested() {
         return String::new();
     }
+    let mut ctx = MdCtx {
+        base_url,
+        assets,
+        exclude,
+    };
     for child in element.children() {
         match child.value() {
             Node::Element(_) => {
@@ -508,10 +539,8 @@ fn inline_text_checked(
                     raw.mark_sibling_boundary();
                     write_node_to_md(
                         child_el,
-                        base_url,
-                        assets,
+                        &mut ctx,
                         0,
-                        exclude,
                         depth + 1,
                         ancestors_checked,
                         &mut raw,
@@ -760,7 +789,7 @@ fn list_items(
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ");
-                out.push_str(&format!("{indent}{bullet} {text}\n"));
+                let _ = writeln!(out, "{indent}{bullet} {text}");
 
                 if !nested_lists.is_empty() {
                     out.push_str(&nested_lists);

@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
+use super::github_common::{fetch_github_json, is_github_host, path_segments};
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -21,17 +22,7 @@ pub const INFO: ExtractorInfo = ExtractorInfo {
 };
 
 pub fn matches(url: &str) -> bool {
-    let host = url
-        .split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("");
-    if host != "github.com" && host != "www.github.com" {
-        return false;
-    }
-    parse_issue(url).is_some()
+    is_github_host(url) && parse_issue(url).is_some()
 }
 
 pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchError> {
@@ -40,26 +31,13 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
     })?;
 
     let api_url = format!("https://api.github.com/repos/{owner}/{repo}/issues/{number}");
-    let resp = client.fetch(&api_url).await?;
-    if resp.status == 404 {
-        return Err(FetchError::Build(format!(
-            "github_issue: issue '{owner}/{repo}#{number}' not found"
-        )));
-    }
-    if resp.status == 403 {
-        return Err(FetchError::Build(
-            "github_issue: rate limited (60/hour unauth). Set GITHUB_TOKEN for 5,000/hour.".into(),
-        ));
-    }
-    if resp.status != 200 {
-        return Err(FetchError::Build(format!(
-            "github api returned status {}",
-            resp.status
-        )));
-    }
-
-    let issue: Issue = serde_json::from_str(&resp.html)
-        .map_err(|e| FetchError::BodyDecode(format!("github issue parse: {e}")))?;
+    let issue: Issue = fetch_github_json(
+        client,
+        "github_issue",
+        &api_url,
+        &format!("issue '{owner}/{repo}#{number}'"),
+    )
+    .await?;
 
     // The same endpoint returns PRs too; reject if we got one so the caller
     // uses /v1/scrape/github_pr instead of getting a half-shaped payload.
@@ -92,9 +70,7 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
 }
 
 fn parse_issue(url: &str) -> Option<(String, String, u64)> {
-    let path = url.split("://").nth(1)?.split_once('/').map(|(_, p)| p)?;
-    let stripped = path.split(['?', '#']).next()?.trim_end_matches('/');
-    let segs: Vec<&str> = stripped.split('/').filter(|s| !s.is_empty()).collect();
+    let segs = path_segments(url)?;
     if segs.len() < 4 || segs[2] != "issues" {
         return None;
     }

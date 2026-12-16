@@ -77,7 +77,7 @@ Three binaries: `webclaw` (CLI), `webclaw-mcp` (MCP server), `webclaw-server` (R
 
 ### MCP Server (`webclaw-mcp`)
 - Model Context Protocol server over stdio, or streamable HTTP with `--http [ADDR]` (bearer token in `WEBCLAW_MCP_TOKEN`, required unless `--no-auth`)
-- 16 tools: scrape, select, screenshot, crawl, map, batch, extract, summarize, diff, brand, research, research_status, search, list_extractors, vertical_scrape, usage. `screenshot` and rendering need a build with `--features browser`. `search` is local-first via the caller's `SERPER_API_KEY` (falls back to the hosted API when unset); `research` and `usage` (the account's credit balance, `GET /v1/usage`) are hosted-only (require `WEBCLAW_API_KEY`). The rest run locally.
+- 16 tools: scrape, select, screenshot, crawl, map, batch, extract, summarize, diff, brand, research, research_status, search, list_extractors, vertical_scrape, usage. `screenshot` and rendering need a build with `--features browser`. `search` is local-first via the caller's `SERPER_API_KEY` (falls back to the hosted API when unset); `research`, `research_status` and `usage` (the account's credit balance, `GET /v1/usage`) are hosted-only (require `WEBCLAW_API_KEY`). The rest run locally.
 - Works with Claude Desktop, Claude Code, and any MCP client
 - Uses `rmcp` crate (official Rust MCP SDK)
 

@@ -1404,6 +1404,19 @@ mod tests {
     }
 
     #[test]
+    fn plain_text_drops_link_targets_with_brackets_or_parentheses() {
+        assert_eq!(
+            strip_markdown(
+                "Text[[1]](#cite_note-1) and [Mars](https://x.org/wiki/Mars_(planet)) end ![a](b_(c).png) [x] (y) [[z"
+            ),
+            "Text[1] and Mars end a [x] (y) [[z"
+        );
+        assert_eq!(strip_markdown("[![logo](l.png)](/)"), "logo");
+        let (md, plain, _) = convert_html(r#"<p><a href="/x">one<br>two</a></p>"#, None);
+        assert!(!plain.contains("](/x)"), "{md:?} -> {plain:?}");
+    }
+
+    #[test]
     fn strips_table_syntax_from_plain_text() {
         let html = r##"
         <table>

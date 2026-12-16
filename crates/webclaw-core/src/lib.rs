@@ -823,6 +823,29 @@ mod tests {
     }
 
     #[test]
+    fn include_selector_keeps_a_selected_landmark() {
+        let html = r#"<html><body>
+            <main><p>Main body text that is long enough to count as content.</p></main>
+            <aside><h3>Sidebar note</h3><p>Aside text the reader asked for.</p>
+                <nav><a href="/x">Inner nav</a></nav></aside>
+            <div class="sidebar"><p>Classed sidebar text.</p></div>
+        </body></html>"#;
+        let options = ExtractionOptions {
+            include_selectors: vec!["aside".into(), ".sidebar p".into()],
+            ..Default::default()
+        };
+        let md = extract_with_options(html, None, &options)
+            .unwrap()
+            .content
+            .markdown;
+        assert!(md.contains("Sidebar note"), "{md}");
+        assert!(md.contains("Aside text the reader asked for."), "{md}");
+        assert!(md.contains("Classed sidebar text."), "{md}");
+        assert!(!md.contains("Inner nav"), "{md}");
+        assert!(!md.contains("Main body text"), "{md}");
+    }
+
+    #[test]
     fn test_include_raw_html() {
         let html = r#"<html><body>
             <article><h1>Title</h1><p>Content here.</p></article>

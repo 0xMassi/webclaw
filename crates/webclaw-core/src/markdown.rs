@@ -38,6 +38,15 @@ pub fn convert(
     base_url: Option<&Url>,
     exclude: &HashSet<NodeId>,
 ) -> (String, String, ConvertedAssets) {
+    convert_tree(element, base_url, exclude, false)
+}
+
+pub(crate) fn convert_tree(
+    element: ElementRef<'_>,
+    base_url: Option<&Url>,
+    exclude: &HashSet<NodeId>,
+    keep_root: bool,
+) -> (String, String, ConvertedAssets) {
     let mut assets = ConvertedAssets {
         links: Vec::new(),
         images: Vec::new(),
@@ -46,6 +55,9 @@ pub fn convert(
 
     let md = {
         let _noise = noise::cache_scope();
+        if keep_root {
+            noise::keep(element);
+        }
         let mut buf = MdBuf::with_capacity(4096);
         write_node_to_md(
             element,
@@ -54,7 +66,7 @@ pub fn convert(
             0,
             exclude,
             0,
-            false,
+            keep_root,
             &mut buf,
         );
         buf.into_string()

@@ -199,7 +199,7 @@ async fn fetch_sitemap_xml(
         debug!(url, "sitemap budget spent, skipping");
         return None;
     }
-    let body = match client.fetch_raw(url).await {
+    let body = match client.fetch_raw_with_retries(url).await {
         Ok((200, body)) => body,
         Ok((status, _)) => {
             debug!(url, status, "sitemap not found");

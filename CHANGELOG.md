@@ -5,6 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+- **A proxy pool now retries through a different proxy.** With `--proxy-file` (or any `proxy_pool`), a fetch that fails on a network error, a 403, a 408 or 429, or a 500/502-504/520-524/530 is retried straight away through up to two other proxies from the pool before webclaw gives up. A single exit still retries once after a pause and keeps a 403, which the same address would only get again. Sitemap downloads, which had no retry, now follow the same rule; `FetchClient::fetch_raw` itself stays a single attempt for callers that run their own fallback. The classification is public as `webclaw_fetch::Failure`, so other callers can apply the same rule.
+
 ## [0.7.10] - 2026-12-16
 
 Security release. It also carries the hardening tagged as v0.7.9, which was never published.

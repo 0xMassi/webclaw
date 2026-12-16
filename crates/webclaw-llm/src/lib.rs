@@ -1,8 +1,13 @@
-/// webclaw-llm: LLM integration with local-first hybrid architecture.
-///
-/// Provider chain tries Ollama (local) first, falls back to OpenAI, then Gemini, then Anthropic.
-/// Provides schema-based extraction, prompt extraction, and summarization
-/// on top of webclaw-core's content pipeline.
+//! webclaw-llm: LLM integration with local-first hybrid architecture.
+//!
+//! Provider chain tries Ollama (local) first, falls back to OpenAI, then Gemini, then Anthropic.
+//! Provides schema-based extraction, prompt extraction, and summarization
+//! on top of webclaw-core's content pipeline.
+#![cfg_attr(
+    not(test),
+    deny(clippy::exit, clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
+
 pub mod chain;
 pub mod clean;
 pub mod error;

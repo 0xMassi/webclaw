@@ -31,46 +31,63 @@ Three binaries: `webclaw` (CLI), `webclaw-mcp` (MCP server), `webclaw-server` (R
 - `extractor.rs` — Readability-style scoring: text density, semantic tags, link density penalty
 - `noise.rs` — Shared noise filter: tags, ARIA roles, class/ID patterns. Tailwind-safe.
 - `data_island.rs` — JSON data island extraction for React SPAs, Next.js, Contentful CMS
-- `structured_data.rs` — JSON-LD, Next.js `__NEXT_DATA__`, and SvelteKit data-island extraction
+- `structured_data.rs` — JSON-LD, Next.js `__NEXT_DATA__`, SvelteKit, product meta, and Magento gallery extraction
 - `js_eval.rs` — QuickJS sandbox (rquickjs) that runs inline `<script>` tags to recover JS-assigned blobs (`window.__PRELOADED_STATE__`, Next.js `self.__next_f`) the static path can't see. Behind the default `quickjs` feature, gated `cfg(not(target_arch = "wasm32"))` — rquickjs links a C lib and won't build for wasm. Never ungate it (see Hard Rules). Runtime-gated for speed: the VM is skipped entirely when the page has no JS-candidate markers (`has_js_candidate_data`), and it reuses the already-parsed document instead of re-parsing.
 - `endpoints.rs` — API surface discovery: REST paths, GraphQL, and WebSocket endpoints mined from inline scripts + JS bundle text (regex over string literals, DoS-bounded). Pure: caller passes raw text.
 - `markdown.rs` — HTML to markdown with URL resolution, asset collection
 - `llm/` — directory module (`mod` + `body`/`cleanup`/`images`/`links`/`metadata`): 9-step LLM optimization pipeline (image strip, emphasis strip, link dedup, stat merge, whitespace collapse)
 - `domain.rs` — Domain detection from URL patterns + DOM heuristics
 - `metadata.rs` — OG, Twitter Card, standard meta tag extraction
-- `types.rs` — Core data structures (ExtractionResult, Metadata, Content, plus ExtractionOptions for include/exclude CSS selectors — applied in `extractor.rs`; there is no `filter.rs`)
+- `types.rs` — Core data structures (`ExtractionResult`, `Metadata`, `Content`, plus `ExtractionOptions` with builder methods for include/exclude CSS selectors — applied in `extractor.rs`; there is no `filter.rs`)
+- `cancel.rs` — Cooperative `CancelToken` for aborting slow HTML parses/extractions early
+- `chunk.rs` — Token-budgeted markdown chunking with overlap (`chunk`)
+- `citations.rs` — Footnote-style link citation conversion (`to_citations`, `to_citations_after`)
 - `diff.rs` — Content change tracking engine (snapshot diffing)
-- `select.rs` — CSS selector API (`select` / `select_records`): `::text` (default), `::attr(NAME)`, `::html`; `href`/`src` come back absolute. Backs CLI `--select`/`--field` and the MCP `select` tool.
-- `focus.rs` — question-focused extraction (`focus` / `focus_extraction`): BM25 over markdown blocks with heading context. Backs CLI `--query` and the MCP `query` option. Kept outside `ExtractionOptions` because the hosted server builds that struct field by field.
-- `quality.rs` — conservative empty-page and error-screen checks, plus `visible_word_count` used by the render settle wait.
+- `select.rs` / `xpath.rs` — CSS selector (`select` / `select_records`) and XPath (`select_xpath` / `select_xpath_records`) APIs; `href`/`src` come back absolute. Back CLI `--select`/`--xpath`/`--field` and the MCP `select` tool.
+- `find.rs` — Text/regex search (`find_text`) and structural sibling discovery (`find_similar`)
+- `tables.rs` — Structured HTML table extraction (`tables`)
+- `focus.rs` — Question-focused extraction (`focus` / `focus_extraction`): BM25 over markdown blocks with heading context. Backs CLI `--query` and the MCP `query` option. Kept outside `ExtractionOptions` because the hosted server constructs that struct field by field.
+- `quality.rs` — Conservative empty-page, consent-wall, and error-screen checks (`allows_empty_content` / `allows_empty_content_doc`), plus `visible_word_count` used by the render settle wait.
 - `brand.rs` — Brand identity extraction from DOM structure and CSS
 - `reddit.rs` — Reddit over its public Atom feeds: a thread feed becomes `{url, post, comments}` + markdown, a listing or search feed becomes markdown. Feeds carry no scores or comment nesting, so comments are flat; `apply_comment_scores` fills comment scores from the server-rendered comment tree (`/svc/shreddit/comments/r/<sub>/t3_<id>`, first page only), which the `reddit` vertical fetches after the feed. The post score stays null. Recorded feeds (usernames anonymised) under `testdata/reddit-feed/` are `exclude`d from the published crate (Cargo.toml).
 - `youtube.rs` — `ytInitialPlayerResponse` parser, structured markdown for `youtube.com/watch` URLs (title, channel, views, published, duration, description). Produces the legacy markdown shape — for transcripts and a structured `YoutubeData` block see the production server's `youtube_transcript.rs` short-circuit (yt-dlp via proxy pool).
 
 ### Fetch Modules (`webclaw-fetch`)
-- `client.rs` — `FetchClient` with wreq BoringSSL TLS impersonation; also implements batch (`BatchResult`/`BatchExtractResult` — there is no `batch.rs`). Implements the public `Fetcher` trait so callers (incl. server adapters) can swap implementations.
+- `client.rs` — `FetchClient` with wreq BoringSSL TLS impersonation; offloads CPU extraction via `spawn_blocking` inside `extract_page`; also implements batch (`BatchResult`/`BatchExtractResult` — there is no `batch.rs`). Implements the public `Fetcher` trait so callers (incl. server adapters) can swap implementations.
 - `fetcher.rs` — the public `Fetcher` trait (`Send + Sync`). Vertical extractors take `&dyn Fetcher`, not `&FetchClient`. `post_json` is for POST-only JSON APIs (the YouTube player API); its default refuses, so an implementer that does not forward it makes those extractors fall back.
 - `browser.rs` — `BrowserProfile`/`BrowserVariant` enums only (Chrome, ChromeMacos, Firefox, Safari, SafariIos26, Edge, plus Chrome149, ChromeMacos149, Edge149, Firefox151, Safari26). Fingerprints live in `tls.rs`.
 - `tls.rs` — the real fingerprint builder: per-variant wreq `Emulation` (cipher/sigalg/curve lists, TLS extension order, HTTP/2 SETTINGS, header wire-order). Browser versions are set HERE. The default profiles (Chrome 145, Firefox 135, Edge 145, Safari 18.3.1, Safari iOS 26) stay byte-for-byte as they are because sites that work today depend on them; the current-browser profiles live under new names: Chrome149/ChromeMacos149/Edge149 (Chrome's hello with the TCP ALPN `h2,http/1.1` and client hints from `chrome_client_hints`), Firefox151 and Safari26 (TLS + HTTP/2 from `wreq_util::Profile::{Firefox151, Safari26_4}`). Chrome 150+ cannot be claimed: it sends ML-DSA sigalgs and trust_anchors, which the pinned stack can't. SafariIos26 composes on top of `wreq_util::Profile::SafariIos26`. SSRF-safe redirect policy lives here too.
-- `extractors/` — ~30 vertical site extractors (Amazon, eBay, GitHub, Instagram, LinkedIn, Reddit, YouTube, npm, PyPI, HuggingFace, Etsy, Shopify, WooCommerce, Trustpilot, arXiv, Hacker News, StackOverflow, Chronopost, ...); `extractors/mod.rs` is the dispatch table. Note `dispatch_by_url` (auto-detect) deliberately excludes the permissive e-commerce/substack matchers — only add an extractor there when its `matches()` is strict enough that it cannot steal a generic URL. All reach the network through `&dyn Fetcher`. Shared helpers (not verticals themselves): `extractors/og.rs` (single-pass Open Graph `og:*` parser, `raw()` vs `unescaped()`), `extractors/github_common.rs` (shared GitHub API fetch + status handling), `extractors/jsonld_product.rs` / `ecommerce_product.rs` (shared JSON-LD product walker reused by the e-commerce verticals).
+- `extractors/` — ~29 vertical site extractors (Amazon, eBay, GitHub, Instagram, LinkedIn, Reddit, YouTube, npm, PyPI, HuggingFace, Etsy, Shopify, WooCommerce, Trustpilot, arXiv, Hacker News, StackOverflow, Chronopost, ...). `extractors/mod.rs` defines the single-source `define_verticals!` registry (generating `list`, `dispatch_by_url`, and `dispatch_by_name`). Only add an extractor to `auto_dispatch` when its `matches()` is strict enough that it cannot steal a generic URL. All reach the network through `&dyn Fetcher`. Shared helpers (not verticals themselves): `extractors/common.rs` (`host_of`, `html_decode`, `collapse_whitespace`, `strip_schema_prefix`), `extractors/og.rs` (single-pass Open Graph `og:*` parser, `raw()` vs `unescaped()`), and `extractors/jsonld_product.rs` (shared JSON-LD Schema.org product/article walkers reused by Amazon, eBay, Etsy, generic e-commerce, and Substack).
 - `reddit.rs` / `linkedin.rs` — top-level fetch-side verticals (distinct from `extractors/` and from `webclaw-core`'s parsers): `reddit.rs` maps every Reddit URL to its www.reddit.com `.rss` feed (HTML, `*.json` and old.reddit.com are blocked or login-walled for logged-out clients; threads ask for `?limit=500` comments) so `webclaw-core::reddit` can parse it; `linkedin.rs` reconstructs post + comments from the SPA's HTML-escaped JSON in `<code>` tags (the `included` typed-entity array).
+- `stylesheets.rs` — SSRF-safe, bounded-concurrency external CSS enrichment (`enrich_html_with_stylesheets`) reused by CLI, MCP, and REST server brand extraction.
 - `progress.rs` — wraps a slow fetch future in `tokio::select!` against an interval, emitting a periodic `# webclaw: still fetching <URL> (Ns)` line to STDERR.
 - `crawler.rs` — same-origin crawler: worker pool with per-host delay, robots.txt (`respect_robots`), include/exclude patterns, and a `checkpoint` file so a killed crawl resumes
 - `robots.rs` — robots.txt rules per RFC 9309
-- `render.rs` — local JavaScript rendering and screenshots in Chrome over CDP (`chromey`), behind the off-by-default `browser` cargo feature. `RenderPool` shares one browser per process, renders pages that need it (per-host memory after three renders), and blocks private and loopback addresses for every page request.
+- `render.rs` + `render/` (`network.rs`, `export.rs`, `profile.rs`, `solve.rs`, `ssrf.rs`) — local JavaScript rendering, network capture, challenge solving, and screenshot/PDF/MHTML export in Chrome over CDP (`chromey`), behind the off-by-default `browser` cargo feature. `RenderPool` shares one browser per process, renders pages that need it (per-host memory after three renders), and blocks private and loopback addresses for every page request.
+- `actions.rs` / `block.rs` — scripted page actions and resource-type blocking for browser rendering.
+- `cache.rs` / `warc.rs` / `xml.rs` — disk response cache, WARC 1.1 archive recording, and XML helpers.
 - `transfer.rs` — optional observation of decoded response bytes (not wire metering)
 - `sitemap.rs` — Sitemap discovery and parsing (sitemap.xml, robots.txt; gzip `.xml.gz` supported via `decode_sitemap_body`, sitemap-index recursion)
 - `map.rs` — layered URL discovery (`discover_urls` / `MapOptions`): sitemaps first, then a bounded same-origin crawl fallback when the sitemap is thin, harvesting links from fetched pages + the unfetched frontier (deduped against the sitemap set)
-- `search.rs` — web search via Serper.dev with the caller's own key (`search` / `SearchOptions` / `SearchResult`; pure `parse_serper_organic`). Plain wreq client (JSON API, no fingerprinting); optional bounded concurrent fetch+extract of result pages. Powers the CLI `search` subcommand, the MCP `search` tool, and the OSS server `POST /v1/search`.
+- `search.rs` — web search via Serper.dev with the caller's own key (`search` / `SearchOptions` / `SearchResult`; pure `parse_serper_organic`). Plain wreq client (JSON API, no fingerprinting) with capped body reads; optional bounded concurrent fetch+extract of result pages. Powers the CLI `search` subcommand, the MCP `search` tool, and the OSS server `POST /v1/search`.
 - `proxy.rs` — Proxy pool with per-request rotation
 - `document.rs` — Document parsing: DOCX, XLSX, CSV auto-detection and extraction
-- `cloud.rs` — `CloudClient` for hosted antibot escalation, exposed via `Fetcher::cloud()`
+- `cloud.rs` — `CloudClient` for hosted antibot escalation (capped response reads, `From<CloudError> for FetchError`), exposed via `Fetcher::cloud()`
 - `locale.rs` — Accept-Language by TLD (`accept_language_for_tld` / `_for_url`)
-- `url_security.rs` — SSRF guards + SSRF-safe redirect policy. `is_blocked_ip` is the one range check (URL validation, the wreq DNS resolver in `tls.rs`, and `render.rs` all call it); `WEBCLAW_ALLOW_CIDRS` lifts it for listed ranges, never for loopback/unspecified/link-local/multicast/broadcast or the metadata addresses
+- `url_security.rs` — SSRF guards + SSRF-safe redirect policy. `is_blocked_ip` is the one range check (URL validation, the wreq DNS resolver in `tls.rs`, and `render/ssrf.rs` all call it); `WEBCLAW_ALLOW_CIDRS` lifts it for listed ranges, never for loopback/unspecified/link-local/multicast/broadcast or the metadata addresses
 
 ### LLM Modules (`webclaw-llm`)
-- Provider chain (`chain.rs`): Ollama (local-first, always added; availability checked at call time) -> OpenAI -> Gemini -> Anthropic -> Atlas Cloud. Gemini sits ahead of Anthropic so Google Cloud credits are preferred; Anthropic is the last-resort fallback. Atlas Cloud is opt-in and added last — only when `ATLASCLOUD_API_KEY` is set — so it never preempts an already-configured provider (`ATLASCLOUD_MODEL` / `ATLASCLOUD_BASE_URL` override its model/endpoint). Each provider lives in `providers/` (`ollama.rs`, `openai.rs`, `gemini.rs`, `anthropic.rs`, `atlascloud.rs`).
+- Provider chain (`chain.rs`): Ollama (local-first, always added; availability checked at call time) -> OpenAI -> Gemini -> Anthropic -> Atlas Cloud / OrcaRouter. Gemini sits ahead of Anthropic so Google Cloud credits are preferred; Anthropic is the last-resort fallback. Atlas Cloud is opt-in and added last — only when `ATLASCLOUD_API_KEY` is set — so it never preempts an already-configured provider (`ATLASCLOUD_MODEL` / `ATLASCLOUD_BASE_URL` override its model/endpoint). Each provider lives in `providers/` (`ollama.rs`, `openai.rs`, `gemini.rs`, `anthropic.rs`, `atlascloud.rs`, `orcarouter.rs`) and shares a single `reqwest::Client` pool (`providers::shared_http_client`).
 - JSON schema extraction, prompt-based extraction, summarization
+
+### CLI Modules (`webclaw-cli`)
+- `main.rs` — entry point and command dispatch; zero direct `reqwest` or `regex` dependencies (all target-site HTTP goes through `webclaw-fetch::FetchClient`)
+- `args.rs` — `Cli`, `Commands`, and value enums (`OutputFormat`, `RenderMode`, `Browser`, `PaperArg`, `PdfModeArg`)
+- `output.rs` — output formatting, YAML frontmatter, chunking, citations, empty-page diagnostics, and safe file output
+- `warc_io.rs` — WARC archive I/O, cache directory resolution, and cookie file parsing
+- `watch.rs` — `--watch` change polling, shell trigger execution, and SSRF-safe webhook delivery via `FetchClient`
+- `llm_cmd.rs` — `--summarize`, `--extract-prompt`, `--extract-json`, and `--research` flows
+- `bench.rs` — `webclaw bench` token/bytes/latency comparison harness
 
 ### PDF Modules (`webclaw-pdf`)
 - PDF text extraction via pdf-extract crate
@@ -107,6 +124,7 @@ Three binaries: `webclaw` (CLI), `webclaw-mcp` (MCP server), `webclaw-server` (R
 - **No build flags in `.cargo/config.toml`** (it is comments-only) — don't add any locally. BUT CI (`.github/workflows/ci.yml`) DOES export `RUSTFLAGS: "--cfg reqwest_unstable"` for the wreq path; don't remove it from CI.
 - **webclaw-llm uses plain reqwest**. LLM APIs don't need TLS fingerprinting, so no wreq dep. `webclaw-fetch` also carries a reqwest dep, but only for `cloud.rs` (`CloudClient` → api.webclaw.io) — every *target-site* fetch must go through the wreq `FetchClient`. Don't reach for reqwest in the fetch path.
 - **Vertical extractors take `&dyn Fetcher`**, not `&FetchClient`. This lets other deployments, such as the hosted service, plug in their own `Fetcher` on top of the same wreq client.
+- **Deterministic workspace lints**: `[workspace.lints.clippy]` denies `await_holding_lock`, `dbg_macro`, `todo`, and `unimplemented` across every crate. Library crates (`webclaw-core`, `webclaw-fetch`, `webclaw-llm`, `webclaw-pdf`) additionally deny `clippy::exit` and `clippy::panic` in non-test code (`webclaw-llm` and `webclaw-pdf` also deny `unwrap_used` and `expect_used`).
 - **qwen3 thinking tags** (`<think>`) are stripped at both provider and consumer levels.
 
 ## Build & Test
@@ -123,11 +141,7 @@ cargo test -p webclaw-core -- --exact <module>::tests::<fn_name>   # exactly one
 cargo test -p webclaw-fetch --lib -- --nocapture   # unit tests only, print stdout
 ```
 
-`crates/webclaw-fetch/tests/bench_1k.rs::bench_1k_sites` fetches every URL in
-the tracked `targets_1000.txt`. It's the only integration test in the
-workspace; everything else is inline unit tests. It is `#[ignore]`d, so
-`cargo test --workspace` skips it — it asserts nothing and its result depends
-on the network, so it is a measurement rather than a test. Run it deliberately:
+Integration tests live under `crates/*/tests/` (`webclaw-core/tests/content_contract.rs`, `webclaw-cli/tests/{block,browser_profile,chunk,raw_html}.rs`, `webclaw-fetch/tests/`). `crates/webclaw-fetch/tests/bench_1k.rs::bench_1k_sites` fetches every URL in the tracked `targets_1000.txt` and is `#[ignore]`d, so `cargo test --workspace` skips it — it asserts nothing and its result depends on the network, so it is a measurement rather than a test. Run it deliberately:
 `cargo test -p webclaw-fetch --test bench_1k --release -- --ignored --nocapture`
 (honors `TARGETS_FILE` and the proxy env vars). Note the `--ignored`; without
 it the benchmark is skipped.

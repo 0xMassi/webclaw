@@ -24,7 +24,7 @@ static STYLESHEET_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid stylesheet link regex")
 });
 
-/// Extract up to [`MAX_STYLESHEETS`] resolved external stylesheet URLs from HTML.
+/// Extract up to `MAX_STYLESHEETS` (10) resolved external stylesheet URLs from HTML.
 pub fn extract_stylesheet_urls(html: &str, base_url: &str) -> Vec<String> {
     let Ok(base) = Url::parse(base_url) else {
         return Vec::new();

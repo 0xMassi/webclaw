@@ -6,7 +6,7 @@
 //! - `extract(client, url)` to fetch + parse into a typed JSON `Value`
 //! - `INFO` static for the catalog (`/v1/extractors`)
 //!
-//! Every vertical is registered ONCE in [`define_verticals!`] below, generating
+//! Every vertical is registered ONCE in `define_verticals!` below, generating
 //! [`list`], [`dispatch_by_url`], and [`dispatch_by_name`] from a single source
 //! of truth so adding a vertical cannot forget a dispatch table.
 //!

@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::exit, clippy::panic))]
+
 pub mod brand;
 pub mod cancel;
 pub mod chunk;

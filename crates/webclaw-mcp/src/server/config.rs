@@ -163,6 +163,7 @@ pub(super) async fn validate_url(url: &str) -> Result<(), String> {
 /// Timeout for local fetch calls (prevents hanging on tarpitting servers).
 pub(crate) const LOCAL_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const MAX_CRAWL_QUERY_CHARS: usize = 1000;
+pub(super) const CLOUD_NOTICE: &str = "Fetched through the webclaw cloud API, which spends credits of the WEBCLAW_API_KEY account. The usage tool shows the balance.";
 pub(super) const INDEX_BUDGET: Duration = Duration::from_secs(60);
 pub(super) const MAP_CRAWL_BUDGET: Duration = Duration::from_secs(45);
 #[cfg(feature = "browser")]

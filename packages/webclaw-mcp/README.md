@@ -47,7 +47,7 @@ scrape, search, crawl, map, batch, extract, summarize, diff, brand, research, pl
 
 - **No key needed:** scrape, crawl, map, batch, diff, brand, list_extractors, vertical_scrape.
 - **Needs an LLM** (local Ollama or a provider key): extract, summarize.
-- **Needs `WEBCLAW_API_KEY`:** research, and search when `SERPER_API_KEY` is unset — plus automatic bot-protection bypass and JS rendering for the fetch tools.
+- **Needs `WEBCLAW_API_KEY`:** research, usage (the account's credit balance), and search when `SERPER_API_KEY` is unset — plus automatic bot-protection bypass and JS rendering for the fetch tools.
 
 Get a key at [webclaw.io](https://webclaw.io).
 

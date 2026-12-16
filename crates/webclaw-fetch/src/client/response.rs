@@ -271,24 +271,6 @@ pub(super) fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
     value.trim().parse().ok().map(Duration::from_secs)
 }
 
-/// Status codes worth retrying: server errors + rate limiting.
-pub(super) fn is_retryable_status(status: u16) -> bool {
-    status == 429
-        || status == 502
-        || status == 503
-        || status == 504
-        || status == 520
-        || status == 521
-        || status == 522
-        || status == 523
-        || status == 524
-}
-
-/// Errors worth retrying: network/connection failures (not client errors).
-pub(super) fn is_retryable_error(err: &FetchError) -> bool {
-    matches!(err, FetchError::Request(_) | FetchError::BodyDecode(_))
-}
-
 /// Same as `is_challenge_response`, operating on a body string directly
 /// so callers holding a `FetchResult` can reuse the heuristic.
 pub(super) fn is_challenge_html(html: &str) -> bool {

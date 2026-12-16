@@ -159,6 +159,7 @@ pub struct ScrapeParams {
     #[serde(default, deserialize_with = "deser_opt_bool_or_str")]
     pub citations: Option<bool>,
     /// Steps to run in the browser once the page has loaded, before it is read. The page is always rendered when this is set. Each step is an object with a "type", as in the hosted API: {"type": "click", "selector": CSS} with optionally "nth": index from 0, "all": true, or "repeat": N to keep clicking a "load more" button until it is gone; {"type": "type", "selector": CSS, "value": "..."}; {"type": "press", "key": "Enter"}; {"type": "scroll"} to the end, optionally with "direction": "down" or "up", "amount": pixels, "selector" for a scrollable element, and "repeat": N to keep scrolling until the page stops growing; {"type": "wait", "milliseconds": 1000}; {"type": "waitForSelector", "selector": CSS, "timeout": 10000}; {"type": "executeJavascript", "code": "JavaScript expression"} whose value is returned as js_results. A failing step fails the call and its number is in the error. A server without browser support runs the steps through the hosted API when WEBCLAW_API_KEY is set, without nth, all, repeat or a scroll selector
+    #[serde(default)]
     #[schemars(schema_with = "actions_schema")]
     pub actions: Option<Vec<serde_json::Value>>,
     /// Render the page in the local Chrome (needs a server with browser support) and also return the responses it loaded whose URL matches this regular expression, "" for all: url, method, status, resource_type, mime_type, request_headers and the body of text responses (at most 100 responses, each body cut to 100 KB and all bodies together to 1 MB). Single-page apps load their data as JSON this way, often cleaner than the page. Runs after `actions`, so it also catches what they trigger
@@ -215,6 +216,7 @@ pub struct ScreenshotParams {
     /// Also wait until an element matching this CSS selector exists before capturing
     pub wait_for: Option<String>,
     /// Steps to run in the browser once the page has loaded, before it is captured. Each step is an object with a "type", as in the hosted API: {"type": "click", "selector": CSS} with optionally "nth": index from 0, "all": true, or "repeat": N to keep clicking a "load more" button until it is gone; {"type": "type", "selector": CSS, "value": "..."}; {"type": "press", "key": "Enter"}; {"type": "scroll"} to the end, optionally with "direction": "down" or "up", "amount": pixels, "selector" for a scrollable element, and "repeat": N to keep scrolling until the page stops growing; {"type": "wait", "milliseconds": 1000}; {"type": "waitForSelector", "selector": CSS, "timeout": 10000}; {"type": "executeJavascript", "code": "JavaScript expression"} whose value is returned as js_results. A failing step fails the call and its number is in the error. A server without browser support runs the steps through the hosted API when WEBCLAW_API_KEY is set, without nth, all, repeat or a scroll selector
+    #[serde(default)]
     #[schemars(schema_with = "actions_schema")]
     pub actions: Option<Vec<serde_json::Value>>,
 }
@@ -256,6 +258,10 @@ pub struct CrawlParams {
     /// Move link and image URLs out of the markdown into a numbered Links list at the end: `[text](url)` becomes `text[^1]` and a URL used twice keeps one number. Works with the markdown format, not with chunk
     #[serde(default, deserialize_with = "deser_opt_bool_or_str")]
     pub citations: Option<bool>,
+    /// Only crawl URLs whose path matches one of these glob patterns: `*` stays within one path segment and `**` also crosses `/`, a pattern that starts with a single `*` matches at any depth (`*/users` also matches `/a/b/users`), and a pattern with neither `*` nor `?` matches anywhere in the path, e.g. ["/docs/**", "/guides/*"]
+    pub include_paths: Option<Vec<String>>,
+    /// Skip URLs whose path matches one of these glob patterns, checked after include_paths, e.g. ["/blog/**", "/changelog"]
+    pub exclude_paths: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -269,6 +275,10 @@ pub struct MapParams {
     pub limit: Option<usize>,
     /// A question, up to 1000 characters: list URLs best match first by the words in their paths
     pub query: Option<String>,
+    /// Only list URLs whose path matches one of these glob patterns: `*` stays within one path segment and `**` also crosses `/`, a pattern that starts with a single `*` matches at any depth (`*/users` also matches `/a/b/users`), and a pattern with neither `*` nor `?` matches anywhere in the path, e.g. ["/docs/**", "/guides/*"]
+    pub include_paths: Option<Vec<String>>,
+    /// Skip URLs whose path matches one of these glob patterns, checked after include_paths, e.g. ["/blog/**", "/changelog"]
+    pub exclude_paths: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -370,6 +380,9 @@ pub struct VerticalParams {
 /// so rmcp can generate a schema and parse the (empty) JSON-RPC params.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListExtractorsParams {}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UsageParams {}
 
 #[cfg(test)]
 mod tests {

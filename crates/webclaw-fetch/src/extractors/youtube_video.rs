@@ -77,19 +77,41 @@ const PLAYER_API: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint
 const APP_VERSION: &str = "20.10.38";
 
 async fn add_transcript(client: &dyn Fetcher, video_id: &str, payload: &mut Value) {
-    let Some(tracks) = app_player(client, video_id)
-        .await
-        .map(|player| app_caption_tracks(&player))
-        .filter(|tracks| !tracks.is_empty())
-    else {
+    let Some(player) = app_player(client, video_id).await else {
         return;
     };
-    let track = tracks
-        .iter()
-        .find(|t| !t["url"].as_str().unwrap_or("").contains("kind=asr"))
-        .unwrap_or(&tracks[0]);
-    payload["transcript"] = fetch_transcript(client, track).await.unwrap_or(Value::Null);
+    let tracks = app_caption_tracks(&player);
+    let Some(track) = transcript_track(&player, &tracks) else {
+        return;
+    };
+    payload["transcript"] = fetch_transcript(client, &track)
+        .await
+        .unwrap_or(Value::Null);
     payload["caption_tracks"] = Value::Array(tracks);
+}
+
+fn transcript_track(player: &Value, tracks: &[Value]) -> Option<Value> {
+    let renderer = player.pointer("/captions/playerCaptionsTracklistRenderer")?;
+    let audio_index = renderer
+        .get("defaultAudioTrackIndex")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let audio = renderer.pointer(&format!("/audioTracks/{audio_index}"));
+    let spoken = audio
+        .and_then(|a| {
+            a.get("defaultCaptionTrackIndex")
+                .or_else(|| a.pointer("/captionTrackIndices/0"))
+        })
+        .and_then(Value::as_u64)
+        .and_then(|i| renderer.pointer(&format!("/captionTracks/{i}")))
+        .and_then(caption_track);
+    spoken.or_else(|| {
+        tracks
+            .iter()
+            .find(|t| !t["url"].as_str().unwrap_or("").contains("kind=asr"))
+            .or(tracks.first())
+            .cloned()
+    })
 }
 
 async fn app_player(client: &dyn Fetcher, video_id: &str) -> Option<Value> {
@@ -120,17 +142,19 @@ fn app_caption_tracks(player: &Value) -> Vec<Value> {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|t| {
-            let name = t
-                .pointer("/name/simpleText")
-                .or_else(|| t.pointer("/name/runs/0/text"));
-            Some(json!({
-                "url":  t.get("baseUrl")?.as_str()?,
-                "lang": t.get("languageCode"),
-                "name": name,
-            }))
-        })
+        .filter_map(caption_track)
         .collect()
+}
+
+fn caption_track(t: &Value) -> Option<Value> {
+    let name = t
+        .pointer("/name/simpleText")
+        .or_else(|| t.pointer("/name/runs/0/text"));
+    Some(json!({
+        "url":  t.get("baseUrl")?.as_str()?,
+        "lang": t.get("languageCode"),
+        "name": name,
+    }))
 }
 
 async fn fetch_transcript(client: &dyn Fetcher, track: &Value) -> Option<Value> {
@@ -463,6 +487,26 @@ var ytInitialPlayerResponse = {"videoDetails":{"videoId":"abc","title":"T","auth
         let url = tracks[0]["url"].as_str().unwrap();
         assert!(url.starts_with("https://www.youtube.com/api/timedtext?v=jNQXAC9IVRw"));
         assert!(!url.contains("exp=xpe"));
+    }
+
+    #[test]
+    fn transcript_follows_the_spoken_language_of_a_dubbed_video() {
+        let player: Value =
+            serde_json::from_str(&recorded("player-android-B0ORCHd6VBM-captions.json")).unwrap();
+        let tracks = app_caption_tracks(&player);
+        assert_eq!(tracks[0]["lang"], "ar");
+        assert_eq!(transcript_track(&player, &tracks).unwrap()["lang"], "en");
+    }
+
+    #[test]
+    fn transcript_track_without_audio_tracks_prefers_a_manual_track() {
+        let player = json!({"captions": {"playerCaptionsTracklistRenderer": {"captionTracks": [
+            {"baseUrl": "https://www.youtube.com/api/timedtext?v=x&kind=asr&lang=ar", "languageCode": "ar"},
+            {"baseUrl": "https://www.youtube.com/api/timedtext?v=x&lang=fr", "languageCode": "fr"},
+        ]}}});
+        let tracks = app_caption_tracks(&player);
+        assert_eq!(transcript_track(&player, &tracks).unwrap()["lang"], "fr");
+        assert!(transcript_track(&json!({}), &[]).is_none());
     }
 
     #[test]

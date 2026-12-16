@@ -98,7 +98,7 @@ Three binaries: `webclaw` (CLI), `webclaw-mcp` (MCP server), `webclaw-server` (R
 ### MCP Server (`webclaw-mcp`)
 - `main.rs` + `server.rs` + `server/` (`config.rs`, `formatting.rs`, `research_store.rs`) + `tools.rs` + `handshake_guard.rs` + `hosted.rs`
 - Model Context Protocol server over stdio, or streamable HTTP with `--http [ADDR]` (bearer token in `WEBCLAW_MCP_TOKEN`, required unless `--no-auth`)
-- 14 tools: scrape, select, screenshot, crawl, map, batch, extract, summarize, diff, brand, research, search, list_extractors, vertical_scrape. `screenshot` and rendering need a build with `--features browser`. `search` is local-first via the caller's `SERPER_API_KEY` (falls back to the hosted API when unset); `research` is hosted-only (requires `WEBCLAW_API_KEY`). The rest run locally.
+- 16 tools: scrape, select, screenshot, crawl, map, batch, extract, summarize, diff, brand, research, research_status, search, list_extractors, vertical_scrape, usage. `screenshot` and rendering need a build with `--features browser`. `search` is local-first via the caller's `SERPER_API_KEY` (falls back to the hosted API when unset); `research`, `research_status` and `usage` (the account's credit balance, `GET /v1/usage`) are hosted-only (require `WEBCLAW_API_KEY`). The rest run locally.
 - Works with Claude Desktop, Claude Code, and any MCP client
 - Uses `rmcp` crate (official Rust MCP SDK)
 
@@ -158,7 +158,7 @@ CI (`.github/workflows/ci.yml`, with `RUSTFLAGS=--cfg reqwest_unstable`) runs fo
 
 ## Repo Layout & Packaging
 
-Workspace is version **0.7.10** (single source of truth: `[workspace.package] version` in the root `Cargo.toml`; all crates inherit it), edition **2024**, license **AGPL-3.0-only** (matters for the public-OSS scrubbing rules). No crate declares `rust-version`, so MSRV is implicit — edition 2024 floors it at Rust 1.85+; CI pins `dtolnay/rust-toolchain@stable`.
+Workspace is version **0.7.11** (single source of truth: `[workspace.package] version` in the root `Cargo.toml`; all crates inherit it), edition **2024**, license **AGPL-3.0-only** (matters for the public-OSS scrubbing rules). No crate declares `rust-version`, so MSRV is implicit — edition 2024 floors it at Rust 1.85+; CI pins `dtolnay/rust-toolchain@stable`.
 
 Artifacts outside `crates/` that need separate attention:
 - `packages/create-webclaw/` — `npx create-webclaw` Node scaffolder that installs/configures the MCP server for AI agents (Claude, Cursor, Windsurf, ...). Versioned independently (own `package.json`) — bump it separately when MCP setup changes.

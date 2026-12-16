@@ -4007,7 +4007,7 @@ dependencies = [
 
 [[package]]
 name = "webclaw-cli"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "clap",
  "dotenvy",
@@ -4024,7 +4024,7 @@ dependencies = [
 
 [[package]]
 name = "webclaw-core"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "ego-tree",
  "html5ever",
@@ -4044,7 +4044,7 @@ dependencies = [
 
 [[package]]
 name = "webclaw-fetch"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4074,7 +4074,7 @@ dependencies = [
 
 [[package]]
 name = "webclaw-llm"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "async-trait",
  "reqwest 0.12.28",
@@ -4087,7 +4087,7 @@ dependencies = [
 
 [[package]]
 name = "webclaw-mcp"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "axum",
  "dirs",
@@ -4107,7 +4107,7 @@ dependencies = [
 
 [[package]]
 name = "webclaw-pdf"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "flate2",
  "pdf-extract",
@@ -4117,7 +4117,7 @@ dependencies = [
 
 [[package]]
 name = "webclaw-server"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "anyhow",
  "axum",

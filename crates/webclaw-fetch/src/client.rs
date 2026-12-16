@@ -30,13 +30,14 @@ use extract::{extract_fetched, extract_result};
 use extract::{is_pdf_content_type, is_unextractable_binary, pdf_to_extraction_result};
 use response::{
     BODY_BYTES, MAX_ATTEMPTS, RETRY_AFTER_CAP, RETRY_PAUSE, Response, is_challenge_html,
-    is_retryable_error, is_retryable_status, meta_refresh, response_to_result, retry_after,
+    meta_refresh, response_to_result, retry_after,
 };
 #[cfg(test)]
 use response::{MAX_BODY_BYTES, check_body_ceiling, note_body_bytes};
 
 use crate::browser::{self, BrowserProfile, BrowserVariant};
 use crate::error::FetchError;
+use crate::failure::Failure;
 
 /// Configuration for building a [`FetchClient`].
 #[derive(Debug, Clone)]
@@ -505,11 +506,12 @@ impl FetchClient {
         &self,
         url: &str,
         extra: &[(&str, &str)],
+        pick: Option<usize>,
     ) -> Result<FetchResult, FetchError> {
         let parsed_url = crate::url_security::validate_public_http_url(url).await?;
         let url = parsed_url.as_str();
         let start = Instant::now();
-        let client = self.pick_client(url);
+        let client = self.client_for(url, pick);
 
         let mut sent: Vec<(&str, String)> =
             extra.iter().map(|(k, v)| (*k, v.to_string())).collect();
@@ -624,48 +626,79 @@ impl FetchClient {
         url: &str,
         extra: &[(&str, &str)],
     ) -> Result<FetchResult, FetchError> {
-        self.with_retries(url, || self.fetch_once_with_headers(url, extra))
+        self.with_retries(url, |pick| self.fetch_once_with_headers(url, extra, pick))
             .await
     }
 
-    async fn with_retries<F, Fut>(
-        &self,
-        url: &str,
-        mut attempt: F,
-    ) -> Result<FetchResult, FetchError>
+    /// Retries an attempt the [`Failure`] classifier calls transient. With a
+    /// proxy pool every retry leaves through a proxy this request has not
+    /// used yet, straight away and up to [`ROTATING_ATTEMPTS`] times, and a
+    /// 403 is retried too; a single exit retries once after a pause and keeps
+    /// a 403, which the same address would only get again.
+    async fn with_retries<T, F, Fut>(&self, url: &str, mut attempt: F) -> Result<T, FetchError>
     where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = Result<FetchResult, FetchError>>,
+        T: Reply,
+        F: FnMut(Option<usize>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, FetchError>>,
     {
         let started = Instant::now();
+        let rotating = self.proxy_pool_size() > 1;
+        let attempts = if rotating {
+            ROTATING_ATTEMPTS
+        } else {
+            MAX_ATTEMPTS
+        };
+        let mut tried = Vec::new();
         for attempt_no in 1.. {
-            let outcome = self.within_budget(started, url, attempt()).await;
-            let wait = match &outcome {
-                _ if attempt_no == MAX_ATTEMPTS => None,
-                Ok(result) if is_retryable_status(result.status) => {
-                    self.retry_wait(started, retry_after(&result.headers))
-                }
-                Err(e) if is_retryable_error(e) => self.retry_wait(started, None),
-                _ => None,
+            let pick = self.rotating_pick(&tried);
+            tried.extend(pick);
+            let outcome = self.within_budget(started, url, attempt(pick)).await;
+            let failure = match &outcome {
+                Ok(reply) => Failure::of_status(reply.status()),
+                Err(e) => Failure::of_error(e),
             };
-            let Some(wait) = wait else {
+            let wait = match failure {
+                _ if attempt_no == attempts => None,
+                Some(f) if f.needs_another_exit() && !rotating => None,
+                Some(_) if rotating => self.next_exit_wait(started),
+                Some(_) => {
+                    self.retry_wait(started, outcome.as_ref().ok().and_then(Reply::retry_after))
+                }
+                None => None,
+            };
+            let (Some(wait), Some(failure)) = (wait, failure) else {
                 return outcome;
             };
             match &outcome {
-                Ok(result) => warn!(
+                Ok(reply) => warn!(
                     url,
-                    status = result.status,
+                    status = reply.status(),
+                    failure = failure.label(),
                     attempt_no,
+                    rotating,
                     wait_ms = wait.as_millis() as u64,
                     "retryable status, will retry"
                 ),
-                Err(e) => {
-                    warn!(url, error = %e, attempt_no, wait_ms = wait.as_millis() as u64, "transient error, will retry")
-                }
+                Err(e) => warn!(
+                    url,
+                    error = %e,
+                    failure = failure.label(),
+                    attempt_no,
+                    rotating,
+                    wait_ms = wait.as_millis() as u64,
+                    "transient error, will retry"
+                ),
             }
             tokio::time::sleep(wait).await;
         }
         unreachable!("the loop returns on the last attempt")
+    }
+
+    fn next_exit_wait(&self, started: Instant) -> Option<Duration> {
+        let spent = self
+            .total_timeout
+            .is_some_and(|total| total.saturating_sub(started.elapsed()).is_zero());
+        (!spent).then_some(Duration::ZERO)
     }
 
     fn retry_wait(&self, started: Instant, retry_after: Option<Duration>) -> Option<Duration> {
@@ -827,18 +860,31 @@ impl FetchClient {
     /// String path would mangle them. Callers detect the gzip magic
     /// (`0x1f 0x8b`) and gunzip before parsing.
     ///
-    /// One attempt, bounded by [`FetchConfig::total_timeout`]: callers
-    /// (sitemap discovery) already tolerate per-URL failures by skipping.
-    /// Returns `(status, body)`.
+    /// One attempt, bounded by [`FetchConfig::total_timeout`], for callers
+    /// that run their own fallback on a failure. Returns `(status, body)`.
     pub async fn fetch_raw(&self, url: &str) -> Result<(u16, bytes::Bytes), FetchError> {
-        self.within_budget(Instant::now(), url, async {
-            let parsed_url = crate::url_security::validate_public_http_url(url).await?;
-            let url = parsed_url.as_str();
-            let client = self.pick_client(url);
-            let response = self.send(client, url, &[], false).await?;
-            Ok((response.status(), response.into_body()))
-        })
-        .await
+        self.within_budget(Instant::now(), url, self.fetch_raw_once(url, None))
+            .await
+    }
+
+    pub(crate) async fn fetch_raw_with_retries(
+        &self,
+        url: &str,
+    ) -> Result<(u16, bytes::Bytes), FetchError> {
+        self.with_retries(url, |pick| self.fetch_raw_once(url, pick))
+            .await
+    }
+
+    async fn fetch_raw_once(
+        &self,
+        url: &str,
+        pick: Option<usize>,
+    ) -> Result<(u16, bytes::Bytes), FetchError> {
+        let parsed_url = crate::url_security::validate_public_http_url(url).await?;
+        let url = parsed_url.as_str();
+        let client = self.client_for(url, pick);
+        let response = self.send(client, url, &[], false).await?;
+        Ok((response.status(), response.into_body()))
     }
 
     /// Fetch a URL then extract structured content.
@@ -1107,6 +1153,26 @@ impl FetchClient {
         }
     }
 
+    fn rotating_pick(&self, tried: &[usize]) -> Option<usize> {
+        use rand::Rng;
+        let ClientPool::Rotating { clients } = &self.pool else {
+            return None;
+        };
+        let n = clients.len();
+        let start = rand::thread_rng().gen_range(0..n);
+        (0..n)
+            .map(|k| (start + k) % n)
+            .find(|i| !tried.contains(i))
+            .or(Some(start))
+    }
+
+    fn client_for(&self, url: &str, pick: Option<usize>) -> &ObservedClient {
+        match (&self.pool, pick) {
+            (ClientPool::Rotating { clients }, Some(i)) if i < clients.len() => &clients[i],
+            _ => self.pick_client(url),
+        }
+    }
+
     /// Pick a client from the pool for a given URL.
     fn pick_client(&self, url: &str) -> &ObservedClient {
         match &self.pool {
@@ -1231,6 +1297,31 @@ fn pick_random(clients: &[ObservedClient]) -> &ObservedClient {
     let idx = rand::thread_rng().gen_range(0..clients.len());
     &clients[idx]
 }
+
+const ROTATING_ATTEMPTS: usize = 3;
+
+trait Reply {
+    fn status(&self) -> u16;
+    fn retry_after(&self) -> Option<Duration> {
+        None
+    }
+}
+
+impl Reply for FetchResult {
+    fn status(&self) -> u16 {
+        self.status
+    }
+    fn retry_after(&self) -> Option<Duration> {
+        retry_after(&self.headers)
+    }
+}
+
+impl Reply for (u16, bytes::Bytes) {
+    fn status(&self) -> u16 {
+        self.0
+    }
+}
+
 /// Extract the homepage URL (scheme + host[:port]) from a full URL.
 fn extract_homepage(url: &str) -> Option<String> {
     url::Url::parse(url).ok().map(|u| {
@@ -1421,9 +1512,10 @@ mod tests {
             "https://example.com/",
             b"<html><body>hi</body></html>"
         ));
-        assert!(!is_retryable_error(&FetchError::Binary(
-            "application/octet-stream".into()
-        )));
+        assert_eq!(
+            Failure::of_error(&FetchError::Binary("application/octet-stream".into())),
+            None
+        );
     }
 
     #[test]
@@ -2272,7 +2364,7 @@ mod tests {
         let responses = std::sync::Mutex::new(responses);
         let began = Instant::now();
         let outcome = client
-            .with_retries("https://example.com/", || {
+            .with_retries("https://example.com/", |_| {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let next = responses.lock().unwrap().pop().unwrap();
                 async move { next }
@@ -2344,6 +2436,110 @@ mod tests {
         assert!(matches!(outcome, Err(FetchError::BodyDecode(m)) if m == "reset again"));
         assert_eq!(calls, 2);
         assert!(waited >= RETRY_PAUSE);
+    }
+
+    fn rotating_client(proxies: usize) -> FetchClient {
+        FetchClient::new(FetchConfig {
+            proxy_pool: (1..=proxies)
+                .map(|port| format!("http://127.0.0.1:{port}"))
+                .collect(),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    async fn run_rotating(
+        client: &FetchClient,
+        mut responses: Vec<Result<FetchResult, FetchError>>,
+    ) -> (
+        Result<FetchResult, FetchError>,
+        Vec<Option<usize>>,
+        Duration,
+    ) {
+        responses.reverse();
+        let picks = std::sync::Mutex::new(Vec::new());
+        let responses = std::sync::Mutex::new(responses);
+        let began = Instant::now();
+        let outcome = client
+            .with_retries("https://example.com/", |pick| {
+                picks.lock().unwrap().push(pick);
+                let next = responses.lock().unwrap().pop().unwrap();
+                async move { next }
+            })
+            .await;
+        (outcome, picks.into_inner().unwrap(), began.elapsed())
+    }
+
+    #[tokio::test]
+    async fn a_proxy_pool_retries_a_403_through_three_different_proxies() {
+        let client = rotating_client(5);
+        let (outcome, picks, waited) = run_rotating(
+            &client,
+            vec![
+                Ok(canned(403, None)),
+                Ok(canned(429, Some("30"))),
+                Ok(canned(200, None)),
+            ],
+        )
+        .await;
+        assert_eq!(outcome.unwrap().status, 200);
+        assert_eq!(picks.len(), 3);
+        let mut distinct: Vec<_> = picks.iter().map(|p| p.unwrap()).collect();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 3, "{picks:?}");
+        assert!(
+            waited < RETRY_PAUSE,
+            "a new exit should not wait: {waited:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_proxy_pool_gives_up_after_three_attempts_and_returns_the_last_answer() {
+        let client = rotating_client(5);
+        let (outcome, picks, _) = run_rotating(
+            &client,
+            vec![
+                Err(FetchError::BodyDecode("reset".into())),
+                Ok(canned(502, None)),
+                Ok(canned(403, None)),
+            ],
+        )
+        .await;
+        assert_eq!(outcome.unwrap().status, 403);
+        assert_eq!(picks.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_two_proxy_pool_reuses_a_proxy_only_after_trying_both() {
+        let client = rotating_client(2);
+        let (_, picks, _) = run_rotating(
+            &client,
+            vec![
+                Ok(canned(503, None)),
+                Ok(canned(503, None)),
+                Ok(canned(503, None)),
+            ],
+        )
+        .await;
+        assert_eq!(picks.len(), 3);
+        assert_ne!(picks[0], picks[1]);
+    }
+
+    #[tokio::test]
+    async fn a_single_exit_keeps_a_403_because_the_same_address_would_get_it_again() {
+        let client = client_with_budget(Some(Duration::from_secs(24)));
+        let (outcome, calls, _) = run_retries(&client, vec![Ok(canned(403, None))]).await;
+        assert_eq!(outcome.unwrap().status, 403);
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test]
+    async fn a_proxy_pool_does_not_retry_a_final_status() {
+        let client = rotating_client(5);
+        let (outcome, picks, _) = run_rotating(&client, vec![Ok(canned(404, None))]).await;
+        assert_eq!(outcome.unwrap().status, 404);
+        assert_eq!(picks.len(), 1);
     }
 
     #[tokio::test]

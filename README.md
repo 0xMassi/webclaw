@@ -88,8 +88,8 @@ Download macOS, Linux, and Windows binaries from [GitHub Releases](https://githu
 #### Windows (x64)
 
 The prebuilt ZIP is the easiest installation and does not require Rust. On the
-[v0.7.10 release page](https://github.com/0xMassi/webclaw/releases/tag/v0.7.10),
-download `webclaw-v0.7.10-x86_64-pc-windows-msvc.zip`. Extract it in File Explorer,
+[v0.7.11 release page](https://github.com/0xMassi/webclaw/releases/tag/v0.7.11),
+download `webclaw-v0.7.11-x86_64-pc-windows-msvc.zip`. Extract it in File Explorer,
 open PowerShell in the extracted folder containing `webclaw.exe`, and run:
 
 ```powershell
@@ -112,7 +112,7 @@ directory if bindgen cannot find it, for example:
 
 ```powershell
 $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
-cargo install --git https://github.com/0xMassi/webclaw.git --tag v0.7.10 --locked webclaw-cli
+cargo install --git https://github.com/0xMassi/webclaw.git --tag v0.7.11 --locked webclaw-cli
 webclaw --version
 ```
 
@@ -131,8 +131,8 @@ docker run --rm ghcr.io/0xmassi/webclaw https://example.com
 ### Cargo
 
 ```bash
-cargo install --git https://github.com/0xMassi/webclaw.git --tag v0.7.10 --locked webclaw-cli
-cargo install --git https://github.com/0xMassi/webclaw.git --tag v0.7.10 --locked webclaw-mcp
+cargo install --git https://github.com/0xMassi/webclaw.git --tag v0.7.11 --locked webclaw-cli
+cargo install --git https://github.com/0xMassi/webclaw.git --tag v0.7.11 --locked webclaw-mcp
 ```
 
 If building from source fails because native build tools are missing, install the platform prerequisites:
@@ -561,7 +561,7 @@ Find it on [skills.sh](https://www.skills.sh/0xMassi/webclaw-skill/webclaw).
 | `scrape` | Extract one URL as markdown, text, JSON, LLM format, or HTML | Yes |
 | `select` | Pick values or records from a page with CSS selectors or XPath, its data tables, elements found by text, or every element like an example, as JSON | Yes |
 | `screenshot` | Capture a page's viewport or the whole page as PNG or JPEG, print it to PDF, or save it as one MHTML file | Yes, with a `browser` build |
-| `crawl` | Follow same-origin links and extract discovered pages, most relevant first with a `query` | Yes |
+| `crawl` | Follow same-origin links and extract discovered pages, most relevant first with a `query`, limited to paths with `include_paths` / `exclude_paths` | Yes |
 | `map` | Discover URLs from sitemaps, a short crawl and the Common Crawl index without extracting every page | Yes |
 | `batch` | Scrape multiple URLs in parallel | Yes |
 | `extract` | Convert page content into structured data | Yes, with local or configured LLM |
@@ -570,6 +570,7 @@ Find it on [skills.sh](https://www.skills.sh/0xMassi/webclaw-skill/webclaw).
 | `brand` | Extract colors, fonts, logos, and metadata | Yes |
 | `search` | Search the web and scrape results | Hosted API |
 | `research` | Multi-source research workflow | Hosted API |
+| `usage` | Show the cloud account's plan and credit balance | Hosted API |
 | `list_extractors` | List the site-specific extractors and the URLs each one handles | Yes |
 | `vertical_scrape` | Run a site-specific extractor and return typed JSON for that site | Yes, bot-protected sites need `WEBCLAW_API_KEY` |
 

@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+- **MCP `usage` tool.** It shows the cloud account behind `WEBCLAW_API_KEY`: plan, credits used and remaining this period, bonus and purchased credits, and research runs.
+- **MCP `scrape` says when a call went through the cloud API.** A call that the cloud API served, and so spent credits, ends with a note saying so. Local calls are unchanged.
+- **`include_paths` and `exclude_paths` on the MCP `crawl` and `map` tools**, with the same glob rules as the CLI's `--include-paths` and `--exclude-paths`.
+
 ## [0.7.10] - 2026-12-16
 
 Security release. It also carries the hardening tagged as v0.7.9, which was never published.

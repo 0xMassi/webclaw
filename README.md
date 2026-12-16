@@ -561,7 +561,7 @@ Find it on [skills.sh](https://www.skills.sh/0xMassi/webclaw-skill/webclaw).
 | `scrape` | Extract one URL as markdown, text, JSON, LLM format, or HTML | Yes |
 | `select` | Pick values or records from a page with CSS selectors or XPath, its data tables, elements found by text, or every element like an example, as JSON | Yes |
 | `screenshot` | Capture a page's viewport or the whole page as PNG or JPEG, print it to PDF, or save it as one MHTML file | Yes, with a `browser` build |
-| `crawl` | Follow same-origin links and extract discovered pages, most relevant first with a `query` | Yes |
+| `crawl` | Follow same-origin links and extract discovered pages, most relevant first with a `query`, limited to paths with `include_paths` / `exclude_paths` | Yes |
 | `map` | Discover URLs from sitemaps, a short crawl and the Common Crawl index without extracting every page | Yes |
 | `batch` | Scrape multiple URLs in parallel | Yes |
 | `extract` | Convert page content into structured data | Yes, with local or configured LLM |
@@ -570,6 +570,7 @@ Find it on [skills.sh](https://www.skills.sh/0xMassi/webclaw-skill/webclaw).
 | `brand` | Extract colors, fonts, logos, and metadata | Yes |
 | `search` | Search the web and scrape results | Hosted API |
 | `research` | Multi-source research workflow | Hosted API |
+| `usage` | Show the cloud account's plan and credit balance | Hosted API |
 | `list_extractors` | List the site-specific extractors and the URLs each one handles | Yes |
 | `vertical_scrape` | Run a site-specific extractor and return typed JSON for that site | Yes, bot-protected sites need `WEBCLAW_API_KEY` |
 

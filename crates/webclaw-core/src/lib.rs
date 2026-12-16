@@ -946,6 +946,43 @@ mod tests {
     }
 
     #[test]
+    fn relative_links_in_stripped_regions_survive_without_base_url() {
+        let html = r##"<html><body>
+            <header><nav><a href="/home">Home</a> <a href="#top">Top</a>
+                <a href="javascript:void(0)">Menu</a></nav></header>
+            <main><p>Body text that is long enough to count as the main content.</p>
+                <a href="page.html">Inline</a></main>
+            <footer><a href="/privacy">Privacy policy</a></footer>
+        </body></html>"##;
+        let options = ExtractionOptions {
+            include_selectors: vec!["body".into()],
+            ..Default::default()
+        };
+        let hrefs = |url: Option<&str>| -> Vec<String> {
+            extract_with_options(html, url, &options)
+                .unwrap()
+                .content
+                .links
+                .into_iter()
+                .map(|l| l.href)
+                .collect()
+        };
+        let local = hrefs(None);
+        for href in ["/home", "page.html", "/privacy"] {
+            assert!(local.iter().any(|h| h == href), "{href} in {local:?}");
+        }
+        assert!(
+            !local
+                .iter()
+                .any(|h| h == "#top" || h.starts_with("javascript:"))
+        );
+        let hosted = hrefs(Some("https://example.com/a/"));
+        assert!(!hosted.iter().any(|h| h.contains('#')), "{hosted:?}");
+        assert!(hosted.iter().any(|h| h == "https://example.com/home"));
+        assert!(hosted.iter().any(|h| h == "https://example.com/privacy"));
+    }
+
+    #[test]
     fn test_include_raw_html() {
         let html = r#"<html><body>
             <article><h1>Title</h1><p>Content here.</p></article>

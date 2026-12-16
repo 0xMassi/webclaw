@@ -1001,15 +1001,23 @@ fn collect_assets_from_noise(
 
     // Collect links
     for link in element.select(&A_HREF_SELECTOR) {
-        let href = link
-            .value()
-            .attr("href")
-            .map(|h| resolve_url(h, base_url))
-            .unwrap_or_default();
+        let raw = link.value().attr("href").unwrap_or_default().trim();
+        if raw.is_empty() || raw.starts_with('#') {
+            continue;
+        }
+        let href = resolve_url(raw, base_url);
         let text: String = link.text().collect::<String>().trim().to_string();
-        if !href.is_empty() && !text.is_empty() && href.starts_with("http") {
+        if !text.is_empty() && is_followable(&href) {
             assets.links.push(Link { text, href });
         }
+    }
+}
+
+fn is_followable(href: &str) -> bool {
+    match Url::parse(href) {
+        Ok(url) => matches!(url.scheme(), "http" | "https"),
+        Err(url::ParseError::RelativeUrlWithoutBase) => true,
+        Err(_) => false,
     }
 }
 

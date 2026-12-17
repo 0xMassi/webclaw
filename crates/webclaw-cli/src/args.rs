@@ -511,34 +511,6 @@ pub(crate) enum Commands {
         facts: Option<PathBuf>,
     },
 
-    /// List all vertical extractors in the catalog.
-    ///
-    /// Each entry has a stable `name` (usable with `webclaw vertical <name>`),
-    /// a human-friendly label, a one-line description, and the URL
-    /// patterns it claims. The same data is served by `/v1/extractors`
-    /// when running the REST API.
-    Extractors {
-        /// Emit JSON instead of a human-friendly table.
-        #[arg(long)]
-        json: bool,
-    },
-
-    /// Run a vertical extractor by name. Returns typed JSON with fields
-    /// specific to the target site (title, price, author, rating, etc.)
-    /// rather than generic markdown.
-    ///
-    /// Use `webclaw extractors` to see the full list. Example:
-    /// `webclaw vertical reddit https://www.reddit.com/r/rust/comments/abc/`.
-    Vertical {
-        /// Vertical name (e.g. `reddit`, `github_repo`, `trustpilot_reviews`).
-        name: String,
-        /// URL to extract.
-        url: String,
-        /// Emit compact JSON (single line). Default is pretty-printed.
-        #[arg(long)]
-        raw: bool,
-    },
-
     /// Web search via Serper.dev using YOUR OWN API key.
     ///
     /// Returns Google organic results (title, link, snippet). With

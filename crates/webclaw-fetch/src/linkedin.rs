@@ -9,7 +9,7 @@ use serde_json::Value;
 use tracing::debug;
 use webclaw_core::{Content, ExtractionResult, Metadata};
 
-use crate::extractors::og::html_unescape;
+use crate::html_entities::html_unescape;
 
 /// Check if a URL is a LinkedIn post/activity.
 pub fn is_linkedin_post(url: &str) -> bool {

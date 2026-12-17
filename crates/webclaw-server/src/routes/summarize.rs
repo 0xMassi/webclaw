@@ -33,6 +33,26 @@ pub async fn summarize_route(
         ));
     }
 
+    let url_str = url.to_string();
+    let content =
+        tokio::task::spawn_blocking(move || webclaw_core::to_llm_text(&extraction, Some(&url_str)))
+            .await
+            .map_err(|e| ApiError::Extract(format!("llm formatting worker failed: {e}")))?;
+    let summary = summarize_content(&content, req.max_sentences, req.model.as_deref()).await?;
+
+    Ok(Json(json!({
+        "url": req.url,
+        "summary": summary,
+    })))
+}
+
+/// Summarize already-formatted page text using the configured local/provider
+/// [`ProviderChain`].
+pub(crate) async fn summarize_content(
+    content: &str,
+    max_sentences: Option<usize>,
+    model: Option<&str>,
+) -> Result<String, ApiError> {
     let chain = ProviderChain::default().await;
     if chain.is_empty() {
         return Err(ApiError::Llm(
@@ -40,16 +60,5 @@ pub async fn summarize_route(
                 .to_string(),
         ));
     }
-
-    let url_str = url.to_string();
-    let content =
-        tokio::task::spawn_blocking(move || webclaw_core::to_llm_text(&extraction, Some(&url_str)))
-            .await
-            .map_err(|e| ApiError::Extract(format!("llm formatting worker failed: {e}")))?;
-    let summary = summarize(&content, req.max_sentences, &chain, req.model.as_deref()).await?;
-
-    Ok(Json(json!({
-        "url": req.url,
-        "summary": summary,
-    })))
+    Ok(summarize(content, max_sentences, &chain, model).await?)
 }

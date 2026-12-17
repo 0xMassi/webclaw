@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -18,8 +19,25 @@ use tokio::sync::Semaphore;
 use tracing::{debug, instrument, warn};
 use webclaw_pdf::PdfMode;
 
+mod extract;
+mod response;
+
+pub use response::STREAMING_BODY_CAP;
+pub(crate) use response::read_wreq_body_capped;
+
+use extract::{extract_fetched, extract_result};
+#[cfg(test)]
+use extract::{is_pdf_content_type, is_unextractable_binary, pdf_to_extraction_result};
+use response::{
+    BODY_BYTES, MAX_ATTEMPTS, RETRY_AFTER_CAP, RETRY_PAUSE, Response, is_challenge_html,
+    meta_refresh, response_to_result, retry_after,
+};
+#[cfg(test)]
+use response::{MAX_BODY_BYTES, check_body_ceiling, note_body_bytes};
+
 use crate::browser::{self, BrowserProfile, BrowserVariant};
 use crate::error::FetchError;
+use crate::failure::Failure;
 
 /// Configuration for building a [`FetchClient`].
 #[derive(Debug, Clone)]
@@ -32,15 +50,14 @@ pub struct FetchConfig {
     /// random browser fingerprint. Same-host URLs reuse the same client
     /// for HTTP/2 connection multiplexing.
     pub proxy_pool: Vec<String>,
-    /// Per-attempt timeout handed to the HTTP client.
-    ///
-    /// NOTE: the underlying client applies this as two independent budgets —
-    /// one for the response head, then a *fresh* one for the body — so a single
-    /// attempt can take up to `2 * timeout`. Use [`total_timeout`](Self::total_timeout)
-    /// to bound the whole operation.
+    /// Longest wait for the response head, and longest pause between two
+    /// chunks of the body. A body that keeps arriving is not cut by it; see
+    /// [`total_timeout`](Self::total_timeout).
     pub timeout: Duration,
     /// Ceiling on one complete `fetch`, covering every attempt, redirect and
-    /// body read.
+    /// body read. A body that is still arriving when it runs out keeps going
+    /// while chunks keep coming, up to [`STREAMING_BODY_CAP`] from the start,
+    /// so a large document on a slow link is not cut off mid-download.
     ///
     /// Without this the budget compounds and nothing states the real worst
     /// case: `timeout` is applied twice per attempt by the client, and the
@@ -127,32 +144,14 @@ impl FetchResult {
         extract_fetched(self, options, PdfMode::default())
     }
 }
+const GOOGLE_CONSENT_DECLINED: &str = "SOCS=CAI";
 
-fn extract_fetched(
-    fetched: &FetchResult,
-    options: &webclaw_core::ExtractionOptions,
-    pdf_mode: PdfMode,
-) -> Result<webclaw_core::ExtractionResult, FetchError> {
-    if let Some(bytes) = &fetched.document_bytes {
-        if is_pdf_content_type(&fetched.headers) || bytes.starts_with(b"%PDF-") {
-            let pdf = webclaw_pdf::extract_pdf(bytes, pdf_mode)?;
-            return Ok(pdf_to_extraction_result(&pdf, &fetched.url));
-        }
-        if let Some(kind) =
-            crate::document::is_document_content_type(&fetched.headers, &fetched.url)
-        {
-            let mut result = crate::document::extract_document(bytes, kind)?;
-            result.metadata.url = Some(fetched.url.clone());
-            return Ok(result);
-        }
-    }
-    Ok(webclaw_core::extract_with_options(
-        &fetched.html,
-        Some(&fetched.url),
-        options,
-    )?)
+fn skips_google_consent(url: &url::Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        host.split('.')
+            .any(|label| label == "google" || label == "youtube")
+    })
 }
-
 /// Result for a single URL in a batch fetch operation.
 #[derive(Debug)]
 pub struct BatchResult {
@@ -166,139 +165,6 @@ pub struct BatchExtractResult {
     pub url: String,
     pub result: Result<webclaw_core::ExtractionResult, FetchError>,
 }
-
-/// Buffered response that owns its body. Provides the same sync API
-/// that webclaw-http::Response used to provide.
-struct Response {
-    status: u16,
-    url: String,
-    version: http::Version,
-    ip: Option<std::net::IpAddr>,
-    headers: http::HeaderMap,
-    /// Owned as `Vec<u8>` rather than `Bytes` so `into_text` can hand the
-    /// allocation straight to `String` instead of copying it (see `into_text`).
-    body: Vec<u8>,
-}
-
-/// Maximum fetched body size. A single 50 MB HTML document is already
-/// several orders of magnitude past any realistic page; larger responses
-/// are either malicious (log bomb, zip-bomb decompressed) or streaming
-/// bugs. Caps the blast radius of the HTML → markdown conversion
-/// downstream (which could otherwise allocate multiple full-size Strings
-/// per page in collapse_whitespace + strip_markdown).
-const MAX_BODY_BYTES: u64 = 50 * 1024 * 1024;
-
-/// Running decompression-bomb guard: reject as soon as the bytes already
-/// buffered plus the next decompressed chunk would cross [`MAX_BODY_BYTES`].
-/// Saturating arithmetic so a huge chunk length can't wrap the sum.
-fn check_body_ceiling(buffered: usize, next_chunk: usize) -> Result<(), FetchError> {
-    let total = (buffered as u64).saturating_add(next_chunk as u64);
-    if total > MAX_BODY_BYTES {
-        return Err(FetchError::BodyDecode(format!(
-            "response body exceeds cap {MAX_BODY_BYTES} bytes (decompressed)"
-        )));
-    }
-    Ok(())
-}
-
-impl Response {
-    /// Buffer a wreq response into an owned Response.
-    ///
-    /// Rejects bodies that advertise a Content-Length beyond
-    /// [`MAX_BODY_BYTES`] before we pay any allocation, then streams the
-    /// body chunk-by-chunk while enforcing a running ceiling. `chunk()`
-    /// yields *post-decompression* bytes (gzip/brotli/zstd/deflate are
-    /// negotiated), so a tiny compressed payload that inflates to
-    /// gigabytes is aborted as soon as the accumulated size crosses the
-    /// cap — it never gets fully buffered in memory.
-    async fn from_wreq(
-        resp: wreq::Response,
-        mut attempt: crate::transfer::Attempt,
-    ) -> Result<Self, FetchError> {
-        attempt.transfer.status = Some(resp.status().as_u16());
-        if let Some(len) = resp.content_length()
-            && len > MAX_BODY_BYTES
-        {
-            return Err(FetchError::BodyDecode(format!(
-                "response body {len} bytes exceeds cap {MAX_BODY_BYTES}"
-            )));
-        }
-        let status = resp.status().as_u16();
-        let url = resp.uri().to_string();
-        let version = resp.version();
-        let ip = resp.remote_addr().map(|addr| addr.ip());
-        let headers = resp.headers().clone();
-
-        // wreq 6.0.0-rc.29 dropped `Response::chunk()`. Stream post-decompression
-        // bytes via `bytes_stream()` and keep enforcing the running ceiling so a
-        // compression bomb is aborted before it is fully buffered in memory.
-        // No capacity hint on purpose — see `into_text` and the note below.
-        let mut buf: Vec<u8> = Vec::new();
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| FetchError::BodyDecode(e.to_string()))?;
-            attempt.transfer.decoded_bytes = attempt
-                .transfer
-                .decoded_bytes
-                .saturating_add(chunk.len() as u64);
-            check_body_ceiling(buf.len(), chunk.len())?;
-            buf.extend_from_slice(&chunk);
-        }
-
-        attempt.transfer.complete = true;
-        Ok(Self {
-            status,
-            url,
-            version,
-            ip,
-            headers,
-            body: buf,
-        })
-    }
-
-    fn status(&self) -> u16 {
-        self.status
-    }
-    fn url(&self) -> &str {
-        &self.url
-    }
-    fn headers(&self) -> &http::HeaderMap {
-        &self.headers
-    }
-    fn body(&self) -> &[u8] {
-        &self.body
-    }
-
-    /// Decode the body to `String`, consuming the buffer.
-    ///
-    /// The valid-UTF-8 case — effectively every page — takes ownership of the
-    /// existing allocation, so this costs no allocation and no copy.
-    /// `from_utf8_lossy(&self.body).into_owned()` always allocated a second
-    /// full-size buffer and memcpy'd the whole body into it.
-    ///
-    /// The fallback must decode `e.as_bytes()`, i.e. the bytes handed back by
-    /// the failed conversion, so invalid-UTF-8 output stays byte-identical to
-    /// the previous implementation. Do NOT add `shrink_to_fit()` — it would
-    /// reintroduce exactly the copy this removes.
-    ///
-    /// Charset handling is unchanged and still ignores `Content-Type: charset`;
-    /// a page in a non-UTF-8 encoding produces the same mojibake it did before.
-    /// Fixing that is separate work with extraction-quality blast radius.
-    fn into_text(self) -> String {
-        String::from_utf8(self.body)
-            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
-    }
-
-    /// Consume the response and return the raw, undecoded body bytes.
-    /// Used by [`FetchClient::fetch_raw`] for binary payloads (e.g. gzipped
-    /// sitemaps) that must not be run through lossy UTF-8 decoding.
-    fn into_body(self) -> bytes::Bytes {
-        // `Bytes::from(Vec<u8>)` adopts the allocation; still no copy.
-        bytes::Bytes::from(self.body)
-    }
-}
-
-/// Internal representation of the client pool strategy.
 struct ObservedClient {
     client: wreq::Client,
     proxy: Option<String>,
@@ -340,22 +206,19 @@ pub struct FetchClient {
     cloud: Option<std::sync::Arc<crate::cloud::CloudClient>>,
     /// Ceiling on one complete `fetch`. See [`FetchConfig::total_timeout`].
     total_timeout: Option<Duration>,
+    stall: Duration,
     cache: Option<crate::cache::ResponseCache>,
     archive: Option<crate::warc::Archive>,
     redirects: Option<u32>,
+    has_referer: bool,
     #[cfg(feature = "browser")]
     render: Option<crate::render::RenderConfig>,
     #[cfg(feature = "browser")]
     headers: Vec<(String, String)>,
-    #[cfg(feature = "browser")]
     follow_redirects: bool,
 }
 
 impl FetchClient {
-    /// Run one attempt under the remaining share of the total budget.
-    ///
-    /// Returns `Err(Timeout)` if the budget is already spent, so the caller
-    /// stops retrying rather than starting an attempt it cannot finish.
     async fn within_budget<F, T>(
         &self,
         started: Instant,
@@ -375,12 +238,25 @@ impl FetchClient {
                 total.as_millis()
             )));
         }
-        match tokio::time::timeout(remaining, attempt).await {
-            Ok(res) => res,
-            Err(_) => Err(FetchError::Build(format!(
-                "fetch exceeded its {}ms budget for {url}",
-                total.as_millis()
-            ))),
+        let bytes = Arc::new(AtomicU64::new(0));
+        let attempt = BODY_BYTES.scope(bytes.clone(), attempt);
+        tokio::pin!(attempt);
+        let cap = tokio::time::Instant::from_std(started + STREAMING_BODY_CAP);
+        let mut deadline = tokio::time::Instant::now() + remaining;
+        let mut seen = 0;
+        loop {
+            if let Ok(res) = tokio::time::timeout_at(deadline, &mut attempt).await {
+                return res;
+            }
+            let now = bytes.load(Ordering::Relaxed);
+            if now == seen || tokio::time::Instant::now() >= cap {
+                return Err(FetchError::Build(format!(
+                    "fetch exceeded its {}ms budget for {url}",
+                    total.as_millis()
+                )));
+            }
+            seen = now;
+            deadline = (tokio::time::Instant::now() + self.stall).min(cap);
         }
     }
 
@@ -390,11 +266,16 @@ impl FetchClient {
         if config.render.as_ref().is_some_and(|render| render.solve)
             && !matches!(
                 config.browser,
-                BrowserProfile::Chrome | BrowserProfile::ChromeMacos | BrowserProfile::Edge
+                BrowserProfile::Chrome
+                    | BrowserProfile::ChromeMacos
+                    | BrowserProfile::Edge
+                    | BrowserProfile::Chrome149
+                    | BrowserProfile::ChromeMacos149
+                    | BrowserProfile::Edge149
             )
         {
             return Err(FetchError::Build(
-                "solving Cloudflare challenges sends Chrome's User-Agent over HTTP, so it needs the chrome, chrome-macos or edge browser profile".into(),
+                "solving Cloudflare challenges sends Chrome's User-Agent over HTTP, so it needs a chrome, chrome-macos or edge browser profile".into(),
             ));
         }
         let variants = collect_variants(&config.browser);
@@ -437,9 +318,10 @@ impl FetchClient {
                 .proxy_pool
                 .iter()
                 .map(|proxy| {
-                    let v = *variants
+                    let v = variants
                         .choose(&mut rng)
-                        .expect("collect_variants returns at least one variant");
+                        .copied()
+                        .unwrap_or(BrowserVariant::Chrome);
                     crate::tls::build_client(
                         v,
                         config.timeout,
@@ -486,15 +368,19 @@ impl FetchClient {
             pdf_mode,
             cloud: None,
             total_timeout: config.total_timeout,
+            stall: config.timeout,
             cache,
             archive: config.archive.clone(),
             redirects: (config.follow_redirects && config.archive.is_some())
                 .then_some(config.max_redirects),
+            has_referer: config
+                .headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("referer")),
             #[cfg(feature = "browser")]
             render: config.render.clone(),
             #[cfg(feature = "browser")]
             headers: config.headers.clone().into_iter().collect(),
-            #[cfg(feature = "browser")]
             follow_redirects: config.follow_redirects,
         })
     }
@@ -523,9 +409,9 @@ impl FetchClient {
         self.cloud.as_deref()
     }
 
-    /// Fetch a URL with per-site rescue paths: Reddit URLs go to
-    /// old.reddit.com, and Akamai-style challenge responses trigger a homepage
-    /// cookie warmup and a retry whose result, error included, is the answer.
+    /// Fetch a URL with per-site rescue paths: Reddit URLs are fetched as
+    /// their Atom feed (the result keeps the requested URL), and Akamai-style
+    /// challenge responses trigger a homepage cookie warmup and a retry whose result, error included, is the answer.
     /// The whole call shares one [`FetchConfig::total_timeout`]. Returns the same `FetchResult` shape as
     /// [`Self::fetch`] so every caller (CLI, MCP, OSS server, production
     /// server) benefits without shape churn.
@@ -543,15 +429,56 @@ impl FetchClient {
         url: &str,
         extra: &[(&str, &str)],
     ) -> Result<FetchResult, FetchError> {
-        let owned;
-        let url = if crate::reddit::is_reddit_url(url) {
-            owned = crate::reddit::to_old_reddit_url(url);
-            owned.as_str()
-        } else {
-            url
-        };
+        if crate::reddit::is_reddit_url(url) && !crate::reddit::is_challenge_answer(url) {
+            return crate::reddit::fetch(url, |at| async move {
+                self.fetch_with_headers(&at, extra).await
+            })
+            .await;
+        }
         self.within_budget(Instant::now(), url, async {
             let resp = self.fetch_with_headers(url, extra).await?;
+            // Some publishers/WAFs (e.g. ft.com) return 403 to direct navigations
+            // without a search-engine Referer, while serving the page when a user
+            // arrives from Google. Retry once with a cross-site Referer only when
+            // the caller did not supply one and the 403 is not an anti-bot challenge.
+            let resp = if resp.status == 403
+                && !is_challenge_html(&resp.html)
+                && !crate::cloud::is_bot_protected(&resp.html, &resp.headers)
+                && !self.has_referer
+                && !extra.iter().any(|(k, _)| k.eq_ignore_ascii_case("referer"))
+            {
+                let mut with_referer: Vec<(&str, &str)> = extra
+                    .iter()
+                    .copied()
+                    .filter(|(k, _)| !k.eq_ignore_ascii_case("sec-fetch-site"))
+                    .collect();
+                with_referer.push(("referer", "https://www.google.com/"));
+                with_referer.push(("sec-fetch-site", "cross-site"));
+                debug!(
+                    url,
+                    "HTTP 403 without Referer, retrying with search referer"
+                );
+                match self.fetch_with_headers(url, &with_referer).await {
+                    Ok(next) if next.status < 400 => next,
+                    _ => resp,
+                }
+            } else {
+                resp
+            };
+            let resp = match meta_refresh(&resp.html, &resp.url).filter(|_| resp.status < 400) {
+                Some((delay, target)) => {
+                    debug!(url, %target, "following a meta refresh");
+                    tokio::time::sleep(delay).await;
+                    match self.fetch_with_headers(&target, extra).await {
+                        Ok(next) => next,
+                        Err(e) => {
+                            debug!(url, error = %e, "meta refresh target failed");
+                            resp
+                        }
+                    }
+                }
+                None => resp,
+            };
             let Some(homepage) = extract_homepage(url).filter(|_| is_challenge_html(&resp.html))
             else {
                 return Ok(resp);
@@ -567,7 +494,8 @@ impl FetchClient {
     ///
     /// Retries once on transient failures (network errors, 429, 502-504,
     /// 520-524). The pause is 1s, or the response's `Retry-After` when it is
-    /// longer and still fits the remaining [`FetchConfig::total_timeout`].
+    /// longer and still fits the remaining [`FetchConfig::total_timeout`];
+    /// a `Retry-After` that does not fit falls back to the 1s pause.
     /// No per-site rescue logic; use [`Self::fetch_smart`] for that.
     #[instrument(skip(self), fields(url = %url))]
     pub async fn fetch(&self, url: &str) -> Result<FetchResult, FetchError> {
@@ -578,13 +506,21 @@ impl FetchClient {
         &self,
         url: &str,
         extra: &[(&str, &str)],
+        pick: Option<usize>,
     ) -> Result<FetchResult, FetchError> {
         let parsed_url = crate::url_security::validate_public_http_url(url).await?;
         let url = parsed_url.as_str();
         let start = Instant::now();
-        let client = self.pick_client(url);
+        let client = self.client_for(url, pick);
 
-        let sent: Vec<(&str, String)> = extra.iter().map(|(k, v)| (*k, v.to_string())).collect();
+        let mut sent: Vec<(&str, String)> =
+            extra.iter().map(|(k, v)| (*k, v.to_string())).collect();
+        let has_cookie = extra
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("cookie"));
+        if !has_cookie && skips_google_consent(&parsed_url) {
+            sent.push(("cookie", GOOGLE_CONSENT_DECLINED.to_string()));
+        }
         #[cfg(feature = "browser")]
         let sent = {
             let mut sent = sent;
@@ -603,15 +539,24 @@ impl FetchClient {
                     .chain(std::iter::once(cookies.as_str()))
                     .collect::<Vec<_>>()
                     .join("; ");
+                let hints: Vec<_> = crate::tls::chrome_client_hints(&agent)
+                    .into_iter()
+                    .flatten()
+                    .collect();
                 sent.retain(|(name, _)| {
-                    !name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("user-agent")
+                    !name.eq_ignore_ascii_case("cookie")
+                        && !name.eq_ignore_ascii_case("user-agent")
+                        && !hints
+                            .iter()
+                            .any(|(hint, _)| name.eq_ignore_ascii_case(hint))
                 });
                 sent.push(("cookie", cookies));
                 sent.push(("user-agent", agent));
+                sent.extend(hints);
             }
             sent
         };
-        let response = self.send(client, url, &sent).await?;
+        let response = self.send(client, url, &sent, true).await?;
         response_to_result(response, start)
     }
 
@@ -681,48 +626,79 @@ impl FetchClient {
         url: &str,
         extra: &[(&str, &str)],
     ) -> Result<FetchResult, FetchError> {
-        self.with_retries(url, || self.fetch_once_with_headers(url, extra))
+        self.with_retries(url, |pick| self.fetch_once_with_headers(url, extra, pick))
             .await
     }
 
-    async fn with_retries<F, Fut>(
-        &self,
-        url: &str,
-        mut attempt: F,
-    ) -> Result<FetchResult, FetchError>
+    /// Retries an attempt the [`Failure`] classifier calls transient. With a
+    /// proxy pool every retry leaves through a proxy this request has not
+    /// used yet, straight away and up to [`ROTATING_ATTEMPTS`] times, and a
+    /// 403 is retried too; a single exit retries once after a pause and keeps
+    /// a 403, which the same address would only get again.
+    async fn with_retries<T, F, Fut>(&self, url: &str, mut attempt: F) -> Result<T, FetchError>
     where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = Result<FetchResult, FetchError>>,
+        T: Reply,
+        F: FnMut(Option<usize>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, FetchError>>,
     {
         let started = Instant::now();
+        let rotating = self.proxy_pool_size() > 1;
+        let attempts = if rotating {
+            ROTATING_ATTEMPTS
+        } else {
+            MAX_ATTEMPTS
+        };
+        let mut tried = Vec::new();
         for attempt_no in 1.. {
-            let outcome = self.within_budget(started, url, attempt()).await;
-            let wait = match &outcome {
-                _ if attempt_no == MAX_ATTEMPTS => None,
-                Ok(result) if is_retryable_status(result.status) => {
-                    self.retry_wait(started, retry_after(&result.headers))
-                }
-                Err(e) if is_retryable_error(e) => self.retry_wait(started, None),
-                _ => None,
+            let pick = self.rotating_pick(&tried);
+            tried.extend(pick);
+            let outcome = self.within_budget(started, url, attempt(pick)).await;
+            let failure = match &outcome {
+                Ok(reply) => Failure::of_status(reply.status()),
+                Err(e) => Failure::of_error(e),
             };
-            let Some(wait) = wait else {
+            let wait = match failure {
+                _ if attempt_no == attempts => None,
+                Some(f) if f.needs_another_exit() && !rotating => None,
+                Some(_) if rotating => self.next_exit_wait(started),
+                Some(_) => {
+                    self.retry_wait(started, outcome.as_ref().ok().and_then(Reply::retry_after))
+                }
+                None => None,
+            };
+            let (Some(wait), Some(failure)) = (wait, failure) else {
                 return outcome;
             };
             match &outcome {
-                Ok(result) => warn!(
+                Ok(reply) => warn!(
                     url,
-                    status = result.status,
+                    status = reply.status(),
+                    failure = failure.label(),
                     attempt_no,
+                    rotating,
                     wait_ms = wait.as_millis() as u64,
                     "retryable status, will retry"
                 ),
-                Err(e) => {
-                    warn!(url, error = %e, attempt_no, wait_ms = wait.as_millis() as u64, "transient error, will retry")
-                }
+                Err(e) => warn!(
+                    url,
+                    error = %e,
+                    failure = failure.label(),
+                    attempt_no,
+                    rotating,
+                    wait_ms = wait.as_millis() as u64,
+                    "transient error, will retry"
+                ),
             }
             tokio::time::sleep(wait).await;
         }
         unreachable!("the loop returns on the last attempt")
+    }
+
+    fn next_exit_wait(&self, started: Instant) -> Option<Duration> {
+        let spent = self
+            .total_timeout
+            .is_some_and(|total| total.saturating_sub(started.elapsed()).is_zero());
+        (!spent).then_some(Duration::ZERO)
     }
 
     fn retry_wait(&self, started: Instant, retry_after: Option<Duration>) -> Option<Duration> {
@@ -730,7 +706,7 @@ impl FetchClient {
         let ceiling = self.total_timeout.map_or(RETRY_AFTER_CAP, |total| {
             total.saturating_sub(started.elapsed())
         });
-        (wait < ceiling).then_some(wait)
+        [wait, RETRY_PAUSE].into_iter().find(|w| *w < ceiling)
     }
 
     async fn send(
@@ -738,6 +714,7 @@ impl FetchClient {
         client: &ObservedClient,
         url: &str,
         sent: &[(&str, String)],
+        text: bool,
     ) -> Result<Response, FetchError> {
         let Some(archive) = &self.archive else {
             let mut req = client.get(url);
@@ -745,7 +722,7 @@ impl FetchClient {
                 req = req.header(*k, v.as_str());
             }
             let attempt = crate::transfer::Attempt::new(url, client.proxy.as_deref());
-            return Response::from_wreq(req.send().await?, attempt).await;
+            return Response::from_wreq(req.send().await?, attempt, text).await;
         };
         let mut headers = client.sends.clone().unwrap_or_default();
         for (name, value) in sent {
@@ -768,7 +745,7 @@ impl FetchClient {
                 req = req.redirect(crate::tls::stop_at_redirect(hops < max));
             }
             let resp = req.send().await?;
-            let response = Response::from_wreq(resp, attempt).await?;
+            let response = Response::from_wreq(resp, attempt, text).await?;
             (archive.0)(&crate::warc::Exchange {
                 url: &response.url,
                 request_headers: &headers,
@@ -813,6 +790,101 @@ impl FetchClient {
         }
     }
 
+    /// POST `body` as JSON with extra headers. One attempt within
+    /// [`FetchConfig::total_timeout`], through the same SSRF check and client
+    /// pool as [`Self::fetch`], without the cache or any rescue.
+    pub async fn post_json(
+        &self,
+        url: &str,
+        body: &str,
+        extra: &[(&str, &str)],
+    ) -> Result<FetchResult, FetchError> {
+        self.post_encoded(url, body, "application/json", extra)
+            .await
+    }
+
+    /// Submit URL-encoded fields once. Use a client with redirects disabled
+    /// so the form data cannot be resubmitted to another origin.
+    pub async fn post_form(
+        &self,
+        url: &str,
+        fields: &[(&str, &str)],
+    ) -> Result<FetchResult, FetchError> {
+        if self.follow_redirects {
+            return Err(FetchError::Build(
+                "form submission requires redirects disabled".into(),
+            ));
+        }
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(fields.iter().copied())
+            .finish();
+        self.post_encoded(url, &body, "application/x-www-form-urlencoded", &[])
+            .await
+    }
+
+    /// POST a JSON payload and return only the HTTP status code without reading
+    /// or decoding the response body.
+    ///
+    /// Intended for fire-and-forget notification receivers (webhooks) that may
+    /// return 204 No Content, non-HTML receipts (e.g. a small PNG on 202), or a
+    /// slow body. Requires `follow_redirects: false` and validates the target as
+    /// a public HTTP(S) URL.
+    pub async fn post_json_status(
+        &self,
+        url: &str,
+        body: &str,
+        extra: &[(&str, &str)],
+    ) -> Result<u16, FetchError> {
+        if self.follow_redirects {
+            return Err(FetchError::Build(
+                "webhook submission requires redirects disabled".into(),
+            ));
+        }
+        self.within_budget(Instant::now(), url, async {
+            let parsed_url = crate::url_security::validate_public_http_url(url).await?;
+            let url = parsed_url.as_str();
+            let client = self.pick_client(url);
+            let mut req = client
+                .post(url)
+                .header("content-type", "application/json")
+                .body(body.to_string());
+            for (name, value) in extra {
+                req = req.header(*name, *value);
+            }
+            let resp = req.send().await?;
+            Ok(resp.status().as_u16())
+        })
+        .await
+    }
+
+    async fn post_encoded(
+        &self,
+        url: &str,
+        body: &str,
+        content_type: &str,
+        extra: &[(&str, &str)],
+    ) -> Result<FetchResult, FetchError> {
+        self.within_budget(Instant::now(), url, async {
+            let parsed_url = crate::url_security::validate_public_http_url(url).await?;
+            let url = parsed_url.as_str();
+            let start = Instant::now();
+            let client = self.pick_client(url);
+            let mut req = client
+                .post(url)
+                .header("content-type", content_type)
+                .body(body.to_string());
+            for (name, value) in extra {
+                req = req.header(*name, *value);
+            }
+            let attempt = crate::transfer::Attempt::new(url, client.proxy.as_deref());
+            response_to_result(
+                Response::from_wreq(req.send().await?, attempt, true).await?,
+                start,
+            )
+        })
+        .await
+    }
+
     /// Fetch a URL and return the raw, undecoded response body as bytes.
     ///
     /// Unlike [`fetch`](Self::fetch), this does **not** run the body through
@@ -823,18 +895,31 @@ impl FetchClient {
     /// String path would mangle them. Callers detect the gzip magic
     /// (`0x1f 0x8b`) and gunzip before parsing.
     ///
-    /// One attempt, bounded by [`FetchConfig::total_timeout`]: callers
-    /// (sitemap discovery) already tolerate per-URL failures by skipping.
-    /// Returns `(status, body)`.
+    /// One attempt, bounded by [`FetchConfig::total_timeout`], for callers
+    /// that run their own fallback on a failure. Returns `(status, body)`.
     pub async fn fetch_raw(&self, url: &str) -> Result<(u16, bytes::Bytes), FetchError> {
-        self.within_budget(Instant::now(), url, async {
-            let parsed_url = crate::url_security::validate_public_http_url(url).await?;
-            let url = parsed_url.as_str();
-            let client = self.pick_client(url);
-            let response = self.send(client, url, &[]).await?;
-            Ok((response.status(), response.into_body()))
-        })
-        .await
+        self.within_budget(Instant::now(), url, self.fetch_raw_once(url, None))
+            .await
+    }
+
+    pub(crate) async fn fetch_raw_with_retries(
+        &self,
+        url: &str,
+    ) -> Result<(u16, bytes::Bytes), FetchError> {
+        self.with_retries(url, |pick| self.fetch_raw_once(url, pick))
+            .await
+    }
+
+    async fn fetch_raw_once(
+        &self,
+        url: &str,
+        pick: Option<usize>,
+    ) -> Result<(u16, bytes::Bytes), FetchError> {
+        let parsed_url = crate::url_security::validate_public_http_url(url).await?;
+        let url = parsed_url.as_str();
+        let client = self.client_for(url, pick);
+        let response = self.send(client, url, &[], false).await?;
+        Ok((response.status(), response.into_body()))
     }
 
     /// Fetch a URL then extract structured content.
@@ -861,6 +946,9 @@ impl FetchClient {
     /// [`Self::extract`], then, with `FetchConfig::render` set, render the
     /// page when it seems to need JavaScript and keep whichever extraction
     /// has more text. Returns the page that extraction came from.
+    ///
+    /// Runs synchronous CPU-bound extraction (HTML/DOM/QuickJS/PDF/DOCX) on
+    /// Tokio's blocking pool so async worker threads are never starved.
     pub async fn extract_page(
         &self,
         fetched: FetchResult,
@@ -871,14 +959,11 @@ impl FetchClient {
     ) {
         if let Some(solved) = self.solve_challenge(&fetched).await {
             return match solved {
-                Ok(page) => {
-                    let extracted = self.extract(&page, options);
-                    (page, extracted)
-                }
+                Ok(page) => self.extract_owned_blocking(page, options).await,
                 Err(e) => (fetched, Err(e)),
             };
         }
-        let extracted = self.extract(&fetched, options);
+        let (fetched, extracted) = self.extract_owned_blocking(fetched, options).await;
         let words = match &extracted {
             Ok(result) => result.metadata.word_count,
             Err(FetchError::Content(_)) => 0,
@@ -887,12 +972,43 @@ impl FetchClient {
         let Some(rendered) = self.render_if_needed(&fetched, words).await else {
             return (fetched, extracted);
         };
-        let from_render = self.extract(&rendered, options);
+        let (rendered, from_render) = self.extract_owned_blocking(rendered, options).await;
         let rendered_words = from_render.as_ref().map_or(0, |r| r.metadata.word_count);
         if rendered_words > words {
             (rendered, from_render)
         } else {
             (fetched, extracted)
+        }
+    }
+
+    async fn extract_owned_blocking(
+        &self,
+        fetched: FetchResult,
+        options: &webclaw_core::ExtractionOptions,
+    ) -> (
+        FetchResult,
+        Result<webclaw_core::ExtractionResult, FetchError>,
+    ) {
+        let opts = options.clone();
+        let pdf_mode = self.pdf_mode.clone();
+        match tokio::task::spawn_blocking(move || {
+            let res = extract_result(&fetched, &opts, pdf_mode);
+            (fetched, res)
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(e) => (
+                FetchResult {
+                    url: String::new(),
+                    status: 0,
+                    html: String::new(),
+                    headers: http::HeaderMap::new(),
+                    elapsed: Duration::ZERO,
+                    document_bytes: None,
+                },
+                Err(FetchError::Build(format!("extraction worker failed: {e}"))),
+            ),
         }
     }
 
@@ -944,24 +1060,7 @@ impl FetchClient {
         fetched: &FetchResult,
         options: &webclaw_core::ExtractionOptions,
     ) -> Result<webclaw_core::ExtractionResult, FetchError> {
-        FetchError::check_status(fetched.status)?;
-        if fetched.document_bytes.is_some() {
-            return extract_fetched(fetched, options, self.pdf_mode.clone());
-        }
-        if crate::linkedin::is_linkedin_post(&fetched.url)
-            && let Some(result) =
-                crate::linkedin::extract_linkedin_post(&fetched.html, &fetched.url)
-        {
-            return Ok(result);
-        }
-        let extraction = extract_fetched(fetched, options, self.pdf_mode.clone())?;
-        if let Some(issue) = webclaw_core::quality::content_issue(&extraction)
-            && (issue != webclaw_core::quality::ContentIssue::Empty
-                || !webclaw_core::quality::allows_empty_content(&fetched.html, options))
-        {
-            return Err(issue.into());
-        }
-        Ok(extraction)
+        extract_result(fetched, options, self.pdf_mode.clone())
     }
 
     /// Fetch multiple URLs concurrently with bounded parallelism.
@@ -1089,6 +1188,26 @@ impl FetchClient {
         }
     }
 
+    fn rotating_pick(&self, tried: &[usize]) -> Option<usize> {
+        use rand::Rng;
+        let ClientPool::Rotating { clients } = &self.pool else {
+            return None;
+        };
+        let n = clients.len();
+        let start = rand::thread_rng().gen_range(0..n);
+        (0..n)
+            .map(|k| (start + k) % n)
+            .find(|i| !tried.contains(i))
+            .or(Some(start))
+    }
+
+    fn client_for(&self, url: &str, pick: Option<usize>) -> &ObservedClient {
+        match (&self.pool, pick) {
+            (ClientPool::Rotating { clients }, Some(i)) if i < clients.len() => &clients[i],
+            _ => self.pick_client(url),
+        }
+    }
+
     /// Pick a client from the pool for a given URL.
     fn pick_client(&self, url: &str) -> &ObservedClient {
         match &self.pool {
@@ -1118,6 +1237,10 @@ impl FetchClient {
 
 #[async_trait::async_trait]
 impl crate::fetcher::Fetcher for FetchClient {
+    async fn fetch_reddit_thread(&self, url: &str) -> Result<FetchResult, FetchError> {
+        self.fetch_smart(url).await
+    }
+
     async fn fetch(&self, url: &str) -> Result<FetchResult, FetchError> {
         FetchClient::fetch(self, url).await
     }
@@ -1128,6 +1251,15 @@ impl crate::fetcher::Fetcher for FetchClient {
         headers: &[(&str, &str)],
     ) -> Result<FetchResult, FetchError> {
         FetchClient::fetch_with_headers(self, url, headers).await
+    }
+
+    async fn post_json(
+        &self,
+        url: &str,
+        body: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<FetchResult, FetchError> {
+        FetchClient::post_json(self, url, body, headers).await
     }
 
     fn cloud(&self) -> Option<&crate::cloud::CloudClient> {
@@ -1168,36 +1300,15 @@ fn collect_variants(profile: &BrowserProfile) -> Vec<BrowserVariant> {
         BrowserProfile::Safari => vec![BrowserVariant::Safari],
         BrowserProfile::Edge => vec![BrowserVariant::Edge],
         BrowserProfile::SafariIos => vec![BrowserVariant::SafariIos26],
+        BrowserProfile::Chrome149 => vec![BrowserVariant::Chrome149],
+        BrowserProfile::ChromeMacos149 => vec![BrowserVariant::ChromeMacos149],
+        BrowserProfile::Edge149 => vec![BrowserVariant::Edge149],
+        BrowserProfile::Firefox151 => vec![BrowserVariant::Firefox151],
+        BrowserProfile::Safari26 => vec![BrowserVariant::Safari26],
     }
 }
 
 /// Convert a buffered Response into a FetchResult.
-fn response_to_result(response: Response, start: Instant) -> Result<FetchResult, FetchError> {
-    let status = response.status();
-    let final_url = response.url().to_string();
-    let headers = response.headers().clone();
-    let binary = is_pdf_content_type(&headers)
-        || response.body().starts_with(b"%PDF-")
-        || crate::document::is_document_content_type(&headers, &final_url).is_some();
-    let (html, document_bytes) = if binary {
-        (String::new(), Some(bytes::Bytes::from(response.body)))
-    } else {
-        (response.into_text(), None)
-    };
-    let elapsed = start.elapsed();
-
-    debug!(status, elapsed_ms = %elapsed.as_millis(), "fetch complete");
-
-    Ok(FetchResult {
-        document_bytes,
-        html,
-        status,
-        url: final_url,
-        headers,
-        elapsed,
-    })
-}
-
 /// Extract the host from a URL, returning empty string on parse failure.
 fn extract_host(url: &str) -> String {
     url::Url::parse(url)
@@ -1222,60 +1333,28 @@ fn pick_random(clients: &[ObservedClient]) -> &ObservedClient {
     &clients[idx]
 }
 
-const MAX_ATTEMPTS: usize = 2;
-const RETRY_PAUSE: Duration = Duration::from_secs(1);
-const RETRY_AFTER_CAP: Duration = Duration::from_secs(30);
+const ROTATING_ATTEMPTS: usize = 3;
 
-// ponytail: delta-seconds only; the HTTP-date form falls back to RETRY_PAUSE. Parse it if a target needs it.
-fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
-    let value = headers.get(http::header::RETRY_AFTER)?.to_str().ok()?;
-    value.trim().parse().ok().map(Duration::from_secs)
-}
-
-/// Status codes worth retrying: server errors + rate limiting.
-fn is_retryable_status(status: u16) -> bool {
-    status == 429
-        || status == 502
-        || status == 503
-        || status == 504
-        || status == 520
-        || status == 521
-        || status == 522
-        || status == 523
-        || status == 524
-}
-
-/// Errors worth retrying: network/connection failures (not client errors).
-fn is_retryable_error(err: &FetchError) -> bool {
-    matches!(err, FetchError::Request(_) | FetchError::BodyDecode(_))
-}
-
-fn is_pdf_content_type(headers: &http::HeaderMap) -> bool {
-    headers
-        .get("content-type")
-        .and_then(|ct| ct.to_str().ok())
-        .map(|ct| {
-            let mime = ct.split(';').next().unwrap_or("").trim();
-            mime.eq_ignore_ascii_case("application/pdf")
-        })
-        .unwrap_or(false)
-}
-
-/// Same as `is_challenge_response`, operating on a body string directly
-/// so callers holding a `FetchResult` can reuse the heuristic.
-fn is_challenge_html(html: &str) -> bool {
-    let len = html.len();
-    if len > 15_000 || len == 0 {
-        return false;
+trait Reply {
+    fn status(&self) -> u16;
+    fn retry_after(&self) -> Option<Duration> {
+        None
     }
-    let lower = html.to_lowercase();
-    if lower.contains("<title>challenge page</title>") {
-        return true;
+}
+
+impl Reply for FetchResult {
+    fn status(&self) -> u16 {
+        self.status
     }
-    if lower.contains("bazadebezolkohpepadr") && len < 5_000 {
-        return true;
+    fn retry_after(&self) -> Option<Duration> {
+        retry_after(&self.headers)
     }
-    false
+}
+
+impl Reply for (u16, bytes::Bytes) {
+    fn status(&self) -> u16 {
+        self.0
+    }
 }
 
 /// Extract the homepage URL (scheme + host[:port]) from a full URL.
@@ -1290,41 +1369,6 @@ fn extract_homepage(url: &str) -> Option<String> {
         }
     })
 }
-
-/// Convert a webclaw-pdf PdfResult into a webclaw-core ExtractionResult.
-fn pdf_to_extraction_result(
-    pdf: &webclaw_pdf::PdfResult,
-    url: &str,
-) -> webclaw_core::ExtractionResult {
-    let markdown = webclaw_pdf::to_markdown(pdf);
-    let word_count = markdown.split_whitespace().count();
-
-    webclaw_core::ExtractionResult {
-        metadata: webclaw_core::Metadata {
-            title: pdf.metadata.title.clone(),
-            description: pdf.metadata.subject.clone(),
-            author: pdf.metadata.author.clone(),
-            published_date: None,
-            language: None,
-            url: Some(url.to_string()),
-            site_name: None,
-            image: None,
-            favicon: None,
-            word_count,
-        },
-        content: webclaw_core::Content {
-            markdown,
-            plain_text: pdf.text.clone(),
-            links: Vec::new(),
-            images: Vec::new(),
-            code_blocks: Vec::new(),
-            raw_html: None,
-        },
-        domain_data: None,
-        structured_data: vec![],
-    }
-}
-
 /// Collect spawned tasks and reorder results to match input order.
 async fn collect_ordered<T>(
     handles: Vec<tokio::task::JoinHandle<(usize, T)>>,
@@ -1349,6 +1393,204 @@ async fn collect_ordered<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_text_source_files_are_returned_verbatim() {
+        let source = "@model HomeVm\n<div class=\"row\">\n  @foreach (var v in Model.Vehicles) { <span>@v.Name</span> }\n</div>\n";
+        let mut response = resp_with_body(source.as_bytes().to_vec());
+        response
+            .headers
+            .insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
+        let fetched = response_to_result(response, Instant::now()).unwrap();
+        let result = fetched.extract_with_options(&Default::default()).unwrap();
+        assert_eq!(result.content.markdown, source);
+        assert!(result.metadata.word_count > 5);
+
+        let mut mislabeled = resp_with_body(
+            b"<!DOCTYPE html><html><body><p>Hello there friend</p></body></html>".to_vec(),
+        );
+        mislabeled
+            .headers
+            .insert("content-type", "text/plain".parse().unwrap());
+        let fetched = response_to_result(mislabeled, Instant::now()).unwrap();
+        let result = fetched.extract_with_options(&Default::default()).unwrap();
+        assert!(!result.content.markdown.contains("<p>"));
+    }
+
+    #[test]
+    fn json_bodies_come_back_as_json() {
+        let body = r#"[{"id":18446744073709551617,"price":1.10,"description":"<table><tr><td><p>cell<\/p><\/td><\/tr>"}]"#;
+        let mut response = resp_with_body(body.as_bytes().to_vec());
+        response.headers.insert(
+            "content-type",
+            "application/json; charset=UTF-8".parse().unwrap(),
+        );
+        let fetched = response_to_result(response, Instant::now()).unwrap();
+        let result = fetched.extract_with_options(&Default::default()).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&result.content.plain_text).unwrap();
+        assert!(
+            result
+                .content
+                .plain_text
+                .contains(r#""id":18446744073709551617,"price":1.10"#)
+        );
+        assert_eq!(
+            parsed[0]["description"],
+            "<table><tr><td><p>cell</p></td></tr>"
+        );
+        assert!(result.content.markdown.starts_with("```json\n"));
+
+        let token = webclaw_core::CancelToken::new();
+        token.cancel();
+        let cancelled = fetched.extract_with_options(&webclaw_core::ExtractionOptions {
+            cancel: Some(token),
+            ..Default::default()
+        });
+        assert!(matches!(
+            cancelled,
+            Err(FetchError::Extraction(
+                webclaw_core::ExtractError::Cancelled
+            ))
+        ));
+
+        let mut html_labeled_json =
+            resp_with_body(b"<html><body><p>not json</p></body></html>".to_vec());
+        html_labeled_json
+            .headers
+            .insert("content-type", "application/json".parse().unwrap());
+        let fetched = response_to_result(html_labeled_json, Instant::now()).unwrap();
+        let result = fetched.extract_with_options(&Default::default()).unwrap();
+        assert!(!result.content.markdown.starts_with("```json"));
+    }
+
+    #[test]
+    fn google_hosts_get_the_declined_consent_cookie() {
+        for host in [
+            "https://chromewebstore.google.com/detail/x",
+            "https://www.google.de/maps",
+            "https://www.youtube.com/watch?v=x",
+        ] {
+            assert!(
+                skips_google_consent(&url::Url::parse(host).unwrap()),
+                "{host}"
+            );
+        }
+        for host in ["https://googleblog.example/", "https://example.com/google"] {
+            assert!(
+                !skips_google_consent(&url::Url::parse(host).unwrap()),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn executables_and_other_binaries_are_refused_not_extracted() {
+        let mut exe =
+            b"MZ\x90\x00\x03\x00\x00\x00\x04\x00This program cannot be run in DOS mode.".to_vec();
+        exe.extend(std::iter::repeat_n(0u8, 64));
+        let mut response = resp_with_body(exe);
+        response
+            .headers
+            .insert("content-type", "application/octet-stream".parse().unwrap());
+        let fetched = response_to_result(response, Instant::now()).unwrap();
+        let err = fetched
+            .extract_with_options(&Default::default())
+            .unwrap_err();
+        assert!(
+            matches!(&err, FetchError::Binary(mime) if mime == "application/octet-stream"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn unextractable_binary_is_detected_from_the_first_bytes() {
+        let typed = |ct: &str| {
+            let mut h = http::HeaderMap::new();
+            h.insert("content-type", ct.parse().unwrap());
+            h
+        };
+        let mut exe = b"MZ\x90\x00\x03\x00\x00\x00".to_vec();
+        exe.resize(1024, 0);
+        let octet = typed("application/octet-stream");
+        assert!(is_unextractable_binary(
+            &octet,
+            "https://example.com/setup.exe",
+            &exe
+        ));
+        assert!(is_unextractable_binary(
+            &typed("image/png"),
+            "https://example.com/a",
+            &exe
+        ));
+        assert!(is_unextractable_binary(
+            &http::HeaderMap::new(),
+            "https://example.com/a",
+            &exe
+        ));
+        assert!(!is_unextractable_binary(
+            &octet,
+            "https://example.com/r",
+            b"%PDF-1.7\x00\x00"
+        ));
+        assert!(!is_unextractable_binary(
+            &octet,
+            "https://example.com/r.xlsx",
+            &exe
+        ));
+        assert!(!is_unextractable_binary(
+            &typed("text/html"),
+            "https://example.com/",
+            &exe
+        ));
+        assert!(!is_unextractable_binary(
+            &octet,
+            "https://example.com/",
+            b"<html><body>hi</body></html>"
+        ));
+        assert_eq!(
+            Failure::of_error(&FetchError::Binary("application/octet-stream".into())),
+            None
+        );
+    }
+
+    #[test]
+    fn office_formats_without_an_extractor_are_not_exempt_as_xml() {
+        let mut h = http::HeaderMap::new();
+        h.insert(
+            "content-type",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                .parse()
+                .unwrap(),
+        );
+        let mut pptx = b"PK\x03\x04\x14\x00\x06\x00".to_vec();
+        pptx.resize(1024, 0);
+        assert!(is_unextractable_binary(
+            &h,
+            "https://example.com/deck",
+            &pptx
+        ));
+    }
+
+    #[test]
+    fn declared_media_types_are_binary_without_a_nul_byte() {
+        let typed = |ct: &str| {
+            let mut h = http::HeaderMap::new();
+            h.insert("content-type", ct.parse().unwrap());
+            h
+        };
+        let head = [0xFFu8; 1024];
+        for ct in ["image/jpeg", "video/mp4", "audio/mpeg", "font/woff2"] {
+            assert!(
+                is_unextractable_binary(&typed(ct), "https://example.com/a", &head),
+                "{ct}"
+            );
+        }
+        assert!(!is_unextractable_binary(
+            &typed("image/svg+xml"),
+            "https://example.com/a.svg",
+            b"<svg xmlns='http://www.w3.org/2000/svg'></svg>"
+        ));
+    }
 
     #[test]
     fn binary_response_retains_original_bytes_and_rejects_invalid_pdf() {
@@ -1596,6 +1838,109 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires local TCP sockets and public DNS"]
+    async fn smart_fetch_follows_a_meta_refresh_with_the_cookies_it_set() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let refresh = "<html><head><meta http-equiv=\"refresh\" content=\"0; URL='/shop?verify=abc'\"></head><body></body></html>";
+        let wire = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for reply in [
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: gate=open; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{refresh}",
+                    refresh.len()
+                ),
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 14\r\nConnection: close\r\n\r\n<p>catalog</p>".to_string(),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = Vec::new();
+                while !buffer.ends_with(b"\r\n\r\n") {
+                    let mut chunk = [0; 4096];
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    assert!(n > 0);
+                    buffer.extend_from_slice(&chunk[..n]);
+                }
+                requests.push(String::from_utf8(buffer).unwrap().to_ascii_lowercase());
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        let client = FetchClient::new(FetchConfig {
+            proxy: Some(proxy),
+            headers: HashMap::new(),
+            ..Default::default()
+        })
+        .unwrap();
+        let page = client.fetch_smart("http://example.com/shop").await.unwrap();
+        let wire = wire.await.unwrap();
+        assert_eq!(page.html, "<p>catalog</p>");
+        assert!(
+            wire[1].starts_with("get http://example.com/shop?verify=abc "),
+            "{}",
+            wire[1]
+        );
+        assert!(wire[1].contains("cookie: gate=open\r\n"), "{}", wire[1]);
+    }
+
+    #[test]
+    fn meta_refresh_only_follows_short_visible_redirects_elsewhere() {
+        let base = "https://example.com/a";
+        let page = |meta: &str| format!("<html><head>{meta}</head><body></body></html>");
+        assert_eq!(
+            meta_refresh(
+                &page(r#"<meta http-equiv="refresh" content="5; URL='/a?t=1'">"#),
+                base
+            ),
+            Some((
+                Duration::from_secs(5),
+                "https://example.com/a?t=1".to_string()
+            ))
+        );
+        assert_eq!(
+            meta_refresh(
+                &page(r#"<META HTTP-EQUIV=Refresh CONTENT="0;url=https://example.org/new">"#),
+                base
+            ),
+            Some((Duration::ZERO, "https://example.org/new".to_string()))
+        );
+        assert_eq!(
+            meta_refresh(
+                &page(
+                    r#"<noscript><meta http-equiv="refresh" content="0;url=/no-js.html"></noscript>"#
+                ),
+                base
+            ),
+            None
+        );
+        assert_eq!(
+            meta_refresh(&page(r#"<meta http-equiv="refresh" content="300">"#), base),
+            None
+        );
+        assert_eq!(
+            meta_refresh(
+                &page(r#"<meta http-equiv="refresh" content="60;url=/b">"#),
+                base
+            ),
+            None
+        );
+        assert_eq!(
+            meta_refresh(
+                &page(r#"<meta http-equiv="refresh" content="0;url=/a">"#),
+                base
+            ),
+            None
+        );
+        assert_eq!(
+            meta_refresh(
+                &page(r#"<meta http-equiv="refresh" content="0;url=javascript:alert(1)">"#),
+                base
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local TCP sockets and public DNS"]
     async fn too_many_redirects_fail_the_same_way_with_an_archive() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut outcomes = Vec::new();
@@ -1695,6 +2040,26 @@ mod tests {
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
+    #[tokio::test]
+    async fn forms_require_a_non_redirecting_client_and_a_public_target() {
+        let default = FetchClient::new(FetchConfig::default()).unwrap();
+        assert!(
+            matches!(default.post_form("https://example.com/", &[]).await,
+            Err(FetchError::Build(message)) if message.contains("redirects disabled"))
+        );
+        let client = FetchClient::new(FetchConfig {
+            follow_redirects: false,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            client
+                .post_form("http://127.0.0.1/", &[("cursor", "test")])
+                .await
+                .is_err()
+        );
+    }
+
     #[test]
     fn redirect_settings_are_part_of_the_cache_key() {
         let dir = tempfile::tempdir().unwrap();
@@ -1712,6 +2077,41 @@ mod tests {
                 .key("https://example.com/", &[])
         };
         assert_ne!(key(true), key(false));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local TCP sockets"]
+    async fn binary_body_shorter_than_the_sniff_window_is_rejected() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            let body = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+        });
+        let url = format!("http://{addr}/icon");
+        let attempt = crate::transfer::Attempt::new(&url, None);
+        let response = wreq::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(&url)
+            .send()
+            .await
+            .unwrap();
+        assert!(matches!(
+            Response::from_wreq(response, attempt, true).await,
+            Err(FetchError::Binary(_))
+        ));
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -1745,7 +2145,7 @@ mod tests {
                 .send()
                 .await
                 .unwrap();
-            assert!(Response::from_wreq(response, attempt).await.is_err());
+            assert!(Response::from_wreq(response, attempt, true).await.is_err());
         })
         .await;
         server.await.unwrap();
@@ -1814,9 +2214,6 @@ mod tests {
 
     #[test]
     fn total_timeout_defaults_to_twice_the_per_attempt_timeout() {
-        // The client applies `timeout` twice per attempt (head, then a fresh
-        // one for the body), so 2x keeps a single slow-but-successful fetch
-        // intact while stopping the retry loop from compounding it.
         let c = FetchConfig::default();
         assert_eq!(c.timeout, Duration::from_secs(12));
         assert_eq!(c.total_timeout, Some(Duration::from_secs(24)));
@@ -1876,6 +2273,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn within_budget_lets_a_body_that_keeps_arriving_finish() {
+        let client = FetchClient::new(FetchConfig {
+            timeout: Duration::from_millis(60),
+            total_timeout: Some(Duration::from_millis(50)),
+            ..Default::default()
+        })
+        .expect("build client");
+        let res: Result<u8, FetchError> = client
+            .within_budget(Instant::now(), "https://example.com", async {
+                for _ in 0..15 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    note_body_bytes(1024);
+                }
+                Ok(7)
+            })
+            .await;
+        assert_eq!(res.expect("a steady body must not be cut at the budget"), 7);
+    }
+
+    async fn trickle_server(chunks: usize, gap: Duration) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let len = chunks * 1000;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {len}\r\n\r\n"
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            for _ in 0..chunks {
+                tokio::time::sleep(gap).await;
+                if socket.write_all(&[b'a'; 1000]).await.is_err() {
+                    return;
+                }
+            }
+        });
+        format!("http://127.0.0.1:{port}/")
+    }
+
+    #[tokio::test]
+    async fn fetch_finishes_a_trickling_body_past_the_total_budget() {
+        let proxy = trickle_server(20, Duration::from_millis(30)).await;
+        let client = FetchClient::new(FetchConfig {
+            proxy: Some(proxy),
+            timeout: Duration::from_millis(200),
+            total_timeout: Some(Duration::from_millis(250)),
+            ..Default::default()
+        })
+        .unwrap();
+        let result = client.fetch("http://93.184.215.14/").await;
+        assert_eq!(
+            result.expect("a steady body must finish").html.len(),
+            20_000
+        );
+    }
+
+    #[tokio::test]
+    async fn within_budget_cuts_a_body_that_stalls() {
+        let client = FetchClient::new(FetchConfig {
+            timeout: Duration::from_millis(60),
+            total_timeout: Some(Duration::from_millis(50)),
+            ..Default::default()
+        })
+        .expect("build client");
+        let began = Instant::now();
+        let res: Result<u8, FetchError> = client
+            .within_budget(Instant::now(), "https://example.com", async {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                note_body_bytes(1024);
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(7)
+            })
+            .await;
+        assert!(res.is_err());
+        assert!(began.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
     async fn no_total_timeout_restores_uncapped_behaviour() {
         let client = FetchClient::new(FetchConfig {
             total_timeout: None,
@@ -1921,7 +2399,7 @@ mod tests {
         let responses = std::sync::Mutex::new(responses);
         let began = Instant::now();
         let outcome = client
-            .with_retries("https://example.com/", || {
+            .with_retries("https://example.com/", |_| {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let next = responses.lock().unwrap().pop().unwrap();
                 async move { next }
@@ -1944,8 +2422,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn returns_the_rate_limited_response_when_retry_after_exceeds_the_budget() {
+    async fn retries_after_the_short_pause_when_retry_after_exceeds_the_budget() {
         let client = client_with_budget(Some(Duration::from_secs(3)));
+        let (outcome, calls, waited) = run_retries(
+            &client,
+            vec![Ok(canned(429, Some("120"))), Ok(canned(200, None))],
+        )
+        .await;
+        assert_eq!(outcome.unwrap().status, 200);
+        assert_eq!(calls, 2);
+        assert!(waited >= RETRY_PAUSE && waited < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn returns_the_rate_limited_response_when_no_pause_fits_the_budget() {
+        let client = client_with_budget(Some(Duration::from_millis(500)));
         let (outcome, calls, waited) =
             run_retries(&client, vec![Ok(canned(429, Some("120")))]).await;
         assert_eq!(outcome.unwrap().status, 429);
@@ -1956,9 +2447,14 @@ mod tests {
     #[tokio::test]
     async fn caps_retry_after_when_there_is_no_budget() {
         let client = client_with_budget(None);
-        let (outcome, calls, _) = run_retries(&client, vec![Ok(canned(503, Some("3600")))]).await;
+        let (outcome, calls, waited) = run_retries(
+            &client,
+            vec![Ok(canned(503, Some("3600"))), Ok(canned(503, None))],
+        )
+        .await;
         assert_eq!(outcome.unwrap().status, 503);
-        assert_eq!(calls, 1);
+        assert_eq!(calls, 2);
+        assert!(waited < Duration::from_secs(2));
     }
 
     #[tokio::test]
@@ -1975,6 +2471,110 @@ mod tests {
         assert!(matches!(outcome, Err(FetchError::BodyDecode(m)) if m == "reset again"));
         assert_eq!(calls, 2);
         assert!(waited >= RETRY_PAUSE);
+    }
+
+    fn rotating_client(proxies: usize) -> FetchClient {
+        FetchClient::new(FetchConfig {
+            proxy_pool: (1..=proxies)
+                .map(|port| format!("http://127.0.0.1:{port}"))
+                .collect(),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    async fn run_rotating(
+        client: &FetchClient,
+        mut responses: Vec<Result<FetchResult, FetchError>>,
+    ) -> (
+        Result<FetchResult, FetchError>,
+        Vec<Option<usize>>,
+        Duration,
+    ) {
+        responses.reverse();
+        let picks = std::sync::Mutex::new(Vec::new());
+        let responses = std::sync::Mutex::new(responses);
+        let began = Instant::now();
+        let outcome = client
+            .with_retries("https://example.com/", |pick| {
+                picks.lock().unwrap().push(pick);
+                let next = responses.lock().unwrap().pop().unwrap();
+                async move { next }
+            })
+            .await;
+        (outcome, picks.into_inner().unwrap(), began.elapsed())
+    }
+
+    #[tokio::test]
+    async fn a_proxy_pool_retries_a_403_through_three_different_proxies() {
+        let client = rotating_client(5);
+        let (outcome, picks, waited) = run_rotating(
+            &client,
+            vec![
+                Ok(canned(403, None)),
+                Ok(canned(429, Some("30"))),
+                Ok(canned(200, None)),
+            ],
+        )
+        .await;
+        assert_eq!(outcome.unwrap().status, 200);
+        assert_eq!(picks.len(), 3);
+        let mut distinct: Vec<_> = picks.iter().map(|p| p.unwrap()).collect();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 3, "{picks:?}");
+        assert!(
+            waited < RETRY_PAUSE,
+            "a new exit should not wait: {waited:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_proxy_pool_gives_up_after_three_attempts_and_returns_the_last_answer() {
+        let client = rotating_client(5);
+        let (outcome, picks, _) = run_rotating(
+            &client,
+            vec![
+                Err(FetchError::BodyDecode("reset".into())),
+                Ok(canned(502, None)),
+                Ok(canned(403, None)),
+            ],
+        )
+        .await;
+        assert_eq!(outcome.unwrap().status, 403);
+        assert_eq!(picks.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_two_proxy_pool_reuses_a_proxy_only_after_trying_both() {
+        let client = rotating_client(2);
+        let (_, picks, _) = run_rotating(
+            &client,
+            vec![
+                Ok(canned(503, None)),
+                Ok(canned(503, None)),
+                Ok(canned(503, None)),
+            ],
+        )
+        .await;
+        assert_eq!(picks.len(), 3);
+        assert_ne!(picks[0], picks[1]);
+    }
+
+    #[tokio::test]
+    async fn a_single_exit_keeps_a_403_because_the_same_address_would_get_it_again() {
+        let client = client_with_budget(Some(Duration::from_secs(24)));
+        let (outcome, calls, _) = run_retries(&client, vec![Ok(canned(403, None))]).await;
+        assert_eq!(outcome.unwrap().status, 403);
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test]
+    async fn a_proxy_pool_does_not_retry_a_final_status() {
+        let client = rotating_client(5);
+        let (outcome, picks, _) = run_rotating(&client, vec![Ok(canned(404, None))]).await;
+        assert_eq!(outcome.unwrap().status, 404);
+        assert_eq!(picks.len(), 1);
     }
 
     #[tokio::test]
@@ -2033,6 +2633,42 @@ mod tests {
                 &body[..body.len().min(24)]
             );
         }
+    }
+
+    #[test]
+    fn into_text_decodes_the_declared_charset_when_the_body_is_not_utf8() {
+        let with_type = |content_type: &str, body: Vec<u8>| {
+            let mut resp = resp_with_body(body);
+            resp.headers
+                .insert("content-type", content_type.parse().unwrap());
+            resp.into_text()
+        };
+        let (sjis, _, _) = encoding_rs::SHIFT_JIS.encode("<p>Akihabara (秋葉原)</p>");
+        assert_eq!(
+            with_type("text/html;charset=shift-jis", sjis.to_vec()),
+            "<p>Akihabara (秋葉原)</p>"
+        );
+
+        let latin = b"<html><head><meta charset=\"windows-1252\"></head><p>caf\xe9 \x93hi\x94</p>";
+        assert_eq!(
+            resp_with_body(latin.to_vec()).into_text(),
+            "<html><head><meta charset=\"windows-1252\"></head><p>café “hi”</p>"
+        );
+        let http_equiv = b"<meta http-equiv=\"Content-Type\" content=\"text/html; charset=ISO-8859-1\"><p>Z\xfcrich</p>";
+        assert!(
+            resp_with_body(http_equiv.to_vec())
+                .into_text()
+                .ends_with("<p>Zürich</p>")
+        );
+
+        assert_eq!(
+            with_type("text/html; charset=iso-8859-1", "café".as_bytes().to_vec()),
+            "café"
+        );
+        assert_eq!(
+            with_type("text/html; charset=utf-8", b"bad \xff byte".to_vec()),
+            "bad \u{fffd} byte"
+        );
     }
 
     #[test]

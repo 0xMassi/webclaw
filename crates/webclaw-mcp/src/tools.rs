@@ -125,7 +125,7 @@ fn actions_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
 pub struct ScrapeParams {
     /// URL to scrape
     pub url: String,
-    /// Output format: "markdown" (default), "llm", "text", or "json"
+    /// Output format: "markdown" (default), "llm", "text", "json", or "raw_html" for the page's full HTML, with its meta tags, JSON-LD and inline scripts, instead of extracted content. Raw HTML is often hundreds of KB, far larger than the markdown
     pub format: Option<String>,
     /// CSS selectors to include (only extract matching elements)
     pub include_selectors: Option<Vec<String>>,
@@ -138,13 +138,13 @@ pub struct ScrapeParams {
     pub browser: Option<String>,
     /// Cookies to send with the request (e.g. ["name=value", "session=abc123"]). When the server keeps a browser profile (WEBCLAW_BROWSER_PROFILE), they are saved in it for this URL and sent on later calls too
     pub cookies: Option<Vec<String>>,
-    /// JavaScript rendering in a local Chrome: "auto" (default) renders pages whose content needs it, "always" renders every page that runs scripts, "never" skips it
+    /// JavaScript rendering: "auto" (default) renders pages whose content needs it, "always" renders every page that runs scripts, "never" skips it. Pages render in a local Chrome when this server has browser support, otherwise through the hosted API when WEBCLAW_API_KEY is set
     pub render: Option<String>,
     /// When rendering, also wait until an element matching this CSS selector exists
     pub wait_for: Option<String>,
-    /// When rendering, skip these resources so pages download less: a comma list of "images", "fonts" and "media", or "none"
+    /// When rendering, skip these resources so pages download less: a comma list of "images", "fonts" and "media", or "none". Pages rendered through the hosted API ignore it
     pub block: Option<String>,
-    /// Get past a Cloudflare challenge page in the local Chrome: wait for it to clear or click its checkbox, then read the page it leads to. A Turnstile checkbox in any page that gets rendered is clicked too
+    /// Get past a Cloudflare challenge page in the local Chrome: wait for it to clear or click its checkbox, then read the page it leads to. A Turnstile checkbox in any page that gets rendered is clicked too. A server without browser support reads the page through the hosted API instead when WEBCLAW_API_KEY is set
     #[serde(default, deserialize_with = "deser_opt_bool_or_str")]
     pub solve: Option<bool>,
     /// A question: keep only the parts of the page that answer it, under their headings
@@ -158,14 +158,15 @@ pub struct ScrapeParams {
     /// Move link and image URLs out of the markdown into a numbered Links list at the end: `[text](url)` becomes `text[^1]` and a URL used twice keeps one number. Works with the markdown format and the markdown inside "json", not with chunk
     #[serde(default, deserialize_with = "deser_opt_bool_or_str")]
     pub citations: Option<bool>,
-    /// Steps to run in the local browser once the page has loaded, before it is read. The page is always rendered when this is set. Each step is an object with a "type", as in the hosted API: {"type": "click", "selector": CSS} with optionally "nth": index from 0, "all": true, or "repeat": N to keep clicking a "load more" button until it is gone; {"type": "type", "selector": CSS, "value": "..."}; {"type": "press", "key": "Enter"}; {"type": "scroll"} to the end, optionally with "direction": "down" or "up", "amount": pixels, "selector" for a scrollable element, and "repeat": N to keep scrolling until the page stops growing; {"type": "wait", "milliseconds": 1000}; {"type": "waitForSelector", "selector": CSS, "timeout": 10000}; {"type": "executeJavascript", "code": "JavaScript expression"} whose value is returned as js_results. A failing step fails the call and its number is in the error
+    /// Steps to run in the browser once the page has loaded, before it is read. The page is always rendered when this is set. Each step is an object with a "type", as in the hosted API: {"type": "click", "selector": CSS} with optionally "nth": index from 0, "all": true, or "repeat": N to keep clicking a "load more" button until it is gone; {"type": "type", "selector": CSS, "value": "..."}; {"type": "press", "key": "Enter"}; {"type": "scroll"} to the end, optionally with "direction": "down" or "up", "amount": pixels, "selector" for a scrollable element, and "repeat": N to keep scrolling until the page stops growing; {"type": "wait", "milliseconds": 1000}; {"type": "waitForSelector", "selector": CSS, "timeout": 10000}; {"type": "executeJavascript", "code": "JavaScript expression"} whose value is returned as js_results. A failing step fails the call and its number is in the error. A server without browser support runs the steps through the hosted API when WEBCLAW_API_KEY is set, without nth, all, repeat or a scroll selector
+    #[serde(default)]
     #[schemars(schema_with = "actions_schema")]
     pub actions: Option<Vec<serde_json::Value>>,
-    /// Render the page and also return the responses it loaded whose URL matches this regular expression, "" for all: url, method, status, resource_type, mime_type, request_headers and the body of text responses (at most 100 responses, each body cut to 100 KB and all bodies together to 1 MB). Single-page apps load their data as JSON this way, often cleaner than the page. Runs after `actions`, so it also catches what they trigger
+    /// Render the page in the local Chrome (needs a server with browser support) and also return the responses it loaded whose URL matches this regular expression, "" for all: url, method, status, resource_type, mime_type, request_headers and the body of text responses (at most 100 responses, each body cut to 100 KB and all bodies together to 1 MB). Single-page apps load their data as JSON this way, often cleaner than the page. Runs after `actions`, so it also catches what they trigger
     pub capture_network: Option<String>,
     /// With `capture_network`, the resource types to keep: a comma list such as "xhr,fetch" (the default), "document", "script", or "all"
     pub capture_types: Option<String>,
-    /// With `capture_network`, also keep request headers that carry credentials, such as Authorization or API keys (default: false)
+    /// With `capture_network`, also keep request headers that carry credentials, such as Authorization or API keys (default: false). Refused unless the server's operator set WEBCLAW_ALLOW_SESSION_ACCESS=1
     #[serde(default, deserialize_with = "deser_opt_bool_or_str")]
     pub capture_credentials: Option<bool>,
 }
@@ -214,7 +215,8 @@ pub struct ScreenshotParams {
     pub print_background: Option<bool>,
     /// Also wait until an element matching this CSS selector exists before capturing
     pub wait_for: Option<String>,
-    /// Steps to run in the local browser once the page has loaded, before it is captured. Each step is an object with a "type", as in the hosted API: {"type": "click", "selector": CSS} with optionally "nth": index from 0, "all": true, or "repeat": N to keep clicking a "load more" button until it is gone; {"type": "type", "selector": CSS, "value": "..."}; {"type": "press", "key": "Enter"}; {"type": "scroll"} to the end, optionally with "direction": "down" or "up", "amount": pixels, "selector" for a scrollable element, and "repeat": N to keep scrolling until the page stops growing; {"type": "wait", "milliseconds": 1000}; {"type": "waitForSelector", "selector": CSS, "timeout": 10000}; {"type": "executeJavascript", "code": "JavaScript expression"} whose value is returned as js_results. A failing step fails the call and its number is in the error
+    /// Steps to run in the browser once the page has loaded, before it is captured. Each step is an object with a "type", as in the hosted API: {"type": "click", "selector": CSS} with optionally "nth": index from 0, "all": true, or "repeat": N to keep clicking a "load more" button until it is gone; {"type": "type", "selector": CSS, "value": "..."}; {"type": "press", "key": "Enter"}; {"type": "scroll"} to the end, optionally with "direction": "down" or "up", "amount": pixels, "selector" for a scrollable element, and "repeat": N to keep scrolling until the page stops growing; {"type": "wait", "milliseconds": 1000}; {"type": "waitForSelector", "selector": CSS, "timeout": 10000}; {"type": "executeJavascript", "code": "JavaScript expression"} whose value is returned as js_results. A failing step fails the call and its number is in the error. A server without browser support runs the steps through the hosted API when WEBCLAW_API_KEY is set, without nth, all, repeat or a scroll selector
+    #[serde(default)]
     #[schemars(schema_with = "actions_schema")]
     pub actions: Option<Vec<serde_json::Value>>,
 }
@@ -223,13 +225,13 @@ pub struct ScreenshotParams {
 pub struct CrawlParams {
     /// Seed URL to start crawling from
     pub url: String,
-    /// Maximum link depth to follow (default: 2)
+    /// Maximum link depth to follow (default: 2, at most 10)
     #[serde(default, deserialize_with = "deser_opt_u32_or_str")]
     pub depth: Option<u32>,
-    /// Maximum number of pages to crawl (default: 50)
+    /// Maximum number of pages to crawl (default: 50, at most 500; 0 means 500)
     #[serde(default, deserialize_with = "deser_opt_usize_or_str")]
     pub max_pages: Option<usize>,
-    /// Number of concurrent requests (default: 5)
+    /// Number of concurrent requests (default: 5, at most 20)
     #[serde(default, deserialize_with = "deser_opt_usize_or_str")]
     pub concurrency: Option<usize>,
     /// Seed the frontier from sitemap discovery before crawling
@@ -256,6 +258,10 @@ pub struct CrawlParams {
     /// Move link and image URLs out of the markdown into a numbered Links list at the end: `[text](url)` becomes `text[^1]` and a URL used twice keeps one number. Works with the markdown format, not with chunk
     #[serde(default, deserialize_with = "deser_opt_bool_or_str")]
     pub citations: Option<bool>,
+    /// Only crawl URLs whose path matches one of these glob patterns: `*` stays within one path segment and `**` also crosses `/`, a pattern that starts with a single `*` matches at any depth (`*/users` also matches `/a/b/users`), and a pattern with neither `*` nor `?` matches anywhere in the path, e.g. ["/docs/**", "/guides/*"]
+    pub include_paths: Option<Vec<String>>,
+    /// Skip URLs whose path matches one of these glob patterns, checked after include_paths, e.g. ["/blog/**", "/changelog"]
+    pub exclude_paths: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -269,6 +275,10 @@ pub struct MapParams {
     pub limit: Option<usize>,
     /// A question, up to 1000 characters: list URLs best match first by the words in their paths
     pub query: Option<String>,
+    /// Only list URLs whose path matches one of these glob patterns: `*` stays within one path segment and `**` also crosses `/`, a pattern that starts with a single `*` matches at any depth (`*/users` also matches `/a/b/users`), and a pattern with neither `*` nor `?` matches anywhere in the path, e.g. ["/docs/**", "/guides/*"]
+    pub include_paths: Option<Vec<String>>,
+    /// Skip URLs whose path matches one of these glob patterns, checked after include_paths, e.g. ["/blog/**", "/changelog"]
+    pub exclude_paths: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -277,7 +287,7 @@ pub struct BatchParams {
     pub urls: Vec<String>,
     /// Output format: "markdown" (default), "llm", "text"
     pub format: Option<String>,
-    /// Number of concurrent requests (default: 5)
+    /// Number of concurrent requests (default: 5, at most 20)
     #[serde(default, deserialize_with = "deser_opt_usize_or_str")]
     pub concurrency: Option<usize>,
     /// Move link and image URLs out of the markdown into a numbered Links list after each page: `[text](url)` becomes `text[^1]` and a URL used twice on a page keeps one number. Numbers keep counting from page to page. Works with the markdown format
@@ -330,6 +340,12 @@ pub struct ResearchParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct ResearchStatusParams {
+    /// Job id returned by the research tool
+    pub job_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct SearchParams {
     /// Search query
     pub query: String,
@@ -364,6 +380,9 @@ pub struct VerticalParams {
 /// so rmcp can generate a schema and parse the (empty) JSON-RPC params.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListExtractorsParams {}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UsageParams {}
 
 #[cfg(test)]
 mod tests {

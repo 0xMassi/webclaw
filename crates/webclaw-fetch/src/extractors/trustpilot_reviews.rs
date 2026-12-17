@@ -26,14 +26,12 @@
 //! `metadata.description` carries `"{N} customers have already said"`.
 //! We use both as extra signal when the Dataset block is absent.
 
-use std::sync::OnceLock;
-
-use regex::Regex;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
+use super::common::host_of;
 use super::og::parse_og;
-use crate::cloud::{self, CloudError};
+use crate::cloud;
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -55,7 +53,7 @@ pub fn matches(url: &str) -> bool {
 pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchError> {
     let fetched = cloud::smart_fetch_html(client, client.cloud(), url)
         .await
-        .map_err(cloud_to_fetch_err)?;
+        .map_err(FetchError::from)?;
 
     let mut data = parse(&fetched.html, url)?;
     if let Some(obj) = data.as_object_mut() {
@@ -144,22 +142,9 @@ pub fn parse(html: &str, url: &str) -> Result<Value, FetchError> {
     }))
 }
 
-fn cloud_to_fetch_err(e: CloudError) -> FetchError {
-    FetchError::Build(e.to_string())
-}
-
 // ---------------------------------------------------------------------------
 // URL helpers
 // ---------------------------------------------------------------------------
-
-fn host_of(url: &str) -> &str {
-    url.split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("")
-}
 
 /// Pull the target domain from `trustpilot.com/review/{domain}`.
 fn parse_review_domain(url: &str) -> Option<String> {
@@ -346,8 +331,8 @@ fn compute_rating_stats(distribution: &Value) -> (Option<String>, Option<i64>) {
 /// `title` is the (entity-decoded) `og:title` content.
 fn parse_name_from_og_title(title: Option<&str>) -> Option<String> {
     let title = title?;
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"^(.+?)\s+is rated\b").expect("regex literal is valid"));
+    // "Anthropic is rated \"Bad\" with 1.5 / 5 on Trustpilot"
+    let re = cached_regex!(r"^(.+?)\s+is rated\b");
     re.captures(title)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())
@@ -359,11 +344,8 @@ fn parse_rating_from_og_title(title: Option<&str>) -> (Option<String>, Option<St
     let Some(title) = title else {
         return (None, None);
     };
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r#"is rated\s*[\\"]+([^"\\]+)[\\"]+\s*with\s*([\d.]+)\s*/\s*5"#)
-            .expect("regex literal is valid")
-    });
+    // "Anthropic is rated \"Bad\" with 1.5 / 5 on Trustpilot"
+    let re = cached_regex!(r#"is rated\s*[\\"]+([^"\\]+)[\\"]+\s*with\s*([\d.]+)\s*/\s*5"#);
     let Some(caps) = re.captures(title) else {
         return (None, None);
     };
@@ -377,9 +359,7 @@ fn parse_rating_from_og_title(title: Option<&str>) -> (Option<String>, Option<St
 /// (entity-decoded) `og:description` content.
 fn parse_review_count_from_og_description(desc: Option<&str>) -> Option<i64> {
     let desc = desc?;
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re =
-        RE.get_or_init(|| Regex::new(r"(\d[\d,]*)\s+customers").expect("regex literal is valid"));
+    let re = cached_regex!(r"(\d[\d,]*)\s+customers");
     re.captures(desc)?
         .get(1)?
         .as_str()

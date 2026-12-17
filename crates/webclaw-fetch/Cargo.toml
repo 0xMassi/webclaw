@@ -4,10 +4,11 @@ description = "HTTP client with browser TLS fingerprint impersonation via wreq"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+exclude = ["testdata/*"]
 
 [dependencies]
 webclaw-core = { workspace = true }
-webclaw-pdf = { path = "../webclaw-pdf" }
+webclaw-pdf = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -30,13 +31,19 @@ quick-xml = { version = "0.41", features = ["serde"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde_json.workspace = true
-calamine = "0.36"
+calamine = "0.39"
+encoding_rs = "0.8"
 zip = "2"
 flate2 = "1"
 chromey = { version = "=2.58.2", optional = true, default-features = false, features = ["rust-tls", "auto-detect-executable", "serde0", "bytes"] }
 
 [features]
+default = ["quickjs"]
+quickjs = ["webclaw-core/quickjs"]
 browser = ["dep:chromey"]
 
 [dev-dependencies]
 tempfile = "3"
+
+[lints]
+workspace = true

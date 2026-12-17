@@ -214,36 +214,51 @@ jobs:
   npm:
     name: npm (@webclaw/mcp)
     needs: release
+    # Publish the zero-install MCP launcher on STABLE tags only (prerelease
+    # tags contain a hyphen and are skipped). Requires the NPM_TOKEN repo
+    # secret: an npm automation token with publish rights on the @webclaw scope.
     if: ${{ github.event_name == 'push' && !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        with:
-          node-version: "24"
-          registry-url: "https://registry.npmjs.org"
-          package-manager-cache: false
       - name: Pin launcher to this release and publish
         working-directory: packages/webclaw-mcp
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/webclaw-npmrc
         run: |
-          npm_version="$(npm --version)"
-          if [[ "$(printf '%s\n' 11.5.1 "$npm_version" | sort -V | head -1)" != 11.5.1 ]]; then
-            echo "npm ${npm_version} cannot use trusted publishing (needs 11.5.1+)" >&2
-            exit 1
-          fi
-          tag="${GITHUB_REF#refs/tags/}"
+          node -e 'const major = Number(process.versions.node.split(".")[0]); if (major < 18) process.exit(1)'
+          printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
+          tag="${GITHUB_REF#refs/tags/}"   # e.g. v0.6.17 (core release)
           version="$(node -p "require('./package.json').version")"
           if [[ "v${version}" != "${tag}" ]]; then
             echo "launcher version ${version} does not match release ${tag}" >&2
             exit 1
           fi
+          grep -qF "|| \"${tag}\";" webclaw-mcp.mjs || {
+            echo "RELEASE_TAG in webclaw-mcp.mjs is not ${tag}" >&2
+            exit 1
+          }
+          work="$(mktemp -d)"
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}"
+          curl --fail --show-error --silent --location "${base}/SHA256SUMS" --output "${work}/SHA256SUMS"
+          node -e 'require("fs").writeFileSync(process.argv[1], JSON.stringify({tag: process.argv[2], archives: {}, binaries: {}}))' checksums.json "${tag}"
+          for tgt in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            if [[ "$tgt" == *windows* ]]; then ext=zip; bin=webclaw-mcp.exe; else ext=tar.gz; bin=webclaw-mcp; fi
+            archive="webclaw-${tag}-${tgt}.${ext}"
+            curl --fail --show-error --silent --location "${base}/${archive}" --output "${work}/${archive}"
+            (cd "$work" && grep -F "  ${archive}" SHA256SUMS | sha256sum --check --strict -)
+            if [[ "$ext" == zip ]]; then unzip -q -o "${work}/${archive}" -d "$work"; else tar xzf "${work}/${archive}" -C "$work"; fi
+            archive_sha="$(sha256sum "${work}/${archive}" | cut -d' ' -f1)"
+            bin_sha="$(sha256sum "${work}/webclaw-${tag}-${tgt}/${bin}" | cut -d' ' -f1)"
+            node -e 'const fs = require("fs"); const [file, archive, tgt, a, b] = process.argv.slice(1); const s = JSON.parse(fs.readFileSync(file)); s.archives[archive] = a; s.binaries[tgt] = b; fs.writeFileSync(file, JSON.stringify(s, null, 2) + "\n")' checksums.json "$archive" "$tgt" "$archive_sha" "$bin_sha"
+          done
+          cat checksums.json
           echo "publishing @webclaw/mcp@${version} pinned to ${tag}:"
-          grep -n "RELEASE_TAG =" webclaw-mcp.mjs
           npm publish --access public
 
   docker:

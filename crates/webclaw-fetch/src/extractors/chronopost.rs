@@ -17,9 +17,6 @@
 //! - `tab` — the scan-event table, one `<tr>` per event with `<br />`
 //!   separating date/time and office/event-label.
 
-use std::sync::OnceLock;
-
-use regex::Regex;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
@@ -113,7 +110,7 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
     // back percent-DECODED, so interpolating them raw would let a number like
     // `X%26langue%3Dfr` inject an extra parameter into our own request.
     let mut api = url::Url::parse("https://www.chronopost.fr/tracking-no-cms/suivi-colis")
-        .expect("static URL is valid");
+        .map_err(|e| FetchError::Build(format!("chronopost: invalid endpoint URL: {e}")))?;
     api.query_pairs_mut()
         .append_pair("listeNumerosLT", &numbers)
         .append_pair("langue", &langue);
@@ -253,22 +250,15 @@ struct Step {
 /// milestone.) `[^"]*` after each class name tolerates the trailing space
 /// Chronopost's templates emit, e.g. `class="ch-suivi-colis-light-text "`.
 fn parse_steps(top: &str) -> Vec<Step> {
-    static INFO: OnceLock<Regex> = OnceLock::new();
-    static TEXT: OnceLock<Regex> = OnceLock::new();
-    let info_re = INFO.get_or_init(|| {
-        // `(?:\s[^"]*)?` — the class name must end at the quote or at
-        // whitespace, so this can't also claim `…-light-infobox`.
-        Regex::new(r#"<div[^>]*class="ch-suivi-colis-light-info(\s[^"]*)?"[^>]*>"#)
-            .expect("valid step-info regex")
-    });
-    let text_re = TEXT.get_or_init(|| {
-        // `(?:\s[^"]*)?` — the name must end at the quote or at whitespace,
-        // which rejects `…-light-textual` while still tolerating both the
-        // trailing space Chronopost emits and any additional modifier class.
-        // Non-capturing so group 1 stays the label.
-        Regex::new(r#"(?s)class="ch-suivi-colis-light-text(?:\s[^"]*)?"[^>]*>(.*?)</div>"#)
-            .expect("valid step-text regex")
-    });
+    // `(?:\s[^"]*)?` — the class name must end at the quote or at
+    // whitespace, so this can't also claim `…-light-infobox`.
+    let info_re = cached_regex!(r#"<div[^>]*class="ch-suivi-colis-light-info(\s[^"]*)?"[^>]*>"#);
+    // `(?:\s[^"]*)?` — the name must end at the quote or at whitespace,
+    // which rejects `…-light-textual` while still tolerating both the
+    // trailing space Chronopost emits and any additional modifier class.
+    // Non-capturing so group 1 stays the label.
+    let text_re =
+        cached_regex!(r#"(?s)class="ch-suivi-colis-light-text(?:\s[^"]*)?"[^>]*>(.*?)</div>"#);
 
     // (class list, where this milestone's content starts, where its opening
     // tag starts). Byte offsets from `regex` are always char boundaries.
@@ -334,12 +324,8 @@ struct Event {
 /// Each `<tr>` holds three cells: date/time, office/event label, and free-form
 /// details — the first two split on `<br />`.
 fn parse_events(tab: &str) -> Vec<Event> {
-    static ROW: OnceLock<Regex> = OnceLock::new();
-    static CELL: OnceLock<Regex> = OnceLock::new();
-    let row_re =
-        ROW.get_or_init(|| Regex::new(r"(?s)<tr[^>]*>(.*?)</tr>").expect("valid row regex"));
-    let cell_re = CELL
-        .get_or_init(|| Regex::new(r"(?s)<t[dh][^>]*>(.*?)</t[dh]>").expect("valid cell regex"));
+    let row_re = cached_regex!(r"(?s)<tr[^>]*>(.*?)</tr>");
+    let cell_re = cached_regex!(r"(?s)<t[dh][^>]*>(.*?)</t[dh]>");
 
     let mut out = Vec::new();
     for row in row_re.captures_iter(tab) {
@@ -372,8 +358,7 @@ fn parse_events(tab: &str) -> Vec<Event> {
 /// Split a cell on its `<br />` into (first, rest). A cell without a break
 /// puts everything in the first slot.
 fn split_br(cell: &str) -> (String, String) {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"(?i)<br\s*/?>").expect("valid br regex"));
+    let re = cached_regex!(r"(?i)<br\s*/?>");
     let mut parts = re.splitn(cell, 2);
     let first = strip_tags(parts.next().unwrap_or(""));
     let rest = parts.next().map(strip_tags).unwrap_or_default();
@@ -383,8 +368,7 @@ fn split_br(cell: &str) -> (String, String) {
 /// Drop tags, decode the entities Chronopost actually emits, and collapse the
 /// tab/newline runs its templates leave behind.
 fn strip_tags(html: &str) -> String {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"(?s)<[^>]+>").expect("valid tag regex"));
+    let re = cached_regex!(r"(?s)<[^>]+>");
     let text = re.replace_all(html, " ");
     let decoded = text
         .replace("&nbsp;", " ")

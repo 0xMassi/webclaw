@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
+use super::common::{fetch_json_api, host_of};
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -36,21 +37,8 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
         .ok_or_else(|| FetchError::Build(format!("npm: cannot parse name from '{url}'")))?;
 
     let registry_url = format!("https://registry.npmjs.org/{}", urlencode_segment(&name));
-    let resp = client.fetch(&registry_url).await?;
-    if resp.status == 404 {
-        return Err(FetchError::Build(format!(
-            "npm: package '{name}' not found"
-        )));
-    }
-    if resp.status != 200 {
-        return Err(FetchError::Build(format!(
-            "npm registry returned status {}",
-            resp.status
-        )));
-    }
-
-    let pkg: PackageDoc = serde_json::from_str(&resp.html)
-        .map_err(|e| FetchError::BodyDecode(format!("npm registry parse: {e}")))?;
+    let pkg: PackageDoc =
+        fetch_json_api(client, "npm", &registry_url, &format!("package '{name}'")).await?;
 
     // Resolve "latest" to a concrete version.
     let latest_version = pkg
@@ -109,15 +97,6 @@ async fn fetch_weekly_downloads(client: &dyn Fetcher, name: &str) -> Result<i64,
     let dl: Downloads = serde_json::from_str(&resp.html)
         .map_err(|e| FetchError::BodyDecode(format!("npm downloads parse: {e}")))?;
     Ok(dl.downloads)
-}
-
-fn host_of(url: &str) -> &str {
-    url.split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("")
 }
 
 /// Extract the package name from an npmjs.com URL. Handles scoped packages

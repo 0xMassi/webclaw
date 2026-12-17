@@ -5,15 +5,16 @@
 //! PSK, ECH GREASE) and HTTP/2 options (SETTINGS order, pseudo-header order,
 //! stream dependency, priorities) to match real browser fingerprints.
 
-use std::{borrow::Cow, io, time::Duration};
+use std::{borrow::Cow, io, net::SocketAddr, time::Duration};
 
+use wreq::header::OrigHeaderMap;
 use wreq::http2::{
     Http2Options, PseudoId, PseudoOrder, SettingId, SettingsOrder, StreamDependency, StreamId,
 };
 use wreq::tls::compress::CertificateCompressor;
 use wreq::tls::{AlpnProtocol, AlpsProtocol, ExtensionType, TlsOptions, TlsVersion};
 use wreq::{Client, Emulation, Group, IntoEmulation};
-use wreq_util::emulate::compress::{BrotliCompressor, ZlibCompressor};
+use wreq_util::emulate::compress::BrotliCompressor;
 
 use crate::browser::BrowserVariant;
 use crate::error::FetchError;
@@ -24,9 +25,6 @@ use crate::error::FetchError;
 // implementations. The advertised set (and order) is a TLS fingerprint signal,
 // so these mirror the previous enum lists exactly.
 static CHROME_CERT_COMPRESSORS: &[&'static dyn CertificateCompressor] = &[&BrotliCompressor];
-static FIREFOX_CERT_COMPRESSORS: &[&'static dyn CertificateCompressor] =
-    &[&ZlibCompressor, &BrotliCompressor];
-static SAFARI_CERT_COMPRESSORS: &[&'static dyn CertificateCompressor] = &[&ZlibCompressor];
 
 #[derive(Clone, Default)]
 struct PublicDnsResolver;
@@ -34,31 +32,19 @@ struct PublicDnsResolver;
 impl wreq::dns::Resolve for PublicDnsResolver {
     fn resolve(&self, name: wreq::dns::Name) -> wreq::dns::Resolving {
         Box::pin(async move {
-            let addrs = tokio::net::lookup_host((name.as_str(), 0))
+            let ips = crate::url_security::resolve_public_ips(name.as_str())
                 .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
-            let mut public = Vec::new();
-
-            for addr in addrs {
-                if crate::url_security::is_blocked_ip(addr.ip()) {
-                    let err: Box<dyn std::error::Error + Send + Sync> = Box::new(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "DNS resolved to a blocked private or internal address",
-                    ));
-                    return Err(err);
-                }
-                public.push(addr);
-            }
-
-            if public.is_empty() {
-                let err: Box<dyn std::error::Error + Send + Sync> = Box::new(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "host did not resolve to any addresses",
-                ));
-                return Err(err);
-            }
-
-            Ok(Box::new(public.into_iter()) as wreq::dns::Addrs)
+                .map_err(|e| {
+                    let kind = if e.to_string().contains("blocked") {
+                        io::ErrorKind::PermissionDenied
+                    } else {
+                        io::ErrorKind::NotFound
+                    };
+                    Box::new(io::Error::new(kind, e.to_string()))
+                        as Box<dyn std::error::Error + Send + Sync>
+                })?;
+            let addrs: Vec<SocketAddr> = ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect();
+            Ok(Box::new(addrs.into_iter()) as wreq::dns::Addrs)
         })
     }
 }
@@ -71,24 +57,6 @@ const CHROME_SIGALGS: &str = "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkc
 
 /// Chrome curves (post-quantum ML-KEM + X25519 + P-256 + P-384).
 const CHROME_CURVES: &str = "X25519MLKEM768:X25519:P-256:P-384";
-
-/// Firefox cipher list.
-const FIREFOX_CIPHERS: &str = "TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384:TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256:TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256:TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384:TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384:TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA:TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA:TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA:TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA:TLS_RSA_WITH_AES_128_GCM_SHA256:TLS_RSA_WITH_AES_256_GCM_SHA384:TLS_RSA_WITH_AES_128_CBC_SHA:TLS_RSA_WITH_AES_256_CBC_SHA";
-
-/// Firefox signature algorithms.
-const FIREFOX_SIGALGS: &str = "ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512:ecdsa_sha1:rsa_pkcs1_sha1";
-
-/// Firefox curves.
-const FIREFOX_CURVES: &str = "X25519MLKEM768:X25519:P-256:P-384:P-521";
-
-/// Safari cipher list.
-const SAFARI_CIPHERS: &str = "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384:TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256:TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256:TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384:TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256:TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA:TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA:TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA:TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA:TLS_RSA_WITH_AES_256_GCM_SHA384:TLS_RSA_WITH_AES_128_GCM_SHA256:TLS_RSA_WITH_AES_256_CBC_SHA:TLS_RSA_WITH_AES_128_CBC_SHA";
-
-/// Safari signature algorithms.
-const SAFARI_SIGALGS: &str = "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:ecdsa_secp521r1_sha512:rsa_pss_rsae_sha512:rsa_pkcs1_sha384:rsa_pkcs1_sha512";
-
-/// Safari curves.
-const SAFARI_CURVES: &str = "X25519:P-256:P-384:P-521";
 
 /// Safari iOS 26 TLS extension order, matching bogdanfinn's
 /// `safari_ios_26_0` wire format. GREASE slots are omitted. wreq
@@ -210,20 +178,21 @@ const FIREFOX_HEADERS: &[(&str, &str)] = &[
     ("priority", "u=0, i"),
 ];
 
-const SAFARI_HEADERS: &[(&str, &str)] = &[
+const SAFARI_26_HEADERS: &[(&str, &str)] = &[
+    ("sec-fetch-dest", "document"),
     (
         "user-agent",
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3.1 Safari/605.1.15",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.4 Safari/605.1.15",
     ),
     (
         "accept",
         "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     ),
     ("sec-fetch-site", "none"),
-    ("accept-language", "en-US,en;q=0.9"),
     ("sec-fetch-mode", "navigate"),
+    ("accept-language", "en-US,en;q=0.9"),
+    ("priority", "u=0, i"),
     ("accept-encoding", "gzip, deflate, br"),
-    ("sec-fetch-dest", "document"),
 ];
 
 /// Safari iOS 26 headers, in the wire order real Safari emits. Critically:
@@ -271,6 +240,64 @@ const EDGE_HEADERS: &[(&str, &str)] = &[
     ("priority", "u=0, i"),
 ];
 
+/// The `sec-ch-ua`, `sec-ch-ua-mobile` and `sec-ch-ua-platform` headers a
+/// Chromium browser with this User-Agent sends, so a request that carries a
+/// browser's User-Agent can carry the matching client hints. `None` for a
+/// User-Agent that is not Chromium's, since other browsers send none.
+pub fn chrome_client_hints(user_agent: &str) -> Option<[(&'static str, String); 3]> {
+    let major = |marker: &str| -> Option<u32> {
+        let (_, rest) = user_agent.split_once(marker)?;
+        rest.split('.').next()?.parse().ok()
+    };
+    let chromium = major("Chrome/")?;
+    let (brand, version) = match major("Edg/") {
+        Some(edge) => ("Microsoft Edge", edge),
+        None => ("Google Chrome", chromium),
+    };
+    const CHARS: [char; 11] = [' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_'];
+    const VERSIONS: [&str; 3] = ["8", "99", "24"];
+    const ORDERS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let seed = version as usize;
+    let grease = format!(
+        r#""Not{}A{}Brand";v="{}""#,
+        CHARS[seed % 11],
+        CHARS[(seed + 1) % 11],
+        VERSIONS[seed % 3]
+    );
+    let mut brands = [String::new(), String::new(), String::new()];
+    let order = ORDERS[seed % 6];
+    brands[order[0]] = grease;
+    brands[order[1]] = format!(r#""Chromium";v="{chromium}""#);
+    brands[order[2]] = format!(r#""{brand}";v="{version}""#);
+    let platform = [
+        ("Android", "Android"),
+        ("Windows", "Windows"),
+        ("Macintosh", "macOS"),
+        ("CrOS", "Chrome OS"),
+        ("Linux", "Linux"),
+    ]
+    .into_iter()
+    .find(|(marker, _)| user_agent.contains(marker))
+    .map_or("Unknown", |(_, name)| name);
+    let mobile = if user_agent.contains("Mobile") {
+        "?1"
+    } else {
+        "?0"
+    };
+    Some([
+        ("sec-ch-ua", brands.join(", ")),
+        ("sec-ch-ua-mobile", mobile.to_string()),
+        ("sec-ch-ua-platform", format!("\"{platform}\"")),
+    ])
+}
+
 fn chrome_tls() -> TlsOptions {
     // permute_extensions is off so the explicit extension_permutation sticks.
     // Real Chrome permutes, but indeed.com's WAF allowlists bogdanfinn's
@@ -300,38 +327,56 @@ fn chrome_tls() -> TlsOptions {
         .build()
 }
 
-fn firefox_tls() -> TlsOptions {
-    TlsOptions::builder()
-        .cipher_list(FIREFOX_CIPHERS)
-        .sigalgs_list(FIREFOX_SIGALGS)
-        .curves_list(FIREFOX_CURVES)
-        .min_tls_version(TlsVersion::TLS_1_2)
-        .max_tls_version(TlsVersion::TLS_1_3)
-        .grease_enabled(true)
-        .permute_extensions(false)
-        .enable_ech_grease(true)
-        .pre_shared_key(true)
-        .enable_ocsp_stapling(true)
-        .enable_signed_cert_timestamps(true)
-        .certificate_compressors(FIREFOX_CERT_COMPRESSORS)
-        .build()
+fn chrome_149_tls() -> TlsOptions {
+    let mut tls = chrome_tls();
+    tls.alpn_protocols = Some(Cow::Borrowed(&[AlpnProtocol::HTTP2, AlpnProtocol::HTTP1]));
+    tls.alps_protocols = Some(Cow::Borrowed(&[AlpsProtocol::HTTP2]));
+    tls
 }
 
-fn safari_tls() -> TlsOptions {
-    TlsOptions::builder()
-        .cipher_list(SAFARI_CIPHERS)
-        .sigalgs_list(SAFARI_SIGALGS)
-        .curves_list(SAFARI_CURVES)
-        .min_tls_version(TlsVersion::TLS_1_2)
-        .max_tls_version(TlsVersion::TLS_1_3)
-        .grease_enabled(true)
-        .permute_extensions(false)
-        .enable_ech_grease(false)
-        .pre_shared_key(false)
-        .enable_ocsp_stapling(true)
-        .enable_signed_cert_timestamps(true)
-        .certificate_compressors(SAFARI_CERT_COMPRESSORS)
+fn chrome_149_headers(legacy: &[(&str, &str)]) -> http::HeaderMap {
+    let mut headers = build_headers(legacy);
+    let agent = headers
+        .get(http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .replace("145.0.0.0", "149.0.0.0");
+    for (name, value) in chrome_client_hints(&agent)
+        .into_iter()
+        .flatten()
+        .chain([("user-agent", agent.clone())])
+    {
+        if let Ok(value) = http::header::HeaderValue::from_str(&value) {
+            headers.insert(name, value);
+        }
+    }
+    headers
+}
+
+fn build_orig_headers(pairs: &[(&str, &str)]) -> OrigHeaderMap {
+    let mut orig = OrigHeaderMap::with_capacity(pairs.len());
+    for (name, _) in pairs {
+        if let Ok(n) = http::header::HeaderName::from_bytes(name.as_bytes()) {
+            orig.insert(n);
+        }
+    }
+    orig
+}
+
+fn library_emulation(
+    profile: wreq_util::Profile,
+    platform: wreq_util::Platform,
+    headers: http::HeaderMap,
+    orig_headers: OrigHeaderMap,
+) -> wreq::Emulation {
+    let mut em = wreq_util::Emulation::builder()
+        .profile(profile)
+        .platform(platform)
         .build()
+        .into_emulation();
+    em.headers = headers;
+    em.orig_headers = orig_headers;
+    em
 }
 
 /// Safari iOS 26 emulation — composed on top of `wreq_util::Emulation::SafariIos26`
@@ -377,6 +422,7 @@ fn safari_ios_emulation() -> wreq::Emulation {
             hm.append(n, val);
         }
     }
+    em.orig_headers = build_orig_headers(SAFARI_IOS_HEADERS);
 
     em
 }
@@ -417,65 +463,6 @@ fn chrome_h2() -> Http2Options {
         .build()
 }
 
-fn firefox_h2() -> Http2Options {
-    Http2Options::builder()
-        .initial_window_size(131_072)
-        .initial_connection_window_size(12_517_377)
-        .max_header_list_size(65_536)
-        .header_table_size(65_536)
-        .settings_order(
-            SettingsOrder::builder()
-                .extend([
-                    SettingId::HeaderTableSize,
-                    SettingId::InitialWindowSize,
-                    SettingId::MaxFrameSize,
-                ])
-                .build(),
-        )
-        .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Path,
-                    PseudoId::Authority,
-                    PseudoId::Scheme,
-                ])
-                .build(),
-        )
-        .build()
-}
-
-fn safari_h2() -> Http2Options {
-    Http2Options::builder()
-        .initial_window_size(2_097_152)
-        .initial_connection_window_size(10_420_225)
-        .header_table_size(4_096)
-        .enable_push(false)
-        .max_concurrent_streams(100u32)
-        .settings_order(
-            SettingsOrder::builder()
-                .extend([
-                    SettingId::EnablePush,
-                    SettingId::MaxConcurrentStreams,
-                    SettingId::InitialWindowSize,
-                    SettingId::MaxFrameSize,
-                ])
-                .build(),
-        )
-        .headers_pseudo_order(
-            PseudoOrder::builder()
-                .extend([
-                    PseudoId::Method,
-                    PseudoId::Scheme,
-                    PseudoId::Authority,
-                    PseudoId::Path,
-                ])
-                .build(),
-        )
-        .headers_stream_dependency(StreamDependency::new(StreamId::zero(), 255, false))
-        .build()
-}
-
 fn build_headers(pairs: &[(&str, &str)]) -> http::HeaderMap {
     let mut map = http::HeaderMap::with_capacity(pairs.len());
     for (name, value) in pairs {
@@ -500,23 +487,46 @@ fn emulation(
     variant: BrowserVariant,
     extra_headers: &std::collections::HashMap<String, String>,
 ) -> wreq::Emulation {
+    let chrome_149 = |legacy| {
+        Emulation::builder()
+            .tls_options(chrome_149_tls())
+            .http2_options(chrome_h2())
+            .headers(chrome_149_headers(legacy))
+            .orig_headers(build_orig_headers(legacy))
+            .build(Group::default())
+    };
+    let firefox_151 = || {
+        let mut headers = build_headers(FIREFOX_HEADERS);
+        headers.insert(
+            http::header::USER_AGENT,
+            http::header::HeaderValue::from_static(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0",
+            ),
+        );
+        library_emulation(
+            wreq_util::Profile::Firefox151,
+            wreq_util::Platform::Windows,
+            headers,
+            build_orig_headers(FIREFOX_HEADERS),
+        )
+    };
+    let safari_26 = || {
+        library_emulation(
+            wreq_util::Profile::Safari26_4,
+            wreq_util::Platform::MacOS,
+            build_headers(SAFARI_26_HEADERS),
+            build_orig_headers(SAFARI_26_HEADERS),
+        )
+    };
     let mut emulation = match variant {
         BrowserVariant::SafariIos26 => safari_ios_emulation(),
-        other => {
-            let (tls, h2, headers) = match other {
-                BrowserVariant::Chrome => (chrome_tls(), chrome_h2(), CHROME_HEADERS),
-                BrowserVariant::ChromeMacos => (chrome_tls(), chrome_h2(), CHROME_MACOS_HEADERS),
-                BrowserVariant::Firefox => (firefox_tls(), firefox_h2(), FIREFOX_HEADERS),
-                BrowserVariant::Safari => (safari_tls(), safari_h2(), SAFARI_HEADERS),
-                BrowserVariant::Edge => (chrome_tls(), chrome_h2(), EDGE_HEADERS),
-                BrowserVariant::SafariIos26 => unreachable!("handled above"),
-            };
-            Emulation::builder()
-                .tls_options(tls)
-                .http2_options(h2)
-                .headers(build_headers(headers))
-                .build(Group::default())
+        BrowserVariant::Chrome | BrowserVariant::Chrome149 => chrome_149(CHROME_HEADERS),
+        BrowserVariant::ChromeMacos | BrowserVariant::ChromeMacos149 => {
+            chrome_149(CHROME_MACOS_HEADERS)
         }
+        BrowserVariant::Edge | BrowserVariant::Edge149 => chrome_149(EDGE_HEADERS),
+        BrowserVariant::Firefox | BrowserVariant::Firefox151 => firefox_151(),
+        BrowserVariant::Safari | BrowserVariant::Safari26 => safari_26(),
     };
 
     let hm = &mut emulation.headers;
@@ -525,6 +535,9 @@ fn emulation(
             http::header::HeaderName::from_bytes(k.as_bytes()),
             http::header::HeaderValue::from_str(v),
         ) {
+            if !hm.contains_key(&n) {
+                emulation.orig_headers.insert(n.clone());
+            }
             hm.insert(n, val);
         }
     }
@@ -548,7 +561,7 @@ pub fn build_client(
             max_redirects as usize,
         ))
         .cookie_store(true)
-        .timeout(timeout)
+        .read_timeout(timeout)
         .connect_timeout(Duration::from_secs(5))
         .pool_idle_timeout(Duration::from_secs(90))
         // wreq's default here is `usize::MAX`, so any value we set REMOVES
@@ -644,18 +657,179 @@ mod tests {
     use super::redact_proxy_url;
 
     #[test]
-    fn no_profile_refuses_every_response_header() {
-        let ios = super::safari_ios_emulation()
-            .http2_options
-            .expect("the iOS Safari profile sets HTTP/2 options");
-        for h2 in [
-            super::chrome_h2(),
-            super::firefox_h2(),
-            super::safari_h2(),
-            ios,
-        ] {
-            assert_ne!(h2.max_header_list_size, Some(0));
+    fn client_hints_match_what_chrome_sends_for_its_version() {
+        let cases = [
+            (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+                r#""Not-A.Brand";v="99", "Google Chrome";v="157", "Chromium";v="157""#,
+                "\"macOS\"",
+            ),
+            (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+                r#""Not(A:Brand";v="99", "Google Chrome";v="133", "Chromium";v="133""#,
+                "\"Windows\"",
+            ),
+            (
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                r#""Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24""#,
+                "\"Linux\"",
+            ),
+            (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0",
+                r#""Chromium";v="140", "Not=A?Brand";v="24", "Microsoft Edge";v="140""#,
+                "\"Windows\"",
+            ),
+        ];
+        for (agent, brands, platform) in cases {
+            let [ua, mobile, os] = super::chrome_client_hints(agent).expect(agent);
+            assert_eq!(ua, ("sec-ch-ua", brands.to_string()), "{agent}");
+            assert_eq!(mobile, ("sec-ch-ua-mobile", "?0".to_string()), "{agent}");
+            assert_eq!(os, ("sec-ch-ua-platform", platform.to_string()), "{agent}");
         }
+        let android = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36";
+        let [_, mobile, os] = super::chrome_client_hints(android).unwrap();
+        assert_eq!(mobile.1, "?1");
+        assert_eq!(os.1, "\"Android\"");
+        assert!(super::chrome_client_hints(super::SAFARI_IOS_HEADERS[3].1).is_none());
+    }
+
+    const ALL: [crate::browser::BrowserVariant; 11] = {
+        use crate::browser::BrowserVariant::*;
+        [
+            Chrome,
+            ChromeMacos,
+            Firefox,
+            Safari,
+            SafariIos26,
+            Edge,
+            Chrome149,
+            ChromeMacos149,
+            Edge149,
+            Firefox151,
+            Safari26,
+        ]
+    };
+
+    #[test]
+    fn every_profile_sets_orig_headers_in_wire_order() {
+        let mut extra = std::collections::HashMap::new();
+        extra.insert("Accept-Language".to_string(), "fr-FR,fr;q=0.9".to_string());
+        for variant in ALL {
+            let em = super::emulation(variant, &extra);
+            let orig: Vec<&str> = em.orig_headers.iter().map(|(k, _)| k.as_str()).collect();
+            assert!(!orig.is_empty(), "{variant:?} missing orig_headers");
+            assert_eq!(
+                orig.len(),
+                em.headers.keys_len(),
+                "{variant:?} orig_headers count mismatch"
+            );
+        }
+        let chrome = super::emulation(crate::browser::BrowserVariant::Chrome, &extra);
+        let orig: Vec<&str> = chrome
+            .orig_headers
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        let expected: Vec<&str> = super::CHROME_HEADERS.iter().map(|(k, _)| *k).collect();
+        assert_eq!(orig, expected);
+    }
+
+    #[test]
+    fn no_profile_refuses_every_response_header() {
+        for variant in ALL {
+            let h2 = super::emulation(variant, &Default::default())
+                .http2_options
+                .expect("every profile sets HTTP/2 options");
+            assert_ne!(h2.max_header_list_size, Some(0), "{variant:?}");
+        }
+    }
+
+    #[test]
+    fn default_chrome_uses_clean_tcp_alpn_and_chrome_149_headers() {
+        use crate::browser::BrowserVariant::Chrome;
+        let em = super::emulation(Chrome, &Default::default());
+        let tls = em.tls_options.clone().unwrap();
+        assert_eq!(
+            tls.alpn_protocols.as_deref(),
+            Some(
+                &[
+                    wreq::tls::AlpnProtocol::HTTP2,
+                    wreq::tls::AlpnProtocol::HTTP1
+                ][..]
+            )
+        );
+        assert_eq!(
+            tls.alps_protocols.as_deref(),
+            Some(&[wreq::tls::AlpsProtocol::HTTP2][..])
+        );
+        assert!(
+            em.headers["user-agent"]
+                .to_str()
+                .unwrap()
+                .contains("Chrome/149.0.0.0")
+        );
+    }
+
+    #[test]
+    fn chrome_149_profiles_offer_h2_and_send_matching_client_hints() {
+        use crate::browser::BrowserVariant::{Chrome, Chrome149, ChromeMacos149, Edge149};
+        let legacy: Vec<_> = super::emulation(Chrome, &Default::default())
+            .headers
+            .keys()
+            .map(|k| k.to_string())
+            .collect();
+        for variant in [Chrome149, ChromeMacos149, Edge149] {
+            let em = super::emulation(variant, &Default::default());
+            let tls = em.tls_options.clone().unwrap();
+            assert_eq!(
+                tls.alpn_protocols.as_deref(),
+                Some(
+                    &[
+                        wreq::tls::AlpnProtocol::HTTP2,
+                        wreq::tls::AlpnProtocol::HTTP1
+                    ][..]
+                )
+            );
+            assert_eq!(
+                tls.alps_protocols.as_deref(),
+                Some(&[wreq::tls::AlpsProtocol::HTTP2][..])
+            );
+            let agent = em.headers["user-agent"].to_str().unwrap();
+            assert!(
+                agent.contains("Chrome/149.0.0.0") && !agent.contains("145"),
+                "{agent}"
+            );
+            for (name, value) in super::chrome_client_hints(agent).unwrap() {
+                assert_eq!(em.headers[name], value.as_str(), "{variant:?} {name}");
+            }
+            let order: Vec<_> = em.headers.keys().map(|k| k.to_string()).collect();
+            assert_eq!(order, legacy, "{variant:?}");
+        }
+    }
+
+    #[test]
+    fn firefox_151_and_safari_26_use_the_library_profiles() {
+        use crate::browser::BrowserVariant::{Firefox151, Safari26};
+        let firefox = super::emulation(Firefox151, &Default::default());
+        let tls = firefox.tls_options.clone().unwrap();
+        assert_ne!(tls.grease_enabled, Some(true));
+        assert_eq!(tls.key_shares.map(|k| k.len()), Some(3));
+        assert!(
+            firefox.headers["user-agent"]
+                .to_str()
+                .unwrap()
+                .contains("Firefox/151.0")
+        );
+        let safari = super::emulation(Safari26, &Default::default());
+        assert!(
+            safari.headers["user-agent"]
+                .to_str()
+                .unwrap()
+                .contains("Version/26.4")
+        );
+        let order: Vec<_> = safari.headers.keys().map(|k| k.as_str()).collect();
+        let expected: Vec<_> = super::SAFARI_26_HEADERS.iter().map(|(k, _)| *k).collect();
+        assert_eq!(order, expected);
     }
 
     #[test]

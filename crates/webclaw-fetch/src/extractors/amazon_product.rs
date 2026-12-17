@@ -26,15 +26,15 @@
 //! part of the response even when everything else is empty (tells
 //! callers the URL was at least recognised).
 
-use std::sync::OnceLock;
-
-use regex::Regex;
 use serde_json::{Value, json};
-use url::Url;
 
 use super::ExtractorInfo;
+use super::common::host_of;
+use super::jsonld_product::{
+    find_product_jsonld, first_offer, get_aggregate_rating, get_brand, get_first_image, get_text,
+};
 use super::og::parse_og;
-use crate::cloud::{self, CloudError};
+use crate::cloud;
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -54,10 +54,8 @@ pub const INFO: ExtractorInfo = ExtractorInfo {
 };
 
 pub fn matches(url: &str) -> bool {
-    let Some(host) = host_of(url) else {
-        return false;
-    };
-    if !is_amazon_host(&host) {
+    let host = host_of(url).to_ascii_lowercase();
+    if host.is_empty() || !is_amazon_host(&host) {
         return false;
     }
     parse_asin(url).is_some()
@@ -69,7 +67,7 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
 
     let mut fetched = cloud::smart_fetch_html(client, client.cloud(), url)
         .await
-        .map_err(cloud_to_fetch_err)?;
+        .map_err(FetchError::from)?;
 
     // Amazon ships Product JSON-LD inconsistently even on non-CAPTCHA
     // pages (they A/B-test it). When local fetch succeeded but has no
@@ -168,14 +166,6 @@ pub fn parse(html: &str, url: &str, asin: &str) -> Value {
 // URL helpers
 // ---------------------------------------------------------------------------
 
-fn host_of(url: &str) -> Option<String> {
-    let parsed = Url::parse(url).ok()?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return None;
-    }
-    parsed.host_str().map(|host| host.to_ascii_lowercase())
-}
-
 fn is_amazon_host(host: &str) -> bool {
     const AMAZON_HOSTS: &[&str] = &[
         "amazon.ae",
@@ -211,11 +201,7 @@ fn is_amazon_host(host: &str) -> bool {
 /// - /product/{ASIN}
 /// - /exec/obidos/ASIN/{ASIN}
 fn parse_asin(url: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"/(?:dp|gp/product|product|ASIN)/([A-Z0-9]{10})(?:[/?#]|$)")
-            .expect("regex literal is valid")
-    });
+    let re = cached_regex!(r"/(?:dp|gp/product|product|ASIN)/([A-Z0-9]{10})(?:[/?#]|$)");
     re.captures(url)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())
@@ -225,127 +211,23 @@ fn parse_asin(url: &str) -> Option<String> {
 // JSON-LD walkers — light reuse of ecommerce_product's style
 // ---------------------------------------------------------------------------
 
-fn find_product_jsonld(html: &str) -> Option<Value> {
-    let blocks = webclaw_core::structured_data::extract_json_ld(html);
-    for b in blocks {
-        if let Some(found) = find_product_in(&b) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-fn find_product_in(v: &Value) -> Option<Value> {
-    if is_product_type(v) {
-        return Some(v.clone());
-    }
-    if let Some(graph) = v.get("@graph").and_then(|g| g.as_array()) {
-        for item in graph {
-            if let Some(found) = find_product_in(item) {
-                return Some(found);
-            }
-        }
-    }
-    if let Some(arr) = v.as_array() {
-        for item in arr {
-            if let Some(found) = find_product_in(item) {
-                return Some(found);
-            }
-        }
-    }
-    None
-}
-
-fn is_product_type(v: &Value) -> bool {
-    let Some(t) = v.get("@type") else {
-        return false;
-    };
-    let is_prod = |s: &str| matches!(s, "Product" | "ProductGroup" | "IndividualProduct");
-    match t {
-        Value::String(s) => is_prod(s),
-        Value::Array(arr) => arr.iter().any(|x| x.as_str().is_some_and(is_prod)),
-        _ => false,
-    }
-}
-
-fn get_text(v: &Value, key: &str) -> Option<String> {
-    v.get(key).and_then(|x| match x {
-        Value::String(s) => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        _ => None,
-    })
-}
-
-fn get_brand(v: &Value) -> Option<String> {
-    let brand = v.get("brand")?;
-    if let Some(s) = brand.as_str() {
-        return Some(s.to_string());
-    }
-    brand
-        .as_object()
-        .and_then(|o| o.get("name"))
-        .and_then(|n| n.as_str())
-        .map(String::from)
-}
-
-fn get_first_image(v: &Value) -> Option<String> {
-    match v.get("image")? {
-        Value::String(s) => Some(s.clone()),
-        Value::Array(arr) => arr.iter().find_map(|x| match x {
-            Value::String(s) => Some(s.clone()),
-            Value::Object(_) => x.get("url").and_then(|u| u.as_str()).map(String::from),
-            _ => None,
-        }),
-        Value::Object(o) => o.get("url").and_then(|u| u.as_str()).map(String::from),
-        _ => None,
-    }
-}
-
-fn first_offer(v: &Value) -> Option<Value> {
-    let offers = v.get("offers")?;
-    match offers {
-        Value::Array(arr) => arr.first().cloned(),
-        Value::Object(_) => Some(offers.clone()),
-        _ => None,
-    }
-}
-
-fn get_aggregate_rating(v: &Value) -> Option<Value> {
-    let r = v.get("aggregateRating")?;
-    Some(json!({
-        "rating_value": get_text(r, "ratingValue"),
-        "review_count": get_text(r, "reviewCount"),
-        "best_rating":  get_text(r, "bestRating"),
-    }))
-}
-
 // ---------------------------------------------------------------------------
 // DOM fallbacks — cheap regex for the two fields most likely to be
 // missing from JSON-LD on Amazon.
 // ---------------------------------------------------------------------------
 
 fn dom_title(html: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r#"(?s)id="productTitle"[^>]*>([^<]+)<"#).expect("regex literal is valid")
-    });
+    let re = cached_regex!(r#"(?s)id="productTitle"[^>]*>([^<]+)<"#);
     re.captures(html)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().trim().to_string())
 }
 
 fn dom_image(html: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r#"id="landingImage"[^>]+src="([^"]+)""#).expect("regex literal is valid")
-    });
+    let re = cached_regex!(r#"id="landingImage"[^>]+src="([^"]+)""#);
     re.captures(html)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())
-}
-
-fn cloud_to_fetch_err(e: CloudError) -> FetchError {
-    FetchError::Build(e.to_string())
 }
 
 #[cfg(test)]

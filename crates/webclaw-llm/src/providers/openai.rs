@@ -1,6 +1,4 @@
 /// OpenAI provider — works with api.openai.com and any OpenAI-compatible endpoint.
-use std::time::Duration;
-
 use async_trait::async_trait;
 use serde_json::json;
 
@@ -8,7 +6,7 @@ use crate::clean::strip_thinking_tags;
 use crate::error::LlmError;
 use crate::provider::{CompletionRequest, LlmProvider};
 
-use super::load_api_key;
+use super::{load_api_key, shared_http_client};
 
 pub struct OpenAiProvider {
     client: reqwest::Client,
@@ -16,6 +14,7 @@ pub struct OpenAiProvider {
     base_url: String,
     default_model: String,
     response_format: OpenAiResponseFormat,
+    provider_name: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,20 +67,28 @@ impl OpenAiProvider {
         base_url: Option<String>,
         model: Option<String>,
     ) -> Option<Self> {
+        Self::with_name("openai", key_override, base_url, model)
+    }
+
+    pub(super) fn with_name(
+        provider_name: &'static str,
+        key_override: Option<String>,
+        base_url: Option<String>,
+        model: Option<String>,
+    ) -> Option<Self> {
         let key = load_api_key(key_override, "OPENAI_API_KEY")?;
 
         Some(Self {
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(120))
-                .connect_timeout(Duration::from_secs(10))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+            client: shared_http_client(),
             key,
             base_url: base_url
                 .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
-                .unwrap_or_else(|| "https://api.openai.com/v1".into()),
+                .unwrap_or_else(|| "https://api.openai.com/v1".into())
+                .trim_end_matches('/')
+                .to_string(),
             default_model: model.unwrap_or_else(|| "gpt-4o-mini".into()),
             response_format: OpenAiResponseFormat::from_env(),
+            provider_name,
         })
     }
 
@@ -137,23 +144,23 @@ impl LlmProvider for OpenAiProvider {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            let safe_text = text.chars().take(500).collect::<String>();
+            let safe_text = super::error_snippet(resp).await;
             return Err(LlmError::ProviderError(format!(
-                "openai returned {status}: {safe_text}"
+                "{} returned {status}: {safe_text}",
+                self.provider_name
             )));
         }
 
-        // Cap response body size to defend against adversarial payloads.
         let json = super::response_json_capped(resp).await?;
 
         let raw = json["choices"][0]["message"]["content"]
             .as_str()
             .map(String::from)
             .ok_or_else(|| {
-                LlmError::InvalidJson(
-                    "missing choices[0].message.content in openai response".into(),
-                )
+                LlmError::InvalidJson(format!(
+                    "missing choices[0].message.content in {} response",
+                    self.provider_name
+                ))
             })?;
 
         Ok(strip_thinking_tags(&raw))
@@ -164,7 +171,7 @@ impl LlmProvider for OpenAiProvider {
     }
 
     fn name(&self) -> &str {
-        "openai"
+        self.provider_name
     }
 }
 
@@ -284,18 +291,15 @@ mod tests {
     #[test]
     #[ignore = "mutates process env; run with --test-threads=1"]
     fn env_var_key_fallback() {
-        // SAFETY: #[ignore]d and run only with --test-threads=1, so no other thread reads the env.
         unsafe { std::env::set_var("OPENAI_API_KEY", "sk-env-key") };
         let provider = OpenAiProvider::new(None, None, None).expect("should construct from env");
         assert_eq!(provider.key, "sk-env-key");
-        // SAFETY: #[ignore]d and run only with --test-threads=1, so no other thread reads the env.
         unsafe { std::env::remove_var("OPENAI_API_KEY") };
     }
 
     #[test]
     #[ignore = "mutates process env; run with --test-threads=1"]
     fn no_key_returns_none() {
-        // SAFETY: #[ignore]d and run only with --test-threads=1, so no other thread reads the env.
         unsafe { std::env::remove_var("OPENAI_API_KEY") };
         assert!(OpenAiProvider::new(None, None, None).is_none());
     }

@@ -2,7 +2,7 @@
 
 **Clean web access for AI agents, over MCP.** Turn any URL into markdown, JSON, or LLM-ready context — including pages that block bots or need JavaScript — straight from Claude, Cursor, and any MCP client.
 
-Zero-install launcher for the [webclaw](https://webclaw.io) MCP server. `npx @webclaw/mcp` downloads a prebuilt `webclaw-mcp` binary once (verified against the release `SHA256SUMS`), caches it, and runs it as an MCP stdio server. No Rust build, no global install. It runs on your machine; the hosted webclaw cloud is used only for the tools that need it, and only when you set `WEBCLAW_API_KEY`.
+Zero-install launcher for the [webclaw](https://webclaw.io) MCP server. `npx @webclaw/mcp` downloads a prebuilt `webclaw-mcp` binary once (verified against SHA-256 checksums shipped inside the npm package, and checked again on every start), caches it, and runs it as an MCP stdio server. No Rust build, no global install. It runs on your machine; the hosted webclaw cloud is used only for the tools that need it, and only when you set `WEBCLAW_API_KEY`.
 
 ## Add to your MCP client
 
@@ -47,7 +47,7 @@ scrape, search, crawl, map, batch, extract, summarize, diff, brand, research, pl
 
 - **No key needed:** scrape, crawl, map, batch, diff, brand, list_extractors, vertical_scrape.
 - **Needs an LLM** (local Ollama or a provider key): extract, summarize.
-- **Needs `WEBCLAW_API_KEY`:** research, and search when `SERPER_API_KEY` is unset — plus automatic bot-protection bypass and JS rendering for the fetch tools.
+- **Needs `WEBCLAW_API_KEY`:** research, usage (the account's credit balance), and search when `SERPER_API_KEY` is unset — plus automatic bot-protection bypass and JS rendering for the fetch tools.
 
 Get a key at [webclaw.io](https://webclaw.io).
 

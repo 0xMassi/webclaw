@@ -1,10 +1,39 @@
 /// Extract structured data from HTML.
-///
-/// Handles three sources:
-/// 1. JSON-LD (`<script type="application/ld+json">`) — e-commerce, news, recipes
-/// 2. `__NEXT_DATA__` (`<script id="__NEXT_DATA__" type="application/json">`) — Next.js pages
-/// 3. SvelteKit data islands (`kit.start(app, element, { data: [...] })`) — SPAs
-use serde_json::Value;
+use std::sync::LazyLock;
+
+use scraper::{Html, Selector};
+use serde_json::{Map, Value};
+
+static PRODUCT_META: LazyLock<Selector> = static_selector!("meta[property^='product:']");
+static MAGENTO_INIT: LazyLock<Selector> = static_selector!("script[type='text/x-magento-init']");
+
+pub fn extract_product_meta(doc: &Html) -> Option<Value> {
+    let mut meta = Map::new();
+    for tag in doc.select(&PRODUCT_META) {
+        if let (Some(property), Some(content)) =
+            (tag.value().attr("property"), tag.value().attr("content"))
+        {
+            meta.entry(property)
+                .or_insert_with(|| Value::String(content.to_string()));
+        }
+    }
+    (!meta.is_empty()).then(|| serde_json::json!({ "meta": meta }))
+}
+
+pub fn extract_magento_gallery(doc: &Html) -> Option<Value> {
+    doc.select(&MAGENTO_INIT).find_map(|script| {
+        let init: Value = serde_json::from_str(&script.text().collect::<String>()).ok()?;
+        init.as_object()?.values().find_map(|widgets| {
+            let data = widgets.get("mage/gallery/gallery")?.get("data")?;
+            data.is_array()
+                .then(|| serde_json::json!({ "gallery": data }))
+        })
+    })
+}
+
+use crate::text::{
+    find_ascii_ci as find_ascii_case_insensitive, rfind_ascii_ci as rfind_ascii_case_insensitive,
+};
 
 /// Extract all JSON-LD blocks from raw HTML.
 ///
@@ -15,40 +44,26 @@ pub fn extract_json_ld(html: &str) -> Vec<Value> {
     let mut results = Vec::new();
     let needle = "application/ld+json";
 
-    // Walk through the HTML finding <script type="application/ld+json"> blocks.
-    // Using simple string scanning instead of a full HTML parser — these blocks
-    // are self-contained and reliably structured.
     let mut search_from = 0;
-    while let Some(tag_start) = html[search_from..].find("<script") {
+    while let Some(tag_start) = find_ascii_case_insensitive(&html[search_from..], "<script") {
         let abs_start = search_from + tag_start;
         let tag_region = &html[abs_start..];
 
-        // Find the end of the opening tag
         let Some(tag_end_offset) = tag_region.find('>') else {
-            search_from = abs_start + 7;
-            continue;
+            break;
         };
 
         let opening_tag = &tag_region[..tag_end_offset];
 
-        // Check if this is a JSON-LD script
-        if !opening_tag.to_lowercase().contains(needle) {
+        if find_ascii_case_insensitive(opening_tag, needle).is_none() {
             search_from = abs_start + tag_end_offset + 1;
             continue;
         }
 
-        // Find the closing </script>
         let content_start = abs_start + tag_end_offset + 1;
         let remaining = &html[content_start..];
-        // Match on the original bytes: lowercasing the remaining page copies it
-        // for every block and can change UTF-8 offsets (for example, İ -> i̇).
-        let Some((close_offset, _)) = remaining.match_indices('<').find(|(offset, _)| {
-            remaining[*offset..]
-                .get(..9)
-                .is_some_and(|tag| tag.eq_ignore_ascii_case("</script>"))
-        }) else {
-            search_from = content_start;
-            continue;
+        let Some(close_offset) = find_ascii_case_insensitive(remaining, "</script>") else {
+            break;
         };
 
         let json_str = remaining[..close_offset].trim();
@@ -58,9 +73,6 @@ pub fn extract_json_ld(html: &str) -> Vec<Value> {
             continue;
         }
 
-        // Try parsing as-is first, then retry with sanitized newlines.
-        // Many sites (e.g. Bluesky) emit JSON-LD with raw newlines inside
-        // string values which is technically invalid JSON.
         let parsed = serde_json::from_str::<Value>(json_str).or_else(|_| {
             let sanitized = sanitize_json_newlines(json_str);
             serde_json::from_str::<Value>(&sanitized)
@@ -88,7 +100,7 @@ pub fn extract_next_data(html: &str) -> Vec<Value> {
     };
 
     // Find the enclosing <script> tag
-    let Some(tag_start) = html[..id_pos].rfind("<script") else {
+    let Some(tag_start) = rfind_ascii_case_insensitive(&html[..id_pos], "<script") else {
         return Vec::new();
     };
     let tag_region = &html[tag_start..];
@@ -99,7 +111,7 @@ pub fn extract_next_data(html: &str) -> Vec<Value> {
 
     let content_start = tag_start + tag_end + 1;
     let remaining = &html[content_start..];
-    let Some(close) = remaining.find("</script>") else {
+    let Some(close) = find_ascii_case_insensitive(remaining, "</script>") else {
         return Vec::new();
     };
 
@@ -336,6 +348,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unclosed_script_tags_scan_in_linear_time() {
+        let html = "<script".repeat(200_000);
+        let start = std::time::Instant::now();
+        assert!(extract_json_ld(&html).is_empty());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
     fn extracts_single_json_ld() {
         let html = r#"
             <html><head>
@@ -494,5 +514,36 @@ newline"}"#;
         assert_eq!(parsed["name"], "déjà vu");
         assert_eq!(parsed["city"], "東京");
         assert_eq!(parsed["emoji"], "🌱");
+    }
+    #[test]
+    fn product_meta_and_magento_gallery_reach_structured_data() {
+        let html = r#"<html><head>
+            <meta property="og:type" content="product" />
+            <meta property="product:price:amount" content="1998.99"/>
+            <meta property="product:price:currency" content="EUR"/>
+            </head><body><h1>Spirit</h1><p>A small electric outboard.</p>
+            <script type="text/x-magento-init">{"*":{"mage/cookies":{"path":"/"}}}</script>
+            <script type="text/x-magento-init">
+            {"[data-gallery-role=gallery-placeholder]":{"mage/gallery/gallery":{
+              "data":[{"thumb":"https://shop.test/t/a.png","img":"https://shop.test/i/a.png","full":"https://shop.test/f/a.png","isMain":true},
+                      {"thumb":"https://shop.test/t/b.jpg","img":"https://shop.test/i/b.jpg","full":"https://shop.test/f/b.jpg","isMain":false}]}}}
+            </script>
+            </body></html>"#;
+        let result = crate::extract(html, Some("https://shop.test/spirit.html")).unwrap();
+        let data = &result.structured_data;
+        let meta = data.iter().find_map(|v| v.get("meta")).unwrap();
+        assert_eq!(meta["product:price:amount"], "1998.99");
+        assert_eq!(meta["product:price:currency"], "EUR");
+        let gallery = data.iter().find_map(|v| v.get("gallery")).unwrap();
+        assert_eq!(gallery.as_array().unwrap().len(), 2);
+        assert_eq!(gallery[1]["full"], "https://shop.test/f/b.jpg");
+        assert!(!data.iter().any(|v| v.to_string().contains("mage/cookies")));
+    }
+
+    #[test]
+    fn pages_without_product_meta_or_gallery_add_nothing() {
+        let html = r#"<html><head><meta property="og:title" content="Hi"/></head><body><p>Hello world</p></body></html>"#;
+        let result = crate::extract(html, None).unwrap();
+        assert!(result.structured_data.is_empty());
     }
 }

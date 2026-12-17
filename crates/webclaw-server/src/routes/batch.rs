@@ -1,18 +1,12 @@
 //! POST /v1/batch — fetch + extract many URLs in parallel.
 //!
-//! There is no maximum batch size. There used to be one because the aggregate
-//! response is built entirely in memory before anything is sent, so a large
-//! batch had to be refused to stop the process growing with the request. That
-//! is a property of the *response shape*, not a sensible policy, and capping
-//! the count only moved the failure somewhere less obvious.
+//! A batch holds at most 100 URLs, streamed or not, so one request cannot
+//! make the server fetch without end.
 //!
 //! Set `"stream": true` to get NDJSON instead: one JSON object per line,
-//! written as each URL completes. Nothing accumulates server-side, so batch
-//! size stops mattering and the caller sees progress instead of waiting for
-//! the whole set. Results arrive in completion order.
+//! written as each URL completes, in completion order.
 //!
-//! `concurrency` is still bounded — that one is politeness toward the sites
-//! being fetched, not a limit on the caller.
+//! `concurrency` is bounded too, as politeness toward the sites being fetched.
 
 use axum::body::Body;
 use axum::http::{StatusCode, header};
@@ -25,9 +19,9 @@ use webclaw_core::ExtractionOptions;
 
 use crate::{error::ApiError, state::AppState};
 
-/// Ceiling on in-flight requests. Politeness toward target sites, not a cap
-/// on how many URLs a caller may submit.
+/// Ceiling on in-flight requests. Politeness toward target sites.
 const HARD_MAX_CONCURRENCY: usize = 20;
+const MAX_BATCH_URLS: usize = 100;
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
@@ -49,6 +43,11 @@ pub async fn batch(
     if req.urls.is_empty() {
         return Err(ApiError::bad_request("`urls` is required"));
     }
+    if req.urls.len() > MAX_BATCH_URLS {
+        return Err(ApiError::bad_request(format!(
+            "`urls` holds at most {MAX_BATCH_URLS} entries"
+        )));
+    }
     let mut safe_urls = Vec::with_capacity(req.urls.len());
     for url in &req.urls {
         safe_urls.push(
@@ -65,13 +64,10 @@ pub async fn batch(
         exclude_selectors: req.exclude_selectors,
         only_main_content: req.only_main_content,
         include_raw_html: false,
+        cancel: None,
     };
 
     if req.stream {
-        // Nothing is collected: each result is serialised and flushed as it
-        // lands, so memory is flat regardless of how many URLs were submitted.
-        // The stream outlives this handler, so it owns its own client handle
-        // rather than borrowing from `state`.
         let client = std::sync::Arc::clone(state.fetch());
         let lines = client
             .fetch_and_extract_batch_stream(safe_urls, concurrency, options)
@@ -85,8 +81,6 @@ pub async fn batch(
                     }),
                     Err(e) => json!({ "url": r.url, "ok": false, "error": e.to_string() }),
                 };
-                // A serialisation failure must not kill the stream mid-batch;
-                // emit a parseable error line for that URL and keep going.
                 let mut line = serde_json::to_string(&value).unwrap_or_else(|e| {
                     json!({ "ok": false, "error": format!("serialize failed: {e}") }).to_string()
                 });

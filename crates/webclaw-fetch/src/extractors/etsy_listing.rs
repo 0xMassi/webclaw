@@ -20,14 +20,16 @@
 //! "Personalized Stainless Steel Tumbler") so callers always get a
 //! meaningful title. Degrades gracefully when the URL has no slug.
 
-use std::sync::OnceLock;
-
-use regex::Regex;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
+use super::common::host_of;
+use super::common::strip_schema_prefix;
+use super::jsonld_product::{
+    find_product_jsonld, first_offer, get_aggregate_rating, get_brand, get_first_image, get_text,
+};
 use super::og::parse_og;
-use crate::cloud::{self, CloudError};
+use crate::cloud;
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -56,7 +58,7 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
 
     let fetched = cloud::smart_fetch_html(client, client.cloud(), url)
         .await
-        .map_err(cloud_to_fetch_err)?;
+        .map_err(FetchError::from)?;
 
     let mut data = parse(&fetched.html, url, &listing_id);
     if let Some(obj) = data.as_object_mut() {
@@ -156,15 +158,6 @@ pub fn parse(html: &str, url: &str, listing_id: &str) -> Value {
 // URL helpers
 // ---------------------------------------------------------------------------
 
-fn host_of(url: &str) -> &str {
-    url.split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("")
-}
-
 fn is_etsy_host(host: &str) -> bool {
     host == "etsy.com" || host == "www.etsy.com" || host.ends_with(".etsy.com")
 }
@@ -175,10 +168,7 @@ fn is_etsy_host(host: &str) -> bool {
 /// Handles `/listing/{id}`, `/listing/{id}/{slug}`, and the localised
 /// `/{locale}/listing/{id}` shape (e.g. `/fr/listing/...`).
 fn parse_listing_id(url: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"/listing/(\d{6,})(?:[/?#]|$)").expect("regex literal is valid")
-    });
+    let re = cached_regex!(r"/listing/(\d{6,})(?:[/?#]|$)");
     re.captures(url)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())
@@ -188,9 +178,7 @@ fn parse_listing_id(url: &str) -> Option<String> {
 /// `personalized-stainless-steel-tumbler`. Returns `None` when the URL
 /// is the bare `/listing/{id}` shape.
 fn parse_slug(url: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE
-        .get_or_init(|| Regex::new(r"/listing/\d{6,}/([^/?#]+)").expect("regex literal is valid"));
+    let re = cached_regex!(r"/listing/\d{6,}/([^/?#]+)");
     re.captures(url)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())
@@ -271,120 +259,14 @@ fn is_generic_description(d: &str) -> bool {
 // extractors can diverge without cross-impact)
 // ---------------------------------------------------------------------------
 
-fn find_product_jsonld(html: &str) -> Option<Value> {
-    let blocks = webclaw_core::structured_data::extract_json_ld(html);
-    for b in blocks {
-        if let Some(found) = find_product_in(&b) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-fn find_product_in(v: &Value) -> Option<Value> {
-    if is_product_type(v) {
-        return Some(v.clone());
-    }
-    if let Some(graph) = v.get("@graph").and_then(|g| g.as_array()) {
-        for item in graph {
-            if let Some(found) = find_product_in(item) {
-                return Some(found);
-            }
-        }
-    }
-    if let Some(arr) = v.as_array() {
-        for item in arr {
-            if let Some(found) = find_product_in(item) {
-                return Some(found);
-            }
-        }
-    }
-    None
-}
-
-fn is_product_type(v: &Value) -> bool {
-    let Some(t) = v.get("@type") else {
-        return false;
-    };
-    let is_prod = |s: &str| matches!(s, "Product" | "ProductGroup" | "IndividualProduct");
-    match t {
-        Value::String(s) => is_prod(s),
-        Value::Array(arr) => arr.iter().any(|x| x.as_str().is_some_and(is_prod)),
-        _ => false,
-    }
-}
-
-fn get_text(v: &Value, key: &str) -> Option<String> {
-    v.get(key).and_then(|x| match x {
-        Value::String(s) => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        _ => None,
-    })
-}
-
-fn get_brand(v: &Value) -> Option<String> {
-    let brand = v.get("brand")?;
-    if let Some(s) = brand.as_str() {
-        return Some(s.to_string());
-    }
-    brand
-        .as_object()
-        .and_then(|o| o.get("name"))
-        .and_then(|n| n.as_str())
-        .map(String::from)
-}
-
-fn get_first_image(v: &Value) -> Option<String> {
-    match v.get("image")? {
-        Value::String(s) => Some(s.clone()),
-        Value::Array(arr) => arr.iter().find_map(|x| match x {
-            Value::String(s) => Some(s.clone()),
-            Value::Object(_) => x.get("url").and_then(|u| u.as_str()).map(String::from),
-            _ => None,
-        }),
-        Value::Object(o) => o.get("url").and_then(|u| u.as_str()).map(String::from),
-        _ => None,
-    }
-}
-
-fn first_offer(v: &Value) -> Option<Value> {
-    let offers = v.get("offers")?;
-    match offers {
-        Value::Array(arr) => arr.first().cloned(),
-        Value::Object(_) => Some(offers.clone()),
-        _ => None,
-    }
-}
-
-fn get_aggregate_rating(v: &Value) -> Option<Value> {
-    let r = v.get("aggregateRating")?;
-    Some(json!({
-        "rating_value": get_text(r, "ratingValue"),
-        "review_count": get_text(r, "reviewCount"),
-        "best_rating":  get_text(r, "bestRating"),
-    }))
-}
-
-fn strip_schema_prefix(s: String) -> String {
-    s.replace("http://schema.org/", "")
-        .replace("https://schema.org/", "")
-}
-
 /// Etsy links the owning shop with a canonical anchor like
 /// `<a href="/shop/ShopName" ...>`. Grab the first one after the
 /// breadcrumb boundary.
 fn shop_url_from_html(html: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r#"href="(/shop/[A-Za-z0-9_-]+)""#).expect("regex literal is valid")
-    });
+    let re = cached_regex!(r#"href="(/shop/[A-Za-z0-9_-]+)""#);
     re.captures(html)
         .and_then(|c| c.get(1))
         .map(|m| format!("https://www.etsy.com{}", m.as_str()))
-}
-
-fn cloud_to_fetch_err(e: CloudError) -> FetchError {
-    FetchError::Build(e.to_string())
 }
 
 #[cfg(test)]

@@ -51,23 +51,17 @@ pub struct EndpointReport {
 
 // Quoted relative path that looks API-ish. Bounded quantifiers; the `regex`
 // crate is linear-time (RE2) so this cannot catastrophically backtrack.
-static RE_REL_PATH: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(
-        r#"["'`](/[A-Za-z0-9_\-./]{0,200}?(?:api|graphql|gql|/v[0-9]|/rest|/gateway|/internal|/discovery)[A-Za-z0-9_\-./]{0,200})["'`]"#,
-    )
-    .expect("RE_REL_PATH")
-});
+static RE_REL_PATH: Lazy<Regex> = static_regex!(
+    r#"["'`](/[A-Za-z0-9_\-./]{0,200}?(?:api|graphql|gql|/v[0-9]|/rest|/gateway|/internal|/discovery)[A-Za-z0-9_\-./]{0,200})["'`]"#
+);
 
-static RE_ABS_URL: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"https?://[A-Za-z0-9.\-]{1,253}(?:/[A-Za-z0-9_\-./%]{0,400})?"#)
-        .expect("RE_ABS_URL")
-});
+static RE_ABS_URL: Lazy<Regex> =
+    static_regex!(r#"https?://[A-Za-z0-9.\-]{1,253}(?:/[A-Za-z0-9_\-./%]{0,400})?"#);
 
-static RE_WS: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r#"wss?://[A-Za-z0-9.\-]{1,253}(?:/[A-Za-z0-9_\-./%]{0,256})?"#).expect("RE_WS")
-});
+static RE_WS: Lazy<Regex> =
+    static_regex!(r#"wss?://[A-Za-z0-9.\-]{1,253}(?:/[A-Za-z0-9_\-./%]{0,256})?"#);
 
-static SCRIPT_SEL: Lazy<Selector> = Lazy::new(|| Selector::parse("script").expect("script sel"));
+static SCRIPT_SEL: Lazy<Selector> = static_selector!("script");
 
 /// Common multi-label public suffixes so `ticketmaster.co.uk` resolves to
 /// `ticketmaster.co.uk` (not `co.uk`). Not a full PSL — pragmatic v1.

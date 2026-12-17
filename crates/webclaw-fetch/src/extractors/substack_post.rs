@@ -21,15 +21,13 @@
 //! payload. The response shape stays stable across both paths; a
 //! `data_source` field tells the caller which branch ran.
 
-use std::sync::OnceLock;
-
-use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
+use super::jsonld_product::{find_by_type_in, get_first_image, get_text};
 use super::og::parse_og;
-use crate::cloud::{self, CloudError};
+use crate::cloud;
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -54,18 +52,16 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
     let slug = parse_slug(url).ok_or_else(|| {
         FetchError::Build(format!("substack_post: cannot parse slug from '{url}'"))
     })?;
-    let host = host_of(url);
-    if host.is_empty() {
-        return Err(FetchError::Build(format!(
-            "substack_post: empty host in '{url}'"
-        )));
-    }
-    let scheme = if url.starts_with("http://") {
-        "http"
-    } else {
-        "https"
-    };
-    let api_url = format!("{scheme}://{host}/api/v1/posts/{slug}");
+    let mut parsed = url::Url::parse(url)
+        .map_err(|e| FetchError::Build(format!("substack_post: invalid url '{url}': {e}")))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| FetchError::Build(format!("substack_post: empty host in '{url}'")))?
+        .to_string();
+    parsed.set_path(&format!("/api/v1/posts/{slug}"));
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let api_url = parsed.to_string();
 
     // 1. Try the public API. 200 = full payload; 404 = real miss; any
     //    other status hands off to the HTML fallback so a transient rate
@@ -108,6 +104,10 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
 // ---------------------------------------------------------------------------
 
 fn build_api_payload(url: &str, api_url: &str, slug: &str, p: Post) -> Value {
+    let body_text = p
+        .body_text
+        .or_else(|| p.body_html.as_deref().and_then(|h| html_text(h, url)))
+        .or(p.truncated_body_text);
     json!({
         "url":                  url,
         "api_url":              api_url,
@@ -129,7 +129,7 @@ fn build_api_payload(url: &str, api_url: &str, slug: &str, p: Post) -> Value {
         "reactions":            p.reactions,
         "comment_count":        p.comment_count,
         "body_html":            p.body_html,
-        "body_text":            p.truncated_body_text.or(p.body_text),
+        "body_text":            body_text,
         "publication": json!({
             "id":           p.publication.as_ref().and_then(|pub_| pub_.id),
             "name":         p.publication.as_ref().and_then(|pub_| pub_.name.clone()),
@@ -145,6 +145,18 @@ fn build_api_payload(url: &str, api_url: &str, slug: &str, p: Post) -> Value {
     })
 }
 
+fn html_text(html: &str, url: &str) -> Option<String> {
+    let options = webclaw_core::ExtractionOptions {
+        include_selectors: vec!["body".into()],
+        ..Default::default()
+    };
+    let text = webclaw_core::extract_with_options(html, Some(url), &options)
+        .ok()?
+        .content
+        .plain_text;
+    (!text.trim().is_empty()).then_some(text)
+}
+
 // ---------------------------------------------------------------------------
 // HTML fallback: OG + Article JSON-LD
 // ---------------------------------------------------------------------------
@@ -158,7 +170,7 @@ async fn html_fallback(
 ) -> Result<Value, FetchError> {
     let fetched = cloud::smart_fetch_html(client, client.cloud(), url)
         .await
-        .map_err(cloud_to_fetch_err)?;
+        .map_err(FetchError::from)?;
 
     let mut data = parse_html(&fetched.html, url, api_url, slug);
     if let Some(obj) = data.as_object_mut() {
@@ -262,15 +274,6 @@ fn extract_authors(v: &Value) -> Vec<Value> {
 // URL helpers
 // ---------------------------------------------------------------------------
 
-fn host_of(url: &str) -> &str {
-    url.split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("")
-}
-
 fn parse_slug(url: &str) -> Option<String> {
     let after = url.split("/p/").nth(1)?;
     let stripped = after
@@ -309,11 +312,7 @@ fn handle_from_author_url(u: &str) -> Option<String> {
 /// Pull `<meta property="article:published_time" content="...">` and
 /// similar structured meta tags.
 fn meta_property(html: &str, prop: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r#"(?i)<meta[^>]+property="([^"]+)"[^>]+content="([^"]+)""#)
-            .expect("regex literal is valid")
-    });
+    let re = cached_regex!(r#"(?i)<meta[^>]+property="([^"]+)"[^>]+content="([^"]+)""#);
     for c in re.captures_iter(html) {
         if c.get(1).is_some_and(|m| m.as_str() == prop) {
             return c.get(2).map(|m| m.as_str().to_string());
@@ -323,11 +322,7 @@ fn meta_property(html: &str, prop: &str) -> Option<String> {
 }
 
 fn canonical_url(html: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r#"(?i)<link[^>]+rel="canonical"[^>]+href="([^"]+)""#)
-            .expect("regex literal is valid")
-    });
+    let re = cached_regex!(r#"(?i)<link[^>]+rel="canonical"[^>]+href="([^"]+)""#);
     re.captures(html)
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())
@@ -340,74 +335,20 @@ fn canonical_url(html: &str) -> Option<String> {
 fn find_article_jsonld(html: &str) -> Option<Value> {
     let blocks = webclaw_core::structured_data::extract_json_ld(html);
     for b in blocks {
-        if let Some(found) = find_article_in(&b) {
+        if let Some(found) = find_by_type_in(&b, |s| {
+            matches!(
+                s,
+                "Article"
+                    | "NewsArticle"
+                    | "BlogPosting"
+                    | "ScholarlyArticle"
+                    | "SocialMediaPosting"
+            )
+        }) {
             return Some(found);
         }
     }
     None
-}
-
-fn find_article_in(v: &Value) -> Option<Value> {
-    if is_article_type(v) {
-        return Some(v.clone());
-    }
-    if let Some(graph) = v.get("@graph").and_then(|g| g.as_array()) {
-        for item in graph {
-            if let Some(found) = find_article_in(item) {
-                return Some(found);
-            }
-        }
-    }
-    if let Some(arr) = v.as_array() {
-        for item in arr {
-            if let Some(found) = find_article_in(item) {
-                return Some(found);
-            }
-        }
-    }
-    None
-}
-
-fn is_article_type(v: &Value) -> bool {
-    let Some(t) = v.get("@type") else {
-        return false;
-    };
-    let is_art = |s: &str| {
-        matches!(
-            s,
-            "Article" | "NewsArticle" | "BlogPosting" | "SocialMediaPosting"
-        )
-    };
-    match t {
-        Value::String(s) => is_art(s),
-        Value::Array(arr) => arr.iter().any(|x| x.as_str().is_some_and(is_art)),
-        _ => false,
-    }
-}
-
-fn get_text(v: &Value, key: &str) -> Option<String> {
-    v.get(key).and_then(|x| match x {
-        Value::String(s) => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        _ => None,
-    })
-}
-
-fn get_first_image(v: &Value) -> Option<String> {
-    match v.get("image")? {
-        Value::String(s) => Some(s.clone()),
-        Value::Array(arr) => arr.iter().find_map(|x| match x {
-            Value::String(s) => Some(s.clone()),
-            Value::Object(_) => x.get("url").and_then(|u| u.as_str()).map(String::from),
-            _ => None,
-        }),
-        Value::Object(o) => o.get("url").and_then(|u| u.as_str()).map(String::from),
-        _ => None,
-    }
-}
-
-fn cloud_to_fetch_err(e: CloudError) -> FetchError {
-    FetchError::Build(e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -539,6 +480,26 @@ mod tests {
         assert_eq!(v["updated_at"], "2025-10-12T09:00:00Z");
         assert_eq!(v["authors"][0]["name"], "Alice Author");
         assert_eq!(v["authors"][0]["handle"], "alice");
+    }
+
+    #[test]
+    fn api_payload_body_text_is_the_whole_post() {
+        let raw =
+            std::fs::read_to_string("testdata/substack/the-october-inflection-point-for.json")
+                .unwrap();
+        let post: Post = serde_json::from_str(&raw).unwrap();
+        let url = "https://simonw.substack.com/p/the-october-inflection-point-for";
+        let v = build_api_payload(
+            url,
+            "https://simonw.substack.com/api/v1/posts/the-october-inflection-point-for",
+            "the-october-inflection-point-for",
+            post,
+        );
+        let body = v["body_text"].as_str().unwrap();
+        assert!(body.starts_with("In this newsletter:"), "{body:.80}");
+        assert!(body.split_whitespace().count() > 4500, "{}", body.len());
+        assert!(body.contains("please consider sponsoring me via GitHub"));
+        assert!(!body.contains("<p>"));
     }
 
     #[test]

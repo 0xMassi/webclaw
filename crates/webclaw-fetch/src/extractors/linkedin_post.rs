@@ -9,11 +9,11 @@
 //! and pretty post URLs (`/posts/{user}_{slug}-{id}-{suffix}`) by
 //! pulling the trailing numeric id and converting to an activity URN.
 
-use regex::Regex;
 use serde_json::{Value, json};
-use std::sync::OnceLock;
 
 use super::ExtractorInfo;
+use super::common::{host_of, html_decode};
+use super::og::parse_og;
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -53,10 +53,10 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
     }
 
     let html = &resp.html;
-    let og = parse_og_tags(html);
+    let og = parse_og(html);
     let body = parse_post_body(html);
     let author = parse_author(html);
-    let canonical_url = og.get("url").cloned().unwrap_or_else(|| embed_url.clone());
+    let canonical_url = og.unescaped("url").unwrap_or_else(|| embed_url.clone());
 
     Ok(json!({
         "url":               url,
@@ -64,11 +64,11 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
         "urn":               urn,
         "canonical_url":     canonical_url,
         "data_completeness": "embed",
-        "title":             og.get("title").cloned(),
+        "title":             og.unescaped("title"),
         "body":              body,
         "author_name":       author,
-        "image_url":         og.get("image").cloned(),
-        "site_name":         og.get("site_name").cloned().unwrap_or_else(|| "LinkedIn".into()),
+        "image_url":         og.unescaped("image"),
+        "site_name":         og.unescaped("site_name").unwrap_or_else(|| "LinkedIn".into()),
     }))
 }
 
@@ -85,6 +85,7 @@ fn extract_urn(url: &str) -> Option<String> {
         let tail = &url[idx..];
         let end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
         let urn = &tail[..end];
+        // Validate shape: urn:li:{type}:{digits}
         let mut parts = urn.split(':');
         if parts.next() == Some("urn")
             && parts.next() == Some("li")
@@ -98,12 +99,10 @@ fn extract_urn(url: &str) -> Option<String> {
         }
     }
 
+    // /posts/{user}_{slug}-{19-digit-id}-{4-char-hash}/ — id is the second-
+    // to-last segment after the last `-`.
     if url.contains("/posts/") {
-        static RE: OnceLock<Regex> = OnceLock::new();
-        let re = RE.get_or_init(|| {
-            Regex::new(r"/posts/[^/]*?-(\d{15,})-[A-Za-z0-9]{2,}/?")
-                .expect("regex literal is valid")
-        });
+        let re = cached_regex!(r"/posts/[^/]*?-(\d{15,})-[A-Za-z0-9]{2,}/?");
         if let Some(c) = re.captures(url)
             && let Some(id) = c.get(1)
         {
@@ -117,40 +116,13 @@ fn extract_urn(url: &str) -> Option<String> {
 // HTML scraping
 // ---------------------------------------------------------------------------
 
-/// Pull `og:foo` → value pairs out of `<meta property="og:..." content="...">`.
-/// Returns lowercased keys with leading `og:` stripped.
-fn parse_og_tags(html: &str) -> std::collections::HashMap<String, String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r#"(?i)<meta[^>]+property="og:([a-z_]+)"[^>]+content="([^"]+)""#)
-            .expect("regex literal is valid")
-    });
-    let mut out = std::collections::HashMap::new();
-    for c in re.captures_iter(html) {
-        let k = c
-            .get(1)
-            .map(|m| m.as_str().to_lowercase())
-            .unwrap_or_default();
-        let v = c
-            .get(2)
-            .map(|m| html_decode(m.as_str()))
-            .unwrap_or_default();
-        out.entry(k).or_insert(v);
-    }
-    out
-}
-
 /// Extract the post body text from the embed page. LinkedIn renders it
 /// inside `<p class="attributed-text-segment-list__content ...">{text}</p>`
 /// where the inner content can include nested `<a>` tags for links.
 fn parse_post_body(html: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(
-            r#"(?s)<p[^>]+class="[^"]*attributed-text-segment-list__content[^"]*"[^>]*>(.*?)</p>"#,
-        )
-        .expect("regex literal is valid")
-    });
+    let re = cached_regex!(
+        r#"(?s)<p[^>]+class="[^"]*attributed-text-segment-list__content[^"]*"[^>]*>(.*?)</p>"#
+    );
     let inner = re.captures(html).and_then(|c| c.get(1))?.as_str();
     Some(strip_tags(inner).trim().to_string())
 }
@@ -160,45 +132,20 @@ fn parse_post_body(html: &str) -> Option<String> {
 /// The chunk after the final `|` is the author display name. Falls back
 /// to the og:title minus the post body if there's no title.
 fn parse_author(html: &str) -> Option<String> {
-    static RE_TITLE: OnceLock<Regex> = OnceLock::new();
-    let re = RE_TITLE
-        .get_or_init(|| Regex::new(r"<title>([^<]+)</title>").expect("regex literal is valid"));
+    let re = cached_regex!(r"<title>([^<]+)</title>");
     let title = re.captures(html).and_then(|c| c.get(1))?.as_str();
     title
         .rsplit_once('|')
         .map(|(_, name)| html_decode(name.trim()))
 }
 
-/// Replace the small set of HTML entities LinkedIn (and Instagram, etc.)
-/// stuff into OG content attributes.
-fn html_decode(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#064;", "@")
-        .replace("&#x2022;", "•")
-        .replace("&hellip;", "…")
-}
-
 /// Crude HTML tag stripper for the post body. Preserves text inside
 /// nested anchors so URLs don't disappear, and collapses runs of
 /// whitespace introduced by line wrapping.
 fn strip_tags(html: &str) -> String {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"<[^>]+>").expect("regex literal is valid"));
+    let re = cached_regex!(r"<[^>]+>");
     let no_tags = re.replace_all(html, "").to_string();
     html_decode(&no_tags)
-}
-
-fn host_of(url: &str) -> &str {
-    url.split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("")
 }
 
 #[cfg(test)]
@@ -243,13 +190,13 @@ mod tests {
     fn parse_og_tags_basic() {
         let html = r#"<meta property="og:image" content="https://x.com/a.png">
 <meta property="og:url" content="https://example.com/x">"#;
-        let og = parse_og_tags(html);
+        let og = parse_og(html);
         assert_eq!(
-            og.get("image").map(String::as_str),
+            og.unescaped("image").as_deref(),
             Some("https://x.com/a.png")
         );
         assert_eq!(
-            og.get("url").map(String::as_str),
+            og.unescaped("url").as_deref(),
             Some("https://example.com/x")
         );
     }

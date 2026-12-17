@@ -3,14 +3,14 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.7.11"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/0xMassi/webclaw"
 
 [workspace.dependencies]
-webclaw-core = { path = "crates/webclaw-core" }
-webclaw-fetch = { path = "crates/webclaw-fetch" }
+webclaw-core = { path = "crates/webclaw-core", default-features = false }
+webclaw-fetch = { path = "crates/webclaw-fetch", default-features = false }
 webclaw-llm = { path = "crates/webclaw-llm" }
 webclaw-pdf = { path = "crates/webclaw-pdf" }
 tokio = { version = "1", features = ["full"] }
@@ -21,3 +21,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive", "env"] }
 dotenvy = "0.15"
+
+[workspace.lints.clippy]
+# Deterministic reliability and hygiene guardrails enforced at compile time.
+await_holding_lock = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

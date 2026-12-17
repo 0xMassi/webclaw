@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
+use super::common::{fetch_json_api, host_of};
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -39,21 +40,8 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
         Some(v) => format!("https://pypi.org/pypi/{name}/{v}/json"),
         None => format!("https://pypi.org/pypi/{name}/json"),
     };
-    let resp = client.fetch(&api_url).await?;
-    if resp.status == 404 {
-        return Err(FetchError::Build(format!(
-            "pypi: package '{name}' not found"
-        )));
-    }
-    if resp.status != 200 {
-        return Err(FetchError::Build(format!(
-            "pypi api returned status {}",
-            resp.status
-        )));
-    }
-
-    let pkg: PypiResponse = serde_json::from_str(&resp.html)
-        .map_err(|e| FetchError::BodyDecode(format!("pypi parse: {e}")))?;
+    let pkg: PypiResponse =
+        fetch_json_api(client, "pypi", &api_url, &format!("package '{name}'")).await?;
 
     let info = pkg.info;
     let release_count = pkg.releases.as_ref().map(|r| r.len()).unwrap_or(0);
@@ -100,15 +88,6 @@ fn pick_license_classifier(classifiers: &Option<Vec<String>>) -> Option<String> 
         .filter(|c| c.starts_with("License ::"))
         .max_by_key(|c| c.len())
         .cloned()
-}
-
-fn host_of(url: &str) -> &str {
-    url.split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("")
 }
 
 fn parse_project(url: &str) -> Option<(String, Option<String>)> {

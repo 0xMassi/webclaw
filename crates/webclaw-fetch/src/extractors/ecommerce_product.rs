@@ -36,13 +36,13 @@
 //! (`"jsonld"` / `"jsonld+og"` / `"og_fallback"`) tells the caller
 //! which branch produced the data.
 
-use std::sync::OnceLock;
-
-use regex::Regex;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
-use super::og::{og, parse_og};
+use super::common::host_of;
+use super::common::strip_schema_prefix;
+use super::jsonld_product::{find_by_type_in, get_brand, get_text};
+use super::og::{html_unescape, og, parse_og};
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -152,8 +152,8 @@ fn build_og_payload(html: &str, url: &str) -> Value {
     json!({
         "url":                url,
         "data_source":        "og_fallback",
-        "name":               og_meta.raw("title"),
-        "description":        og_meta.raw("description"),
+        "name":               og_meta.unescaped("title"),
+        "description":        og_meta.unescaped("description"),
         "brand":              meta_property(html, "product:brand"),
         "sku":                None::<String>,
         "mpn":                None::<String>,
@@ -184,77 +184,24 @@ fn nonempty_or_og(imgs: Vec<Value>, html: &str) -> Vec<Value> {
 // JSON-LD walkers
 // ---------------------------------------------------------------------------
 
+fn is_product_type_name(s: &str) -> bool {
+    matches!(
+        s,
+        "Product" | "ProductGroup" | "IndividualProduct" | "Vehicle" | "SomeProducts"
+    )
+}
+
+#[cfg(test)]
+fn is_product_type(v: &Value) -> bool {
+    super::jsonld_product::has_schema_type(v, is_product_type_name)
+}
+
 /// Recursively walk the JSON-LD blocks and return the first node whose
 /// `@type` is Product, ProductGroup, or IndividualProduct.
 fn find_product(blocks: &[Value]) -> Option<Value> {
-    for b in blocks {
-        if let Some(found) = find_product_in(b) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-fn find_product_in(v: &Value) -> Option<Value> {
-    if is_product_type(v) {
-        return Some(v.clone());
-    }
-    // @graph: [ {...}, {...} ]
-    if let Some(graph) = v.get("@graph").and_then(|g| g.as_array()) {
-        for item in graph {
-            if let Some(found) = find_product_in(item) {
-                return Some(found);
-            }
-        }
-    }
-    // Bare array wrapper
-    if let Some(arr) = v.as_array() {
-        for item in arr {
-            if let Some(found) = find_product_in(item) {
-                return Some(found);
-            }
-        }
-    }
-    None
-}
-
-fn is_product_type(v: &Value) -> bool {
-    let t = match v.get("@type") {
-        Some(t) => t,
-        None => return false,
-    };
-    let match_str = |s: &str| {
-        matches!(
-            s,
-            "Product" | "ProductGroup" | "IndividualProduct" | "Vehicle" | "SomeProducts"
-        )
-    };
-    match t {
-        Value::String(s) => match_str(s),
-        Value::Array(arr) => arr.iter().any(|x| x.as_str().is_some_and(match_str)),
-        _ => false,
-    }
-}
-
-fn get_text(v: &Value, key: &str) -> Option<String> {
-    v.get(key).and_then(|x| match x {
-        Value::String(s) => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        _ => None,
-    })
-}
-
-fn get_brand(v: &Value) -> Option<String> {
-    let brand = v.get("brand")?;
-    if let Some(s) = brand.as_str() {
-        return Some(s.to_string());
-    }
-    if let Some(obj) = brand.as_object()
-        && let Some(n) = obj.get("name").and_then(|x| x.as_str())
-    {
-        return Some(n.to_string());
-    }
-    None
+    blocks
+        .iter()
+        .find_map(|b| find_by_type_in(b, is_product_type_name))
 }
 
 fn collect_images(v: &Value) -> Vec<Value> {
@@ -285,8 +232,8 @@ fn collect_offers(v: &Value) -> Vec<Value> {
             "low_price":        get_text(o, "lowPrice"),
             "high_price":       get_text(o, "highPrice"),
             "currency":         get_text(o, "priceCurrency"),
-            "availability":     get_text(o, "availability").map(|s| s.replace("http://schema.org/", "").replace("https://schema.org/", "")),
-            "item_condition":   get_text(o, "itemCondition").map(|s| s.replace("http://schema.org/", "").replace("https://schema.org/", "")),
+            "availability":     get_text(o, "availability").map(strip_schema_prefix),
+            "item_condition":   get_text(o, "itemCondition").map(strip_schema_prefix),
             "valid_until":      get_text(o, "priceValidUntil"),
             "url":              get_text(o, "url"),
             "seller":           o.get("seller").and_then(|s| s.get("name")).and_then(|n| n.as_str()).map(String::from),
@@ -315,15 +262,6 @@ fn get_review_count(v: &Value) -> Option<String> {
     v.get("aggregateRating")
         .and_then(|r| get_text(r, "reviewCount"))
         .or_else(|| get_text(v, "reviewCount"))
-}
-
-fn host_of(url: &str) -> &str {
-    url.split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("")
 }
 
 // ---------------------------------------------------------------------------
@@ -375,14 +313,10 @@ fn build_og_offer(html: &str) -> Option<Value> {
 /// Needed for namespaced OG variants like `product:price:amount` that
 /// the simple `og:*` matcher above doesn't cover.
 fn meta_property(html: &str, prop: &str) -> Option<String> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r#"(?i)<meta[^>]+property="([^"]+)"[^>]+content="([^"]+)""#)
-            .expect("regex literal is valid")
-    });
+    let re = cached_regex!(r#"(?i)<meta[^>]+property="([^"]+)"[^>]+content="([^"]+)""#);
     for c in re.captures_iter(html) {
         if c.get(1).is_some_and(|m| m.as_str() == prop) {
-            return c.get(2).map(|m| m.as_str().to_string());
+            return c.get(2).map(|m| html_unescape(m.as_str()));
         }
     }
     None
@@ -497,6 +431,22 @@ mod tests {
         assert_eq!(v["offers"][0]["currency"], "USD");
         assert_eq!(v["offers"][0]["availability"], "in stock");
         assert_eq!(v["images"][0], "https://cdn.example.com/candle.jpg");
+    }
+
+    #[test]
+    fn og_fallback_decodes_numeric_entities() {
+        let html = r##"<html><head>
+            <meta property="og:type" content="product">
+            <meta property="og:title"
+                  content="Spirit&#x20;1.0&#x20;PLUS&#x20;Pinne" />
+            <meta property="og:description" content="Au&#xDF;enborder &#252;ber &amp; mehr" />
+            <meta property="product:price:amount" content="1998.99">
+            <meta property="product:brand" content="ePropulsion&#x20;GmbH">
+        </head></html>"##;
+        let v = parse(html, "https://example.com/p/spirit").unwrap();
+        assert_eq!(v["brand"], "ePropulsion GmbH");
+        assert_eq!(v["name"], "Spirit 1.0 PLUS Pinne");
+        assert_eq!(v["description"], "Außenborder über & mehr");
     }
 
     #[test]

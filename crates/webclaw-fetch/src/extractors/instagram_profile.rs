@@ -23,6 +23,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
+use super::common::{host_of, html_decode};
+use super::og::parse_og;
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -211,9 +213,9 @@ async fn og_fallback(
             resp.status
         )));
     }
-    let og = parse_og_tags(&resp.html);
+    let og = parse_og(&resp.html);
     let (followers, following, posts) =
-        parse_counts_from_og_description(og.get("description").map(String::as_str));
+        parse_counts_from_og_description(og.unescaped("description").as_deref());
 
     Ok(json!({
         "url":               original_url,
@@ -221,34 +223,21 @@ async fn og_fallback(
         "username":          username,
         "data_completeness": "og_only",
         "fallback_reason":   format!("api returned {api_status}"),
-        "full_name":         parse_full_name(&og.get("title").cloned().unwrap_or_default()),
+        "full_name":         parse_full_name(&og.unescaped("title").unwrap_or_default()),
         "follower_count":    followers,
         "following_count":   following,
         "post_count":        posts,
-        "profile_pic_url":   og.get("image").cloned(),
-        "biography":         null_value(),
-        "is_verified":       null_value(),
-        "is_business":       null_value(),
+        "profile_pic_url":   og.unescaped("image"),
+        "biography":         Value::Null,
+        "is_verified":       Value::Null,
+        "is_business":       Value::Null,
         "recent_posts":      Vec::<Value>::new(),
     }))
-}
-
-fn null_value() -> Value {
-    Value::Null
 }
 
 // ---------------------------------------------------------------------------
 // URL parsing
 // ---------------------------------------------------------------------------
-
-fn host_of(url: &str) -> &str {
-    url.split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("")
-}
 
 fn parse_username(url: &str) -> Option<String> {
     let path = url.split("://").nth(1)?.split_once('/').map(|(_, p)| p)?;
@@ -263,29 +252,6 @@ fn parse_username(url: &str) -> Option<String> {
 // OG-fallback helpers (kept self-contained — same shape as the previous
 // version we shipped, retained as the safety net)
 // ---------------------------------------------------------------------------
-
-fn parse_og_tags(html: &str) -> std::collections::HashMap<String, String> {
-    use regex::Regex;
-    use std::sync::OnceLock;
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r#"(?i)<meta[^>]+property="og:([a-z_]+)"[^>]+content="([^"]+)""#)
-            .expect("regex literal is valid")
-    });
-    let mut out = std::collections::HashMap::new();
-    for c in re.captures_iter(html) {
-        let k = c
-            .get(1)
-            .map(|m| m.as_str().to_lowercase())
-            .unwrap_or_default();
-        let v = c
-            .get(2)
-            .map(|m| html_decode(m.as_str()))
-            .unwrap_or_default();
-        out.entry(k).or_insert(v);
-    }
-    out
-}
 
 fn parse_full_name(og_title: &str) -> Option<String> {
     if og_title.is_empty() {
@@ -305,12 +271,9 @@ fn parse_counts_from_og_description(desc: Option<&str>) -> (Option<i64>, Option<
         return (None, None, None);
     };
     let decoded = html_decode(text);
-    use regex::Regex;
-    use std::sync::OnceLock;
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"(?i)([\d.,]+[KMB]?)\s*Followers,\s*([\d.,]+[KMB]?)\s*Following,\s*([\d.,]+[KMB]?)\s*Posts").expect("regex literal is valid")
-    });
+    let re = cached_regex!(
+        r"(?i)([\d.,]+[KMB]?)\s*Followers,\s*([\d.,]+[KMB]?)\s*Following,\s*([\d.,]+[KMB]?)\s*Posts"
+    );
     if let Some(c) = re.captures(&decoded) {
         return (
             c.get(1).and_then(|m| parse_compact_number(m.as_str())),
@@ -331,17 +294,6 @@ fn parse_compact_number(s: &str) -> Option<i64> {
     };
     let cleaned: String = num_str.chars().filter(|c| *c != ',').collect();
     cleaned.parse::<f64>().ok().map(|f| (f * mul as f64) as i64)
-}
-
-fn html_decode(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#064;", "@")
-        .replace("&#x2022;", "•")
-        .replace("&hellip;", "…")
 }
 
 // ---------------------------------------------------------------------------

@@ -1,5 +1,6 @@
 //! Markdown with numbered link citations.
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use url::Url;
 
@@ -29,7 +30,7 @@ pub fn to_citations_after(markdown: &str, page_url: Option<&str>, after: usize) 
     let (lines, open_fence) = split_code(markdown);
     let base = lines
         .iter()
-        .filter(|(_, prose)| *prose)
+        .filter(|(_, kind)| matches!(kind, LineKind::Prose))
         .map(|(line, _)| highest_footnote(line))
         .max()
         .unwrap_or(0)
@@ -44,8 +45,8 @@ pub fn to_citations_after(markdown: &str, page_url: Option<&str>, after: usize) 
         numbers: HashMap::new(),
     };
     let mut out = String::with_capacity(markdown.len());
-    for (line, prose) in lines {
-        if prose {
+    for (line, kind) in lines {
+        if matches!(kind, LineKind::Prose) {
             out.push_str(&refs.rewrite(line, false));
         } else {
             out.push_str(line);
@@ -57,18 +58,32 @@ pub fn to_citations_after(markdown: &str, page_url: Option<&str>, after: usize) 
     out.truncate(out.trim_end().len());
     if let Some((c, n)) = open_fence {
         out.push('\n');
-        out.push_str(&(c as char).to_string().repeat(n));
+        for _ in 0..n {
+            out.push(c as char);
+        }
     }
     out.push_str("\n\n## Links\n");
     for (i, url) in refs.urls.iter().enumerate() {
-        out.push_str(&format!("\n[^{}]: {url}", base + i + 1));
+        let _ = write!(out, "\n[^{}]: {url}", base + i + 1);
     }
     (out, base + refs.urls.len())
 }
 
 type Fence = (u8, usize);
 
-fn split_code(markdown: &str) -> (Vec<(&str, bool)>, Option<Fence>) {
+/// Identifies prose, fence delimiters, and code content.
+#[derive(Clone, Copy)]
+pub(crate) enum LineKind {
+    /// Contains text outside a code fence.
+    Prose,
+    /// Opens or closes a code fence.
+    Fence,
+    /// Contains literal text inside a code fence.
+    Code,
+}
+
+/// Classifies Markdown lines and returns any fence left open at the end.
+pub(crate) fn split_code(markdown: &str) -> (Vec<(&str, LineKind)>, Option<Fence>) {
     let mut lines = Vec::new();
     let mut fence: Option<Fence> = None;
     let (mut item, mut blank_before) = (None, false);
@@ -86,21 +101,21 @@ fn split_code(markdown: &str) -> (Vec<(&str, bool)>, Option<Fence>) {
                 blank_before = false;
             }
         }
-        let prose = match (fence, fence_of(line, item.unwrap_or(0) + 3)) {
+        let kind = match (fence, fence_of(line, item.unwrap_or(0) + 3)) {
             (Some((c, n)), Some((fc, fnn, info)))
                 if fc == c && fnn >= n && info.trim().is_empty() =>
             {
                 fence = None;
-                false
+                LineKind::Fence
             }
-            (Some(_), _) => false,
+            (Some(_), _) => LineKind::Code,
             (None, Some((c, n, info))) if c == b'~' || !info.contains('`') => {
                 fence = Some((c, n));
-                false
+                LineKind::Fence
             }
-            (None, _) => true,
+            (None, _) => LineKind::Prose,
         };
-        lines.push((line, prose));
+        lines.push((line, kind));
     }
     (lines, fence)
 }
@@ -273,7 +288,8 @@ impl After {
 
 const NONE: usize = usize::MAX;
 
-fn code_spans(b: &[u8]) -> Vec<usize> {
+/// Returns the byte bounds of matched inline code spans, including delimiters.
+pub(crate) fn code_span_ranges(b: &[u8]) -> Vec<(usize, usize)> {
     let mut runs = Vec::new();
     let mut i = 0;
     while i < b.len() {
@@ -291,16 +307,24 @@ fn code_spans(b: &[u8]) -> Vec<usize> {
         }
         seen.insert(runs[r].1, r);
     }
-    let mut end = vec![NONE; b.len()];
+    let mut spans = Vec::new();
     let mut r = 0;
     while r < runs.len() {
         match next[r] {
             NONE => r += 1,
             n => {
-                end[runs[r].0] = runs[n].0 + runs[n].1;
+                spans.push((runs[r].0, runs[n].0 + runs[n].1));
                 r = n + 1;
             }
         }
+    }
+    spans
+}
+
+fn code_spans(b: &[u8]) -> Vec<usize> {
+    let mut end = vec![NONE; b.len()];
+    for (start, close) in code_span_ranges(b) {
+        end[start] = close;
     }
     end
 }

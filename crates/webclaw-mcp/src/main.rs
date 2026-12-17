@@ -1,7 +1,14 @@
-/// webclaw-mcp: MCP (Model Context Protocol) server for webclaw.
-/// Exposes web extraction tools to AI agents over stdio, or over streamable
-/// HTTP with `--http`.
+//! webclaw-mcp: MCP (Model Context Protocol) server for webclaw.
+//! Exposes web extraction tools to AI agents over stdio, or over streamable
+//! HTTP with `--http`.
+#![cfg_attr(
+    not(test),
+    deny(clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
+
 mod handshake_guard;
+#[cfg(not(feature = "browser"))]
+mod hosted;
 mod server;
 mod tools;
 
@@ -32,9 +39,25 @@ Over HTTP every request needs `Authorization: Bearer <token>` with the token in
 WEBCLAW_MCP_TOKEN, because anyone who reaches the server can make this machine
 fetch any URL. --no-auth turns that off.";
 
+fn load_env_file() {
+    let explicit = std::env::var_os("WEBCLAW_ENV_FILE").map(std::path::PathBuf::from);
+    let Some(path) = explicit
+        .clone()
+        .or_else(|| dirs::home_dir().map(|home| home.join(".webclaw").join(".env")))
+    else {
+        return;
+    };
+    match dotenvy::from_path(&path) {
+        Err(e) if explicit.is_some() || !e.not_found() => {
+            eprintln!("warning: could not load {}: {e}", path.display());
+        }
+        _ => {}
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    dotenvy::dotenv().ok();
+    load_env_file();
 
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -68,8 +91,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     #[cfg(all(unix, feature = "browser"))]
-    webclaw_fetch::render::close_profiles_on_terminate();
-    let mcp = WebclawMcp::new().await;
+    tokio::spawn(async {
+        if webclaw_fetch::render::wait_for_terminate_and_close_profiles().await {
+            std::process::exit(143);
+        }
+    });
+    let mcp = match WebclawMcp::new().await {
+        Ok(mcp) => mcp,
+        Err(message) => fail(&message),
+    };
     let close_browser = mcp.close_browser();
     match http {
         Some(addr) => serve_http(mcp, addr, token).await?,
@@ -230,7 +260,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = http_app(
-            WebclawMcp::new().await,
+            WebclawMcp::new().await.expect("mcp init"),
             loopback,
             token.map(str::to_string),
             StreamableHttpServerConfig::default(),

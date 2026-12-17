@@ -1,9 +1,10 @@
 //! POST /v1/crawl — synchronous BFS crawl.
 //!
 //! NOTE: this server is stateless — there is no job queue. Crawls run
-//! inline and return when complete. `max_pages` is the caller's choice;
-//! to avoid OOM on naive callers. For large crawls + async jobs, use
-//! the hosted API at api.webclaw.io.
+//! inline and return when complete, so pages, depth and concurrency are
+//! clamped (`max_pages` ≤ 500, `0` meaning 500; depth ≤ 10; concurrency
+//! ≤ 20). For large crawls + async jobs, use the hosted API at
+//! api.webclaw.io.
 
 use axum::{Json, extract::State};
 use serde::Deserialize;
@@ -36,23 +37,14 @@ pub async fn crawl(
         return Err(ApiError::bad_request("`url` is required"));
     }
     let url = webclaw_fetch::url_security::validate_public_http_url(&req.url).await?;
-    // No hard ceiling: a page cap is the caller's budget decision, not the
-    // server's. `0` requests an uncapped crawl; omitting it keeps a modest
-    // default so an unspecified request cannot run forever.
-    let max_pages = match req.max_pages {
-        Some(0) => None,
-        Some(n) => Some(n),
-        None => Some(50),
-    };
-    let max_depth = req.max_depth.unwrap_or(3);
-    let concurrency = req.concurrency.unwrap_or(5).min(20);
+    let (max_pages, max_depth, concurrency) =
+        crawl_limits(req.max_pages, req.max_depth, req.concurrency);
 
     let config = CrawlConfig {
-        // This route returns the whole result inline, so it collects.
         stream_only: false,
         fetch: FetchConfig::default(),
         max_depth,
-        max_pages,
+        max_pages: Some(max_pages),
         concurrency,
         delay: Duration::from_millis(200),
         path_prefix: None,
@@ -97,4 +89,40 @@ pub async fn crawl(
         "elapsed_secs": result.elapsed_secs,
         "pages": pages,
     })))
+}
+
+const MAX_PAGES: usize = 500;
+const MAX_DEPTH: usize = 10;
+const MAX_CONCURRENCY: usize = 20;
+
+fn crawl_limits(
+    max_pages: Option<usize>,
+    max_depth: Option<usize>,
+    concurrency: Option<usize>,
+) -> (usize, usize, usize) {
+    let pages = match max_pages {
+        None => 50,
+        Some(0) => MAX_PAGES,
+        Some(n) => n.min(MAX_PAGES),
+    };
+    (
+        pages,
+        max_depth.unwrap_or(3).min(MAX_DEPTH),
+        concurrency.unwrap_or(5).clamp(1, MAX_CONCURRENCY),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crawl_limits_clamp_every_knob() {
+        assert_eq!(crawl_limits(None, None, None), (50, 3, 5));
+        assert_eq!(crawl_limits(Some(0), Some(0), Some(0)), (500, 0, 1));
+        assert_eq!(
+            crawl_limits(Some(1_000_000), Some(1_000), Some(1_000)),
+            (500, 10, 20)
+        );
+    }
 }

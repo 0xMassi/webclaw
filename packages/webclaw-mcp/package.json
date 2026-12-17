@@ -1,6 +1,6 @@
 {
   "name": "@webclaw/mcp",
-  "version": "0.7.0",
+  "version": "0.7.11",
   "description": "Zero-install launcher for the webclaw MCP server: web extraction and anti-bot access for AI agents. Runs `npx @webclaw/mcp`.",
   "type": "module",
   "bin": {
@@ -9,6 +9,7 @@
   "mcpName": "io.github.0xMassi/webclaw",
   "files": [
     "webclaw-mcp.mjs",
+    "checksums.json",
     "README.md"
   ],
   "engines": {

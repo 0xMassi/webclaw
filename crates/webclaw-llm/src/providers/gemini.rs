@@ -3,8 +3,6 @@
 /// top-level `systemInstruction`, conversation turns live in `contents` (with the
 /// assistant role renamed to `model`), and generation knobs sit under
 /// `generationConfig`. API-key auth is sent as an `x-goog-api-key` header.
-use std::time::Duration;
-
 use async_trait::async_trait;
 use serde_json::json;
 
@@ -12,7 +10,7 @@ use crate::clean::strip_thinking_tags;
 use crate::error::LlmError;
 use crate::provider::{CompletionRequest, LlmProvider};
 
-use super::load_api_key;
+use super::{load_api_key, shared_http_client};
 
 const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 /// Default model. Gemini 2.5 Flash/Pro are "thinking" models: internal reasoning
@@ -50,11 +48,7 @@ impl GeminiProvider {
         let key = load_api_key(key_override, "GEMINI_API_KEY")?;
 
         Some(Self {
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(120))
-                .connect_timeout(Duration::from_secs(10))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+            client: shared_http_client(),
             key,
             base_url: base_url
                 .or_else(|| std::env::var("GEMINI_BASE_URL").ok())
@@ -135,10 +129,6 @@ impl LlmProvider for GeminiProvider {
             &request.model
         };
 
-        // The model goes in the URL path (Gemini's API requires it there, unlike
-        // OpenAI/Anthropic which take it in the body), so reject anything that
-        // isn't a plain model identifier to prevent path/query injection from a
-        // caller-supplied `request.model`.
         if !is_safe_model_name(model) {
             return Err(LlmError::ProviderError(format!(
                 "invalid gemini model name: {model:?}"
@@ -147,8 +137,6 @@ impl LlmProvider for GeminiProvider {
 
         let body = self.request_body(request);
 
-        // API-key auth goes in the header, never the URL, so the key can't leak
-        // into request logs, proxies, or referrer headers.
         let url = format!("{}/models/{model}:generateContent", self.base_url);
         let resp = self
             .client
@@ -161,18 +149,14 @@ impl LlmProvider for GeminiProvider {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            let safe_text = text.chars().take(500).collect::<String>();
+            let safe_text = super::error_snippet(resp).await;
             return Err(LlmError::ProviderError(format!(
                 "gemini returned {status}: {safe_text}"
             )));
         }
 
-        // Cap response body size to defend against adversarial payloads.
         let json = super::response_json_capped(resp).await?;
 
-        // Gemini response: {"candidates":[{"content":{"parts":[{"text":"..."}]}}]}.
-        // A candidate may carry multiple text parts; concatenate them in order.
         let text = json["candidates"][0]["content"]["parts"]
             .as_array()
             .map(|parts| {
@@ -184,11 +168,6 @@ impl LlmProvider for GeminiProvider {
             .unwrap_or_default();
 
         if text.is_empty() {
-            // No usable text. Surface Gemini's finishReason (or a prompt-level
-            // block reason) so MAX_TOKENS — e.g. a "thinking" model that spent
-            // its whole maxOutputTokens budget on reasoning — and SAFETY blocks
-            // are visible in logs/telemetry instead of masquerading as a parse
-            // failure. The chain falls through to the next provider on any Err.
             let reason = json["candidates"][0]["finishReason"]
                 .as_str()
                 .or_else(|| json["promptFeedback"]["blockReason"].as_str())
@@ -348,18 +327,15 @@ mod tests {
     #[test]
     #[ignore = "mutates process env; run with --test-threads=1"]
     fn env_var_key_fallback() {
-        // SAFETY: #[ignore]d and run only with --test-threads=1, so no other thread reads the env.
         unsafe { std::env::set_var("GEMINI_API_KEY", "gemini-env-key") };
         let p = GeminiProvider::new(None, None, None).expect("should construct from env");
         assert_eq!(p.key, "gemini-env-key");
-        // SAFETY: #[ignore]d and run only with --test-threads=1, so no other thread reads the env.
         unsafe { std::env::remove_var("GEMINI_API_KEY") };
     }
 
     #[test]
     #[ignore = "mutates process env; run with --test-threads=1"]
     fn no_key_returns_none() {
-        // SAFETY: #[ignore]d and run only with --test-threads=1, so no other thread reads the env.
         unsafe { std::env::remove_var("GEMINI_API_KEY") };
         assert!(GeminiProvider::new(None, None, None).is_none());
     }

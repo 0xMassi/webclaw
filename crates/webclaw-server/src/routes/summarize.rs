@@ -25,12 +25,9 @@ pub async fn summarize_route(
     let url = webclaw_fetch::url_security::validate_public_http_url(&req.url).await?;
 
     let extraction = state.fetch().fetch_and_extract(url.as_str()).await?;
-    let content = if extraction.content.markdown.trim().is_empty() {
-        extraction.content.plain_text.clone()
-    } else {
-        extraction.content.markdown.clone()
-    };
-    if content.trim().is_empty() {
+    if extraction.content.markdown.trim().is_empty()
+        && extraction.content.plain_text.trim().is_empty()
+    {
         return Err(ApiError::Extract(
             "no extractable content on page".to_string(),
         ));
@@ -44,7 +41,11 @@ pub async fn summarize_route(
         ));
     }
 
-    let content = webclaw_core::to_llm_text(&extraction, Some(url.as_str()));
+    let url_str = url.to_string();
+    let content =
+        tokio::task::spawn_blocking(move || webclaw_core::to_llm_text(&extraction, Some(&url_str)))
+            .await
+            .map_err(|e| ApiError::Extract(format!("llm formatting worker failed: {e}")))?;
     let summary = summarize(&content, req.max_sentences, &chain, req.model.as_deref()).await?;
 
     Ok(Json(json!({

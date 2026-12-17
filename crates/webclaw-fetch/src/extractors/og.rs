@@ -13,18 +13,13 @@
 //! raw value, so decoding is opt-in per call site to preserve output.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
 
 use regex::Regex;
 
 /// Matches `<meta property="og:<name>" content="<value>">`, case-insensitive.
 /// Capture 1 is the property suffix (after `og:`), capture 2 is the content.
 fn og_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"(?i)<meta[^>]+property="og:([a-z_]+)"[^>]+content="([^"]+)""#)
-            .expect("regex literal is valid")
-    })
+    cached_regex!(r#"(?i)<meta[^>]+property="og:([a-z_]+)"[^>]+content="([^"]+)""#)
 }
 
 /// Return the raw content of the first `og:<prop>` meta tag, if present.
@@ -49,7 +44,7 @@ pub(crate) fn parse_og(html: &str) -> OgMeta {
     let mut map: HashMap<String, String> = HashMap::new();
     for c in og_regex().captures_iter(html) {
         if let (Some(name), Some(content)) = (c.get(1), c.get(2)) {
-            map.entry(name.as_str().to_string())
+            map.entry(name.as_str().to_ascii_lowercase())
                 .or_insert_with(|| content.as_str().to_string());
         }
     }
@@ -73,8 +68,63 @@ impl OgMeta {
 
 /// Decode the small set of HTML entities that show up in `og:*` content.
 pub(crate) fn html_unescape(s: &str) -> String {
-    s.replace("&quot;", "\"")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        let decoded = rest[1..]
+            .bytes()
+            .take(11)
+            .position(|b| b == b';')
+            .and_then(|end| decode_entity(&rest[1..=end]).map(|c| (c, end + 2)));
+        match decoded {
+            Some((c, len)) => {
+                out.push(c);
+                rest = &rest[len..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_entity(name: &str) -> Option<char> {
+    match name {
+        "quot" => Some('"'),
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "apos" => Some('\''),
+        "nbsp" => Some('\u{a0}'),
+        "hellip" => Some('…'),
+        _ => {
+            let num = name.strip_prefix('#')?;
+            let code = match num.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => num.parse().ok()?,
+            };
+            char::from_u32(code)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::html_unescape;
+
+    #[test]
+    fn html_unescape_leaves_text_that_is_not_an_entity() {
+        assert_eq!(
+            html_unescape("AT&T &#xZZ; &unknown; 5 & 6"),
+            "AT&T &#xZZ; &unknown; 5 & 6"
+        );
+        assert_eq!(html_unescape("&amp;quot; &#39;x&#39;"), "&quot; 'x'");
+        let many = format!("{}&#65;", "&".repeat(50_000));
+        assert_eq!(html_unescape(&many), format!("{}A", "&".repeat(50_000)));
+    }
 }

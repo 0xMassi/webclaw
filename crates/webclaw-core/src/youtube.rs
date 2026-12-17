@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::sync::LazyLock as Lazy;
 
 /// YouTube video metadata extraction from `ytInitialPlayerResponse` embedded JSON.
@@ -11,10 +12,8 @@ use tracing::debug;
 
 /// Regex to find the ytInitialPlayerResponse assignment in a <script> block.
 /// YouTube uses: `var ytInitialPlayerResponse = {...};`
-static YT_PLAYER_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"var\s+ytInitialPlayerResponse\s*=\s*(\{.+?\})\s*;")
-        .expect("regex literal is valid")
-});
+static YT_PLAYER_RE: Lazy<Regex> =
+    static_regex!(r"var\s+ytInitialPlayerResponse\s*=\s*(\{.+?\})\s*;");
 
 /// Check if a URL is a YouTube video page.
 pub fn is_youtube_url(url: &str) -> bool {
@@ -181,8 +180,9 @@ pub fn extract_caption_tracks(html: &str) -> Vec<CaptionTrack> {
 /// Parse YouTube timed text XML into plain transcript text.
 /// The XML format is: `<transcript><text start="0" dur="1.5">Hello</text>...</transcript>`
 pub fn parse_timed_text(xml: &str) -> String {
-    static TEXT_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"<text[^>]*>([^<]*)</text>").expect("regex literal is valid"));
+    // Simple regex-based parsing to avoid adding an XML crate dependency.
+    // Extract text content between <text ...>...</text> tags.
+    static TEXT_RE: Lazy<Regex> = static_regex!(r"<text[^>]*>([^<]*)</text>");
 
     let mut lines: Vec<String> = Vec::new();
     for cap in TEXT_RE.captures_iter(xml) {
@@ -190,6 +190,7 @@ pub fn parse_timed_text(xml: &str) -> String {
         if text.is_empty() {
             continue;
         }
+        // Decode XML entities
         let decoded = text
             .replace("&amp;", "&")
             .replace("&lt;", "<")
@@ -208,10 +209,11 @@ pub fn parse_timed_text(xml: &str) -> String {
 fn format_markdown(meta: &VideoMeta) -> String {
     let mut md = format!("# {}\n\n", meta.title);
 
-    md.push_str(&format!(
+    let _ = write!(
+        md,
         "**Channel:** {} | **Views:** {} | **Published:** {} | **Duration:** {}\n\n",
         meta.author, meta.view_count, meta.upload_date, meta.duration
-    ));
+    );
 
     if !meta.description.is_empty() {
         md.push_str("## Description\n\n");

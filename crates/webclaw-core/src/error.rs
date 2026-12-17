@@ -12,4 +12,7 @@ pub enum ExtractError {
 
     #[error("no content found")]
     NoContent,
+
+    #[error("extraction cancelled")]
+    Cancelled,
 }

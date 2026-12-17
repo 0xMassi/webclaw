@@ -10,8 +10,7 @@ use regex::Regex;
 // ---------------------------------------------------------------------------
 
 /// Matches `[text](url)`. Images are already stripped, so no `!` prefix concern.
-static LINK_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\[([^\]]*)\]\(([^)]+)\)").expect("regex literal is valid"));
+static LINK_RE: Lazy<Regex> = static_regex!(r"\[([^\]]*)\]\(([^)]+)\)");
 
 /// Extract all links from markdown, replacing inline `[text](url)` with just `text`.
 /// Returns the cleaned text and a deduplicated list of (label, href) pairs.
@@ -98,15 +97,11 @@ fn is_noise_link(text: &str, href: &str) -> bool {
 // Link label cleaning
 // ---------------------------------------------------------------------------
 
-static MD_MARKERS_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"#{1,6}\s+|\*{1,2}|_{1,2}|`").expect("regex literal is valid"));
+static MD_MARKERS_RE: Lazy<Regex> = static_regex!(r"#{1,6}\s+|\*{1,2}|_{1,2}|`");
 
-static A11Y_LABEL_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(
-        r"(?i)(?:\s*,?\s*(?:opens (?:in )?(?:a )?new (?:tab|window)|opens external (?:link|website))\b\.?|\s*,\s*external link\b\.?|\s+external link\b\.?$)",
-    )
-    .expect("regex literal is valid")
-});
+static A11Y_LABEL_RE: Lazy<Regex> = static_regex!(
+    r"(?i)(?:\s*,?\s*(?:opens (?:in )?(?:a )?new (?:tab|window)|opens external (?:link|website))\b\.?|\s*,\s*external link\b\.?|\s+external link\b\.?$)"
+);
 
 /// Clean a link label: strip markdown, dedup repeated phrases, truncate.
 pub(crate) fn clean_link_label(raw: &str) -> String {

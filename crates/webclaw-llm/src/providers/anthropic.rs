@@ -1,8 +1,6 @@
 /// Anthropic provider — Claude models via api.anthropic.com.
 /// Anthropic's API differs from OpenAI: system message is a top-level param,
 /// not part of the messages array.
-use std::time::Duration;
-
 use async_trait::async_trait;
 use serde_json::json;
 
@@ -10,7 +8,7 @@ use crate::clean::strip_thinking_tags;
 use crate::error::LlmError;
 use crate::provider::{CompletionRequest, LlmProvider};
 
-use super::load_api_key;
+use super::{load_api_key, shared_http_client};
 
 const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -37,11 +35,7 @@ impl AnthropicProvider {
         let key = load_api_key(key_override, "ANTHROPIC_API_KEY")?;
 
         Some(Self {
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(120))
-                .connect_timeout(Duration::from_secs(10))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+            client: shared_http_client(),
             key,
             base_url: base_url
                 .or_else(|| std::env::var("ANTHROPIC_BASE_URL").ok())
@@ -65,23 +59,13 @@ impl AnthropicProvider {
             format!("{}/messages", self.base_url)
         }
     }
-}
 
-#[async_trait]
-impl LlmProvider for AnthropicProvider {
-    async fn complete(&self, request: &CompletionRequest) -> Result<String, LlmError> {
-        let model = if request.model.is_empty() {
-            &self.default_model
-        } else {
-            &request.model
-        };
-
-        // Anthropic separates system from messages. Extract the system message if present.
-        let system_content: Option<String> = request
+    fn request_body(&self, request: &CompletionRequest, model: &str) -> serde_json::Value {
+        let system_content: Option<&str> = request
             .messages
             .iter()
             .find(|m| m.role == "system")
-            .map(|m| m.content.clone());
+            .map(|m| m.content.as_str());
 
         let messages: Vec<serde_json::Value> = request
             .messages
@@ -96,12 +80,24 @@ impl LlmProvider for AnthropicProvider {
             "max_tokens": request.max_tokens.unwrap_or(4096),
         });
 
-        if let Some(system) = &system_content {
+        if let Some(system) = system_content {
             body["system"] = json!(system);
         }
-        if let Some(temp) = request.temperature {
-            body["temperature"] = json!(temp);
-        }
+
+        body
+    }
+}
+
+#[async_trait]
+impl LlmProvider for AnthropicProvider {
+    async fn complete(&self, request: &CompletionRequest) -> Result<String, LlmError> {
+        let model = if request.model.is_empty() {
+            &self.default_model
+        } else {
+            &request.model
+        };
+
+        let body = self.request_body(request, model);
 
         let resp = self
             .client
@@ -115,26 +111,17 @@ impl LlmProvider for AnthropicProvider {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            let safe_text = text.chars().take(500).collect::<String>();
+            let safe_text = super::error_snippet(resp).await;
             return Err(LlmError::ProviderError(format!(
                 "anthropic returned {status}: {safe_text}"
             )));
         }
 
-        // Read body with a size cap so a malicious or misbehaving
-        // endpoint can't allocate unbounded memory via resp.json().
         let json = super::response_json_capped(resp).await?;
+        let raw = response_text(&json)
+            .ok_or_else(|| LlmError::InvalidJson("no text block in anthropic response".into()))?;
 
-        // Anthropic response: {"content": [{"type": "text", "text": "..."}]}
-        let raw = json["content"][0]["text"]
-            .as_str()
-            .map(String::from)
-            .ok_or_else(|| {
-                LlmError::InvalidJson("missing content[0].text in anthropic response".into())
-            })?;
-
-        Ok(strip_thinking_tags(&raw))
+        Ok(strip_thinking_tags(raw))
     }
 
     async fn is_available(&self) -> bool {
@@ -146,9 +133,32 @@ impl LlmProvider for AnthropicProvider {
     }
 }
 
+fn response_text(json: &serde_json::Value) -> Option<&str> {
+    json["content"]
+        .as_array()?
+        .iter()
+        .find(|block| block["type"] == "text")?["text"]
+        .as_str()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_text_skips_leading_thinking_block() {
+        let json = json!({"content": [
+            {"type": "thinking", "thinking": "", "signature": "sig"},
+            {"type": "text", "text": "answer"}
+        ]});
+        assert_eq!(response_text(&json), Some("answer"));
+    }
+
+    #[test]
+    fn response_text_is_none_without_a_text_block() {
+        let json = json!({"content": [{"type": "thinking", "thinking": ""}]});
+        assert_eq!(response_text(&json), None);
+    }
 
     #[test]
     fn empty_key_returns_none() {
@@ -212,24 +222,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn request_body_forwards_temperature_and_system() {
+        let provider = AnthropicProvider::new(Some("sk-ant-test".into()), None).unwrap();
+        let req = CompletionRequest {
+            model: String::new(),
+            messages: vec![
+                crate::provider::Message {
+                    role: "system".into(),
+                    content: "Be brief.".into(),
+                },
+                crate::provider::Message {
+                    role: "user".into(),
+                    content: "Hello".into(),
+                },
+            ],
+            temperature: Some(0.0),
+            max_tokens: Some(128),
+            json_mode: false,
+        };
+        let body = provider.request_body(&req, provider.default_model());
+        assert_eq!(body["system"], "Be brief.");
+        assert!(body.get("temperature").is_none());
+        assert_eq!(body["max_tokens"], 128);
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+    }
+
     // Env var fallback tests mutate process-global state and race with parallel tests.
     // The code path is trivial (load_api_key -> env::var().ok()). Run in isolation if needed:
     //   cargo test -p webclaw-llm env_var -- --ignored --test-threads=1
     #[test]
     #[ignore = "mutates process env; run with --test-threads=1"]
     fn env_var_key_fallback() {
-        // SAFETY: #[ignore]d and run only with --test-threads=1, so no other thread reads the env.
         unsafe { std::env::set_var("ANTHROPIC_API_KEY", "sk-ant-env") };
         let provider = AnthropicProvider::new(None, None).expect("should construct from env");
         assert_eq!(provider.key, "sk-ant-env");
-        // SAFETY: #[ignore]d and run only with --test-threads=1, so no other thread reads the env.
         unsafe { std::env::remove_var("ANTHROPIC_API_KEY") };
     }
 
     #[test]
     #[ignore = "mutates process env; run with --test-threads=1"]
     fn no_key_returns_none() {
-        // SAFETY: #[ignore]d and run only with --test-threads=1, so no other thread reads the env.
         unsafe { std::env::remove_var("ANTHROPIC_API_KEY") };
         assert!(AnthropicProvider::new(None, None).is_none());
     }

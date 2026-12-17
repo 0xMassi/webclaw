@@ -21,6 +21,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
+use super::common::host_of;
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -187,15 +188,6 @@ fn build_json_url(url: &str) -> String {
         Some(q) => format!("{with_json}?{q}"),
         None => with_json,
     }
-}
-
-fn host_of(url: &str) -> &str {
-    url.split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("")
 }
 
 // ---------------------------------------------------------------------------

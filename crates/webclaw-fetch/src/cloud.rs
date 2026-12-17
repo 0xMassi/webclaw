@@ -62,6 +62,7 @@
 //! signup when a site is blocked; nothing fails silently. Cloud users
 //! get the escalation for free.
 
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use http::HeaderMap;
@@ -172,6 +173,12 @@ impl From<CloudError> for String {
     }
 }
 
+impl From<CloudError> for crate::FetchError {
+    fn from(err: CloudError) -> Self {
+        Self::Build(err.to_string())
+    }
+}
+
 fn truncate(text: &str, max: usize) -> &str {
     match text.char_indices().nth(max) {
         Some((byte_pos, _)) => &text[..byte_pos],
@@ -230,7 +237,7 @@ impl CloudClient {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
             .build()
-            .expect("reqwest client builder failed with default settings");
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             api_key: api_key.into(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
@@ -330,10 +337,11 @@ fn synthesize_html(resp: &Value) -> String {
             if let Some(val) = meta.get(src_key).and_then(|v| v.as_str())
                 && !val.is_empty()
             {
-                out.push_str(&format!(
-                    "<meta property=\"og:{og_key}\" content=\"{}\">\n",
+                let _ = writeln!(
+                    out,
+                    "<meta property=\"og:{og_key}\" content=\"{}\">",
                     html_escape_attr(val)
-                ));
+                );
             }
         }
     }
@@ -379,15 +387,38 @@ fn html_escape_text(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+const MAX_CLOUD_BODY_BYTES: usize = 50 * 1024 * 1024;
+
+async fn read_reqwest_body_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CloudError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(CloudError::ParseFailed(format!(
+            "cloud response body {len} bytes exceeds cap {max_bytes}"
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(CloudError::ParseFailed(format!(
+                "cloud response body exceeds cap {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 async fn parse_cloud_response(resp: reqwest::Response) -> Result<Value, CloudError> {
     let status = resp.status();
+    let bytes = read_reqwest_body_capped(resp, MAX_CLOUD_BODY_BYTES).await?;
     if status.is_success() {
-        return resp
-            .json()
-            .await
-            .map_err(|e| CloudError::ParseFailed(e.to_string()));
+        return serde_json::from_slice(&bytes).map_err(|e| CloudError::ParseFailed(e.to_string()));
     }
-    let body = resp.text().await.unwrap_or_default();
+    let body = String::from_utf8_lossy(&bytes).into_owned();
     Err(CloudError::from_status_and_body(status.as_u16(), body))
 }
 
@@ -410,16 +441,22 @@ pub fn focus_cloud_response(resp: &mut Value, query: &str) {
     if let Some(content) = resp.get_mut("content") {
         focus_fields(content, query);
     }
+    if let Some(content) = resp.pointer_mut("/extraction/content") {
+        focus_fields(content, query);
+    }
 }
 
 /// Rewrite the markdown of a hosted API response with numbered link
 /// citations, as [`webclaw_core::to_citations`] does for a local page.
 pub fn cite_cloud_response(resp: &mut Value, page_url: Option<&str>) {
-    if let Some(Value::String(text)) = resp.get_mut("markdown") {
-        *text = webclaw_core::to_citations(text, page_url);
-    }
-    if let Some(Value::String(text)) = resp.get_mut("content").and_then(|c| c.get_mut("markdown")) {
-        *text = webclaw_core::to_citations(text, page_url);
+    for path in [
+        "/markdown",
+        "/content/markdown",
+        "/extraction/content/markdown",
+    ] {
+        if let Some(Value::String(text)) = resp.pointer_mut(path) {
+            *text = webclaw_core::to_citations(text, page_url);
+        }
     }
 }
 
@@ -432,45 +469,48 @@ pub fn is_bot_protected(html: &str, headers: &HeaderMap) -> bool {
 }
 
 fn blocked(html: &str, headers: &HeaderMap, widgets_block: bool) -> bool {
-    let html_lower = html.to_lowercase();
-    if is_cloudflare_challenge(&html_lower, headers) || headers.get("cf-mitigated").is_some() {
+    if is_cloudflare_challenge(html, headers) || headers.get("cf-mitigated").is_some() {
         return true;
     }
-    if (html_lower.contains("just a moment") || html_lower.contains("checking your browser"))
-        && html_lower.contains("cf-spinner")
+    if contains_ignore_case(html, "cf-spinner")
+        && (contains_ignore_case(html, "just a moment")
+            || contains_ignore_case(html, "checking your browser"))
     {
         return true;
     }
     if widgets_block
-        && (html_lower.contains("cf-turnstile")
-            || html_lower.contains("challenges.cloudflare.com/turnstile"))
         && html.len() < 100_000
+        && (contains_ignore_case(html, "cf-turnstile")
+            || contains_ignore_case(html, "challenges.cloudflare.com/turnstile"))
     {
         return true;
     }
-    if html_lower.contains("geo.captcha-delivery.com")
-        || html_lower.contains("captcha-delivery.com/captcha")
+    if contains_ignore_case(html, "geo.captcha-delivery.com")
+        || contains_ignore_case(html, "captcha-delivery.com/captcha")
     {
         return true;
     }
-    if html_lower.contains("awswaf-captcha") || html_lower.contains("aws-waf-client-browser") {
-        return true;
-    }
-    if html_lower.contains("interstitial-spinner")
-        && html_lower.contains("verifying your connection")
-        && html.len() < 10_000
+    if contains_ignore_case(html, "awswaf-captcha")
+        || contains_ignore_case(html, "aws-waf-client-browser")
     {
         return true;
     }
-    if html_lower.contains("hcaptcha.com")
-        && html_lower.contains("h-captcha")
-        && html.len() < 50_000
+    if html.len() < 10_000
+        && contains_ignore_case(html, "interstitial-spinner")
+        && contains_ignore_case(html, "verifying your connection")
+    {
+        return true;
+    }
+    if html.len() < 50_000
+        && contains_ignore_case(html, "hcaptcha.com")
+        && contains_ignore_case(html, "h-captcha")
     {
         return true;
     }
     let has_cf_headers = headers.get("cf-ray").is_some() || headers.get("cf-mitigated").is_some();
     has_cf_headers
-        && (html_lower.contains("just a moment") || html_lower.contains("checking your browser"))
+        && (contains_ignore_case(html, "just a moment")
+            || contains_ignore_case(html, "checking your browser"))
 }
 
 /// Whether a response is a Cloudflare challenge page: its body carries the
@@ -553,6 +593,9 @@ fn noscript_asks_for_js(html: &str) -> bool {
 /// cloud API response when we escalated.
 pub enum SmartFetchResult {
     Local(Box<webclaw_core::ExtractionResult>),
+    /// A local extraction of a page that looks like it needs JavaScript to
+    /// show its content, returned when no cloud client was given to render it.
+    Unrendered(Box<webclaw_core::ExtractionResult>),
     Cloud(Value),
 }
 
@@ -633,7 +676,16 @@ pub async fn smart_fetch(
         exclude_selectors: exclude_selectors.to_vec(),
         only_main_content,
         include_raw_html: false,
+        cancel: None,
     };
+    if fetch_result.document_bytes.is_some() {
+        let extraction =
+            tokio::task::spawn_blocking(move || fetch_result.extract_with_options(&options))
+                .await
+                .map_err(|e| format!("Extraction failed: {e}"))?
+                .map_err(|e| format!("Extraction failed: {e}"))?;
+        return Ok(SmartFetchResult::Local(Box::new(extraction)));
+    }
     let mut extraction =
         webclaw_core::extract_with_options(&fetch_result.html, Some(&fetch_result.url), &options)
             .map_err(|e| format!("Extraction failed: {e}"))?;
@@ -645,26 +697,47 @@ pub async fn smart_fetch(
         webclaw_core::extract(&fetch_result.html, Some(&fetch_result.url))
             .map_or(0, |e| e.metadata.word_count)
     };
+    let mut rendered_source = None;
     if !rendered_already
         && let Some(rendered) = client.render_if_needed(&fetch_result, page_words).await
-        && let Ok(better) =
-            webclaw_core::extract_with_options(&rendered.html, Some(&rendered.url), &options)
-        && better.metadata.word_count > extraction.metadata.word_count
     {
-        extraction = better;
-        fetch_result = rendered;
+        match webclaw_core::extract_with_options(&rendered.html, Some(&rendered.url), &options) {
+            Ok(better) if better.metadata.word_count > extraction.metadata.word_count => {
+                extraction = better;
+                fetch_result = rendered;
+            }
+            _ if formats.contains(&"rawHtml")
+                && rendered.status < 400
+                && !blocked(&rendered.html, &rendered.headers, widgets_block) =>
+            {
+                rendered_source = Some(rendered.html)
+            }
+            _ => {}
+        }
     }
 
     let issue = webclaw_core::quality::content_issue(&extraction).filter(|issue| {
         *issue != webclaw_core::quality::ContentIssue::Empty
             || !webclaw_core::quality::allows_empty_content(&fetch_result.html, &options)
     });
-    let looks_unrendered =
-        whole_page && needs_js_rendering(extraction.metadata.word_count, &fetch_result.html);
-    if issue.is_none() && looks_unrendered && cloud.is_none() {
-        return Ok(SmartFetchResult::Local(Box::new(extraction)));
-    }
-    if issue.is_some() || looks_unrendered {
+    let words = if whole_page {
+        extraction.metadata.word_count
+    } else {
+        page_words
+    };
+    let looks_unrendered = needs_js_rendering(words, &fetch_result.html);
+    let empty_without_browser =
+        !cfg!(feature = "browser") && issue == Some(webclaw_core::quality::ContentIssue::Empty);
+    let page_source_only = cloud.is_none()
+        && matches!(formats, ["rawHtml"])
+        && matches!(
+            issue,
+            None | Some(webclaw_core::quality::ContentIssue::Empty)
+        );
+    let unrendered = (issue.is_none() || empty_without_browser || page_source_only)
+        && looks_unrendered
+        && cloud.is_none();
+    if !unrendered && !page_source_only && (issue.is_some() || (whole_page && looks_unrendered)) {
         info!(
             url,
             word_count = extraction.metadata.word_count,
@@ -681,8 +754,15 @@ pub async fn smart_fetch(
         )
         .await;
     }
-
-    Ok(SmartFetchResult::Local(Box::new(extraction)))
+    if formats.contains(&"rawHtml") {
+        extraction.content.raw_html =
+            Some(rendered_source.unwrap_or_else(|| std::mem::take(&mut fetch_result.html)));
+    }
+    Ok(if unrendered {
+        SmartFetchResult::Unrendered(Box::new(extraction))
+    } else {
+        SmartFetchResult::Local(Box::new(extraction))
+    })
 }
 
 async fn cloud_scrape_fallback(
@@ -995,9 +1075,13 @@ mod tests {
     #[test]
     fn cloud_responses_are_focused_too() {
         let page = "# Rust\n\n## Tooling\n\nCargo builds it.\n\n## History\n\nGraydon began it.";
-        let mut resp = json!({"markdown": page, "content": {"markdown": page}, "url": "https://x"});
+        let mut resp = json!({"markdown": page, "content": {"markdown": page}, "extraction": {"content": {"markdown": page}}, "url": "https://x"});
         focus_cloud_response(&mut resp, "tooling");
-        for text in [&resp["markdown"], &resp["content"]["markdown"]] {
+        for text in [
+            &resp["markdown"],
+            &resp["content"]["markdown"],
+            &resp["extraction"]["content"]["markdown"],
+        ] {
             let text = text.as_str().unwrap();
             assert!(
                 text.contains("Cargo") && !text.contains("Graydon"),
@@ -1010,9 +1094,13 @@ mod tests {
     #[test]
     fn cloud_responses_are_cited_too() {
         let page = "See [docs](https://d.com).";
-        let mut resp = json!({"markdown": page, "content": {"markdown": page}, "url": "https://x"});
+        let mut resp = json!({"markdown": page, "content": {"markdown": page}, "extraction": {"content": {"markdown": page}}, "url": "https://x"});
         cite_cloud_response(&mut resp, Some("https://x"));
-        for text in [&resp["markdown"], &resp["content"]["markdown"]] {
+        for text in [
+            &resp["markdown"],
+            &resp["content"]["markdown"],
+            &resp["extraction"]["content"]["markdown"],
+        ] {
             assert_eq!(
                 text.as_str().unwrap(),
                 "See docs[^1].\n\n## Links\n\n[^1]: https://d.com"
@@ -1038,6 +1126,73 @@ mod tests {
                 elapsed: std::time::Duration::ZERO,
             })
         }
+    }
+
+    fn tiny_pdf(text: &str) -> Vec<u8> {
+        let stream = format!("BT /F1 12 Tf 72 700 Td ({text}) Tj ET");
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend(format!("{} 0 obj\n{body}\nendobj\n", i + 1).bytes());
+        }
+        let xref = pdf.len();
+        pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+        for off in offsets {
+            pdf.extend(format!("{off:010} 00000 n \n").bytes());
+        }
+        pdf.extend(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .bytes(),
+        );
+        pdf
+    }
+
+    struct PdfDocument;
+
+    #[async_trait::async_trait]
+    impl crate::fetcher::Fetcher for PdfDocument {
+        async fn fetch(
+            &self,
+            url: &str,
+        ) -> Result<crate::client::FetchResult, crate::error::FetchError> {
+            Ok(crate::client::FetchResult {
+                html: String::new(),
+                document_bytes: Some(tiny_pdf("Quarterly report text").into()),
+                status: 200,
+                url: url.to_string(),
+                headers: http::HeaderMap::new(),
+                elapsed: std::time::Duration::ZERO,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn smart_fetch_extracts_pdf_documents() {
+        let result = smart_fetch(
+            &PdfDocument,
+            None,
+            "https://example.com/r.pdf",
+            &[],
+            &[],
+            false,
+            &["markdown"],
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, SmartFetchResult::Local(e) if e.content.markdown.contains("Quarterly report text"))
+        );
     }
 
     struct ScriptBuiltPage;
@@ -1079,6 +1234,142 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn smart_fetch_returns_the_whole_page_html_when_raw_html_is_asked_for() {
+        let html = "<html><head><meta property=\"product:price:amount\" content=\"19.90\"></head><body><article><h1>Lamp</h1><p>A desk lamp with a long arm and a warm light that suits reading at night.</p></article><script type=\"application/json\">{\"data\":[]}</script></body></html>";
+        let result = smart_fetch(
+            &StaticPage(html),
+            None,
+            "https://example.com/lamp",
+            &[],
+            &[],
+            false,
+            &["rawHtml"],
+        )
+        .await
+        .expect("local extraction should be returned");
+        let (SmartFetchResult::Local(e) | SmartFetchResult::Unrendered(e)) = result else {
+            panic!("expected a local extraction");
+        };
+        assert_eq!(e.content.raw_html.as_deref(), Some(html));
+        let plain = smart_fetch(
+            &StaticPage(html),
+            None,
+            "https://example.com/lamp",
+            &[],
+            &[],
+            false,
+            &["markdown"],
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(plain, SmartFetchResult::Local(e) | SmartFetchResult::Unrendered(e) if e.content.raw_html.is_none())
+        );
+    }
+
+    struct ScriptFilledMeta;
+
+    #[async_trait::async_trait]
+    impl crate::fetcher::Fetcher for ScriptFilledMeta {
+        async fn fetch(
+            &self,
+            url: &str,
+        ) -> Result<crate::client::FetchResult, crate::error::FetchError> {
+            StaticPage("<html><head></head><body><h1>Lamp</h1><div id=\"app\"></div><script src=\"/app.js\"></script></body></html>").fetch(url).await
+        }
+
+        async fn render_if_needed(
+            &self,
+            fetched: &crate::client::FetchResult,
+            _http_words: usize,
+        ) -> Option<crate::client::FetchResult> {
+            StaticPage("<html><head><meta property=\"product:price:amount\" content=\"19.90\"></head><body><h1>Lamp</h1><div id=\"app\"></div></body></html>").fetch(&fetched.url).await.ok()
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_html_keeps_the_rendered_source_when_rendering_adds_no_text() {
+        let result = smart_fetch(
+            &ScriptFilledMeta,
+            None,
+            "https://example.com/lamp",
+            &[],
+            &[],
+            false,
+            &["rawHtml"],
+        )
+        .await
+        .expect("the page source is returned");
+        let (SmartFetchResult::Local(e) | SmartFetchResult::Unrendered(e)) = result else {
+            panic!("expected the local page");
+        };
+        assert!(e.content.raw_html.unwrap().contains("19.90"));
+    }
+
+    struct RenderHitsChallenge;
+
+    #[async_trait::async_trait]
+    impl crate::fetcher::Fetcher for RenderHitsChallenge {
+        async fn fetch(
+            &self,
+            url: &str,
+        ) -> Result<crate::client::FetchResult, crate::error::FetchError> {
+            ScriptFilledMeta.fetch(url).await
+        }
+
+        async fn render_if_needed(
+            &self,
+            fetched: &crate::client::FetchResult,
+            _http_words: usize,
+        ) -> Option<crate::client::FetchResult> {
+            let mut page = StuckChallenge.fetch(&fetched.url).await.ok()?;
+            page.status = 200;
+            Some(page)
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_html_never_returns_a_render_that_ended_on_a_challenge() {
+        let result = smart_fetch(
+            &RenderHitsChallenge,
+            None,
+            "https://example.com/lamp",
+            &[],
+            &[],
+            false,
+            &["rawHtml"],
+        )
+        .await
+        .expect("the fetched page source is returned");
+        let (SmartFetchResult::Local(e) | SmartFetchResult::Unrendered(e)) = result else {
+            panic!("expected the local page");
+        };
+        let html = e.content.raw_html.unwrap();
+        assert!(html.contains("<h1>Lamp</h1>"));
+        assert!(!html.contains("_cf_chl_opt"));
+    }
+
+    #[tokio::test]
+    async fn raw_html_of_a_page_without_readable_text_comes_back_without_a_cloud_key() {
+        let html = "<html><head><meta property=\"product:price:amount\" content=\"19.90\"><script type=\"application/ld+json\">{\"@type\":\"Product\"}</script></head><body><div id=\"app\"></div></body></html>";
+        let result = smart_fetch(
+            &StaticPage(html),
+            None,
+            "https://example.com/lamp",
+            &[],
+            &[],
+            false,
+            &["rawHtml"],
+        )
+        .await
+        .expect("the page source is returned instead of an error");
+        let (SmartFetchResult::Local(e) | SmartFetchResult::Unrendered(e)) = result else {
+            panic!("expected the local page");
+        };
+        assert_eq!(e.content.raw_html.as_deref(), Some(html));
+    }
+
+    #[tokio::test]
     async fn smart_fetch_keeps_local_content_without_a_cloud_key() {
         let page = StaticPage(
             "<html><body><noscript>Please enable JavaScript.</noscript><main><h1>Plans</h1><p>Starter costs ten dollars a month and includes five projects with unlimited members and email support for every workspace on the plan.</p></main><script src=\"/app.js\"></script></body></html>",
@@ -1095,8 +1386,84 @@ mod tests {
         .await
         .expect("local extraction should be returned");
         assert!(
-            matches!(result, SmartFetchResult::Local(e) if e.content.markdown.contains("Starter costs"))
+            matches!(result, SmartFetchResult::Unrendered(e) if e.content.markdown.contains("Starter costs"))
         );
+    }
+
+    #[tokio::test]
+    async fn only_a_page_that_needs_javascript_comes_back_unrendered() {
+        let run = |html| async move {
+            smart_fetch(
+                &StaticPage(html),
+                None,
+                "https://example.com/js/",
+                &[],
+                &[],
+                false,
+                &["markdown"],
+            )
+            .await
+        };
+        assert!(matches!(
+            run("<html><body><h1>Quotes to Scrape</h1><div class=\"quotes\"></div><script src=\"/static/jquery.js\"></script><script>var data = [];</script></body></html>").await,
+            Ok(SmartFetchResult::Unrendered(e)) if e.content.markdown.contains("Quotes to Scrape")
+        ));
+        let article = format!(
+            "<html><body><article><h1>Quotes</h1><p>{}</p></article><script src=\"/app.js\"></script></body></html>",
+            "Every quote on this page is written out in the HTML the server sends. ".repeat(20)
+        );
+        assert!(matches!(
+            run(Box::leak(article.into_boxed_str())).await,
+            Ok(SmartFetchResult::Local(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn selectors_do_not_hide_that_a_page_needs_javascript() {
+        let quotes = "<html><body><h1>Quotes to Scrape</h1><div class=\"quotes\"></div><script src=\"/static/jquery.js\"></script></body></html>";
+        let main_only = smart_fetch(
+            &StaticPage(quotes),
+            None,
+            "https://example.com/js/",
+            &[],
+            &[],
+            true,
+            &["markdown"],
+        )
+        .await;
+        assert!(matches!(main_only, Ok(SmartFetchResult::Unrendered(_))));
+        let excluded = smart_fetch(
+            &StaticPage(quotes),
+            None,
+            "https://example.com/js/",
+            &[],
+            &["footer".to_string()],
+            false,
+            &["markdown"],
+        )
+        .await;
+        assert!(matches!(excluded, Ok(SmartFetchResult::Unrendered(_))));
+    }
+
+    #[tokio::test]
+    async fn an_empty_app_shell_without_a_browser_comes_back_unrendered() {
+        let shell = smart_fetch(
+            &StaticPage(
+                "<html><body><div id=\"root\"></div><script src=\"/app.js\"></script></body></html>",
+            ),
+            None,
+            "https://example.com/app",
+            &[],
+            &[],
+            false,
+            &["markdown"],
+        )
+        .await;
+        if cfg!(feature = "browser") {
+            assert!(shell.is_err());
+        } else {
+            assert!(matches!(shell, Ok(SmartFetchResult::Unrendered(_))));
+        }
     }
 
     struct BlockedPage(&'static str);
@@ -1196,7 +1563,7 @@ mod tests {
             .await
         };
         assert!(
-            matches!(run(true, SIGNUP).await, Ok(SmartFetchResult::Local(e)) if e.content.markdown.contains("Create an account"))
+            matches!(run(true, SIGNUP).await, Ok(SmartFetchResult::Local(e) | SmartFetchResult::Unrendered(e)) if e.content.markdown.contains("Create an account"))
         );
         assert!(run(false, SIGNUP).await.is_err());
         assert!(run(true, SIGNUP_BEHIND_DATADOME).await.is_err());
@@ -1413,7 +1780,6 @@ mod tests {
         let client = CloudClient::new(Some("from-flag")).expect("client built");
         assert_eq!(client.api_key, "from-flag");
         assert_eq!(client.base_url(), "http://127.0.0.1:8099/v1");
-        // SAFETY: ENV_LOCK is still held, so no other CloudClient test touches the env.
         unsafe {
             std::env::remove_var("WEBCLAW_API_KEY");
             std::env::remove_var("WEBCLAW_API_URL");

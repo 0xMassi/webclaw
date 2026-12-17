@@ -34,7 +34,7 @@ pub async fn summarize(
             },
             Message {
                 role: "user".into(),
-                content: content.to_string(),
+                content: crate::clip_content(content),
             },
         ],
         temperature: Some(0.3),
@@ -44,8 +44,6 @@ pub async fn summarize(
 
     let response = provider.complete(&request).await?;
 
-    // Providers already strip thinking tags, but defense in depth for summarize
-    // since its output goes directly to the user as plain text
     Ok(strip_thinking_tags(&response))
 }
 

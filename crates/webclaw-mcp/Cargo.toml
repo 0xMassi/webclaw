@@ -13,7 +13,7 @@ path = "src/main.rs"
 webclaw-core = { workspace = true }
 webclaw-fetch = { workspace = true }
 webclaw-llm = { workspace = true }
-rmcp = { version = "3.1", features = ["server", "macros", "transport-io", "transport-streamable-http-server", "schemars"] }
+rmcp = { version = "3.9", features = ["server", "macros", "transport-io", "transport-streamable-http-server", "schemars"] }
 axum = "0.8"
 schemars = "1.0"
 dotenvy = { workspace = true }
@@ -26,4 +26,9 @@ url = "2"
 dirs = "6.0.0"
 
 [features]
+default = ["quickjs"]
+quickjs = ["webclaw-core/quickjs", "webclaw-fetch/quickjs"]
 browser = ["webclaw-fetch/browser"]
+
+[lints]
+workspace = true

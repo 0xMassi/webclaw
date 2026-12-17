@@ -73,11 +73,47 @@ pub struct ExtractionOptions {
     pub include_selectors: Vec<String>,
     /// CSS selectors for elements to exclude from the output.
     pub exclude_selectors: Vec<String>,
-    /// If true, prefer the first usable `main` or `[role="main"]`, then a single
-    /// outermost `article`. If no unique semantic scope exists, score containers
-    /// instead of individual articles.
+    /// If true, skip scoring and pick the first `article`, `main`, or `[role="main"]` element.
     pub only_main_content: bool,
-    /// If true, populate `Content::raw_html` with the selected nodes' HTML,
-    /// without text recovered from elsewhere on the page.
+    /// If true, populate `Content::raw_html` with the extracted content's HTML.
     pub include_raw_html: bool,
+    /// Stops the extraction early when cancelled; `None` runs to completion.
+    pub cancel: Option<crate::cancel::CancelToken>,
+}
+
+impl ExtractionOptions {
+    /// Create default extraction options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Restrict extraction to elements matching `selectors`.
+    pub fn with_include_selectors(mut self, selectors: Vec<String>) -> Self {
+        self.include_selectors = selectors;
+        self
+    }
+
+    /// Exclude elements matching `selectors` from extracted output.
+    pub fn with_exclude_selectors(mut self, selectors: Vec<String>) -> Self {
+        self.exclude_selectors = selectors;
+        self
+    }
+
+    /// Skip scoring and pick the first `article`, `main`, or `[role="main"]` element.
+    pub fn with_only_main_content(mut self, only_main: bool) -> Self {
+        self.only_main_content = only_main;
+        self
+    }
+
+    /// Populate `Content::raw_html` with the extracted content's HTML.
+    pub fn with_raw_html(mut self, include_raw_html: bool) -> Self {
+        self.include_raw_html = include_raw_html;
+        self
+    }
+
+    /// Attach a cooperative cancellation token.
+    pub fn with_cancel(mut self, cancel: Option<crate::cancel::CancelToken>) -> Self {
+        self.cancel = cancel;
+        self
+    }
 }

@@ -36,7 +36,7 @@ pub struct Table {
 
 const MAX_COLSPAN: usize = 1000;
 const MAX_ROWSPAN: usize = 65534;
-const MAX_SLOTS: usize = 1_000_000;
+pub(crate) const MAX_SLOTS: usize = 1_000_000;
 const MAX_TABLE_BYTES: usize = 32 << 20;
 const MAX_PAGE_BYTES: usize = 64 << 20;
 const SLOT_BYTES: usize = 32;
@@ -78,8 +78,7 @@ const BLOCK: &[&str] = &[
 
 const SEPARATED: &[&str] = &["br", "caption", "option", "td", "th", "tr"];
 
-static TABLE: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("table").expect("selector literal is valid"));
+static TABLE: LazyLock<Selector> = static_selector!("table");
 
 /// Every data table in `html`, in document order. Hidden tables and cells
 /// are left out, the way [`crate::page_links`] leaves out hidden links.
@@ -202,7 +201,11 @@ fn data_table(table: ElementRef<'_>, budget: &mut Budget) -> Option<Table> {
             }
             let colspan = colspan(cell);
             let rowspan = rowspan(cell, row.section_end - r);
-            slots += colspan * rowspan;
+            let growth: usize = grid[r..r + rowspan]
+                .iter()
+                .map(|line| (c + colspan).saturating_sub(line.len()))
+                .sum();
+            slots += growth.max(colspan * rowspan);
             if slots > MAX_SLOTS {
                 truncated = true;
                 break 'fill;
@@ -535,6 +538,21 @@ mod tests {
         assert_eq!(t.headers.len(), 1001);
         assert!(t.rows.len() * 1001 <= MAX_SLOTS);
         assert!(t.truncated);
+    }
+
+    #[test]
+    fn rowspan_far_right_is_charged_for_every_row_it_widens() {
+        let mut html = String::from("<table><tr>");
+        for _ in 0..900 {
+            html.push_str(r#"<td colspan="1000">x</td>"#);
+        }
+        html.push_str(r#"<td rowspan="2000">y</td></tr>"#);
+        html.push_str(&"<tr><td>z</td></tr>".repeat(1999));
+        html.push_str("</table>");
+        for t in tables(&html) {
+            assert!(t.truncated);
+            assert!((t.rows.len() + 1) * t.headers.len().max(1) <= 2 * MAX_SLOTS);
+        }
     }
 
     fn bytes(t: &Table) -> usize {

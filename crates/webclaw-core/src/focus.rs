@@ -29,6 +29,8 @@ const PARENT_WEIGHT: f64 = 0.25;
 const BEST_BLOCKS: usize = 3;
 const MAX_QUESTION_WORDS: usize = 32;
 const MIN_PREFIX: usize = 4;
+const MAX_LEAD_IN_BLOCKS: usize = 10;
+const MAX_LEAD_IN_WORDS: usize = 40;
 
 pub(crate) struct Block<'a> {
     pub(crate) text: &'a str,
@@ -68,6 +70,27 @@ pub fn focus(markdown: &str, query: &str) -> String {
             while let Some(h) = parent {
                 keep[h] = true;
                 parent = blocks[h].heading;
+            }
+        }
+    }
+    let matched: Vec<usize> = keep
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &kept)| kept.then_some(i))
+        .collect();
+    for i in matched {
+        if !is_colon_lead_in(blocks[i].text) {
+            continue;
+        }
+        let mut carried = 0;
+        for (j, next) in blocks.iter().enumerate().skip(i + 1) {
+            if next.level > 0 || is_heading_like(next.text) || !is_short_follow_up(next.text) {
+                break;
+            }
+            keep[j] = true;
+            carried += 1;
+            if carried >= MAX_LEAD_IN_BLOCKS {
+                break;
             }
         }
     }
@@ -358,6 +381,68 @@ fn heading_level(text: &str) -> usize {
     }
 }
 
+fn is_code_fence(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+fn is_colon_lead_in(text: &str) -> bool {
+    if is_code_fence(text) {
+        return false;
+    }
+    let trimmed = text.trim_end().trim_end_matches(['*', '_']).trim_end();
+    trimmed.ends_with(':') || trimmed.ends_with('：')
+}
+
+fn is_heading_like(text: &str) -> bool {
+    if is_colon_lead_in(text) {
+        return true;
+    }
+    if text.contains('\n') {
+        return false;
+    }
+    let trimmed = text.trim();
+    if trimmed.starts_with(|c: char| {
+        c.is_ascii_digit() || matches!(c, '$' | '€' | '£' | '¥' | '-' | '*' | '+' | '•')
+    }) {
+        return false;
+    }
+    let word_count = trimmed.split_whitespace().count();
+    if word_count == 0 || word_count > 12 {
+        return false;
+    }
+    let mut letters = 0usize;
+    for c in trimmed.chars() {
+        if c.is_alphabetic() {
+            if !c.is_uppercase() {
+                return false;
+            }
+            letters += 1;
+        }
+    }
+    (word_count >= 2 && letters >= 4) || (word_count == 1 && letters >= 8)
+}
+
+fn is_short_follow_up(text: &str) -> bool {
+    if is_code_fence(text) {
+        return true;
+    }
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('|')
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.starts_with("+ ")
+        || trimmed.starts_with("• ")
+    {
+        return true;
+    }
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 && trimmed[digits..].starts_with(". ") {
+        return true;
+    }
+    text.split_whitespace().count() <= MAX_LEAD_IN_WORDS
+}
+
 fn bm25(docs: &[Vec<String>], wanted: &HashSet<String>) -> Vec<f64> {
     let n = docs.len() as f64;
     let avg = docs.iter().map(Vec::len).sum::<usize>() as f64 / n;
@@ -633,5 +718,80 @@ mod tests {
         let out = focus(page, "東京都庁はどこにありますか");
         assert!(out.contains("新宿"), "{out}");
         assert!(!out.contains("人口"), "{out}");
+    }
+
+    #[test]
+    fn colon_lead_in_keeps_following_short_blocks_until_next_heading() {
+        let doc = "\
+GENERAL TERMS
+
+This protection plan covers eligible hardware failures during the term.
+
+SERVICE FEE: The following service fee(s) apply:
+
+$49 Covered product with the purchase price less than $750
+
+$99 Covered product with the purchase price $750 and above
+
+WHAT IS NOT COVERED:
+
+Cosmetic damage, scratches, dents, or loss of the device.
+
+TRANSFERABILITY
+
+You may transfer this plan to a new owner once.";
+
+        let out = focus(doc, "service fee");
+        assert!(
+            out.contains("SERVICE FEE: The following service fee(s) apply:"),
+            "{out}"
+        );
+        assert!(
+            out.contains("$49 Covered product with the purchase price less than $750"),
+            "{out}"
+        );
+        assert!(
+            out.contains("$99 Covered product with the purchase price $750 and above"),
+            "{out}"
+        );
+        assert!(!out.contains("Cosmetic damage"), "{out}");
+        assert!(!out.contains("transfer this plan"), "{out}");
+    }
+
+    #[test]
+    fn colon_lead_in_stops_at_all_caps_heading_and_markdown_heading() {
+        let doc = "\
+**Pricing tiers:**
+
+$10 Starter tier
+
+$25 Pro tier
+
+EXCLUSIONS
+
+Enterprise accounts require a custom contract.
+
+## FAQ
+
+Billing runs monthly.";
+
+        let out = focus(doc, "pricing tiers");
+        assert!(out.contains("$10 Starter tier"), "{out}");
+        assert!(out.contains("$25 Pro tier"), "{out}");
+        assert!(!out.contains("EXCLUSIONS"), "{out}");
+        assert!(!out.contains("Enterprise accounts"), "{out}");
+        assert!(!out.contains("## FAQ"), "{out}");
+    }
+
+    #[test]
+    fn colon_lead_in_stops_before_long_unrelated_prose() {
+        let long_prose = (0..50)
+            .map(|i| format!("word{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let doc = format!("Summary of service fees:\n\n$49 under $750\n\n{long_prose}");
+        let out = focus(&doc, "service fees");
+        assert!(out.contains("$49 under $750"), "{out}");
+        assert!(!out.contains("word49"), "{out}");
     }
 }

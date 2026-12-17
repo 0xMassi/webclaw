@@ -1,56 +1,348 @@
 //! Reddit URL helpers for the fetch layer.
 //!
-//! The JSON API (`*.json`) is blocked. We rewrite all Reddit hosts to
-//! `old.reddit.com`, which serves stable server-rendered HTML that
-//! `webclaw-core::reddit` parses directly.
+//! Use the Atom feed when available and keep the original permalink for HTML.
+
+use crate::client::FetchResult;
+use crate::error::FetchError;
 
 pub fn is_reddit_url(url: &str) -> bool {
     webclaw_core::reddit::is_reddit_url(url)
 }
 
-/// Rewrite any Reddit host to old.reddit.com, preserving path and query.
-pub fn to_old_reddit_url(url: &str) -> String {
-    let Some(scheme_end) = url.find("://") else {
+/// The Atom feed that carries the content of a Reddit page: a thread's post
+/// and up to 500 comments, a listing's posts, or search results.
+pub fn to_feed_url(url: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(url) else {
         return url.to_string();
     };
-    let after = &url[scheme_end + 3..];
-    let host_end = after.find(['/', '?', '#']).unwrap_or(after.len());
-    let scheme = &url[..scheme_end + 3];
-    let rest = &after[host_end..];
-    format!("{scheme}old.reddit.com{rest}")
+    // Normalize before splitting so both /id.json and /id/.json work.
+    let path = parsed.path().trim_end_matches('/');
+    if let Some(base) = path.strip_suffix(".json") {
+        let base = base.to_owned();
+        parsed.set_path(&base);
+    }
+    let segments: Vec<String> = parsed
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let comments = segments.iter().position(|s| s == "comments");
+    let path = match (comments, segments.last().map(String::as_str)) {
+        (_, Some(last)) if last.ends_with(".rss") => format!("/{}", segments.join("/")),
+        (Some(i), _) if i + 1 < segments.len() => {
+            if !parsed.query_pairs().any(|(key, _)| key == "limit") {
+                parsed.query_pairs_mut().append_pair("limit", "500");
+            }
+            format!("/{}/.rss", segments[..=i + 1].join("/"))
+        }
+        (_, Some("search")) => format!("/{}.rss", segments.join("/")),
+        _ if segments.is_empty() => "/.rss".to_string(),
+        _ => format!("/{}/.rss", segments.join("/")),
+    };
+    parsed.set_path(&path);
+    parsed.set_fragment(None);
+    let _ = parsed.set_scheme("https");
+    let _ = parsed.set_host(Some("www.reddit.com"));
+    parsed.to_string()
+}
+
+/// True when the feed did not carry the page: Reddit answers with an empty
+/// "Not Found" feed, a 404 or a 429 for feeds it no longer serves.
+pub fn feed_refused(resp: &FetchResult) -> bool {
+    resp.status != 200 || !resp.html.contains("<entry")
+}
+
+pub(crate) async fn fetch<F, Fut>(url: &str, get: F) -> Result<FetchResult, FetchError>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<FetchResult, FetchError>>,
+{
+    let mut resp = match get(to_feed_url(url)).await {
+        Ok(feed) if !feed_refused(&feed) => feed,
+        // A feed is optional. A transport failure there does not establish
+        // whether the original page is available.
+        Ok(_) | Err(FetchError::Request(_)) => page(url, &get).await?,
+        Err(error) => return Err(error),
+    };
+    resp.url = url.to_string();
+    Ok(resp)
+}
+
+async fn page<F, Fut>(url: &str, get: &F) -> Result<FetchResult, FetchError>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<FetchResult, FetchError>>,
+{
+    let page = to_page_url(url);
+    let resp = get(page.clone()).await?;
+    match challenge_url(&resp.html, &page) {
+        Some(answer) => get(answer).await,
+        None => Ok(resp),
+    }
+}
+
+/// The www.reddit.com page for any Reddit URL, without a `.json` or `.rss`
+/// suffix.
+pub fn to_page_url(url: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(url) else {
+        return url.to_string();
+    };
+    let path = parsed.path().to_string();
+    let clean = path.trim_end_matches('/');
+    let path = clean
+        .strip_suffix(".json")
+        .or_else(|| clean.strip_suffix(".rss"))
+        .unwrap_or(&path)
+        .trim_end_matches("/.");
+    let path = if path.is_empty() { "/" } else { path };
+    parsed.set_path(path);
+    parsed.set_fragment(None);
+    let _ = parsed.set_scheme("https");
+    let _ = parsed.set_host(Some("www.reddit.com"));
+    parsed.to_string()
+}
+
+/// True for the URL that answers Reddit's script check.
+pub fn is_challenge_answer(url: &str) -> bool {
+    url.contains("jsc_token=")
+}
+
+/// The URL that answers Reddit's script check on `html`, if it is one.
+pub fn challenge_url(html: &str, page_url: &str) -> Option<String> {
+    webclaw_core::reddit::challenge_answer(html, page_url)
+}
+
+/// Reddit's server-rendered comment tree for a `/r/<sub>/comments/<id>` URL.
+/// It carries the comment scores the feed leaves out.
+pub fn to_comments_url(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(&to_page_url(url)).ok()?;
+    let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    let i = segments.iter().position(|s| *s == "comments")?;
+    match (&segments[..i], segments.get(i + 1)) {
+        ([r, sub], Some(id)) if *r == "r" => Some(format!(
+            "https://www.reddit.com/svc/shreddit/comments/r/{sub}/t3_{id}"
+        )),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn response(status: u16, html: &str) -> FetchResult {
+        FetchResult {
+            html: html.to_string(),
+            document_bytes: None,
+            status,
+            url: String::new(),
+            headers: http::HeaderMap::new(),
+            elapsed: std::time::Duration::ZERO,
+        }
+    }
+
+    async fn fetch_with(url: &str, site: &[(&str, FetchResult)]) -> FetchResult {
+        fetch(url, |asked: String| {
+            let found = site.iter().find(|(at, _)| *at == asked).map(|(_, r)| r.clone());
+            async move { found.ok_or_else(|| FetchError::Build(format!("unexpected fetch {asked}"))) }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_missing_thread_feed_keeps_the_full_permalink() {
+        let url = "https://www.reddit.com/r/rust/comments/abc/hello/";
+        let feed_url = "https://www.reddit.com/r/rust/comments/abc/.rss?limit=500";
+        let html = r#"<shreddit-post post-title="Hello" id="t3_abc"></shreddit-post>"#;
+        let shown = fetch_with(
+            url,
+            &[(feed_url, response(404, "")), (url, response(200, html))],
+        )
+        .await;
+        assert_eq!(shown.html, html);
+        assert_eq!(shown.url, url);
+    }
+
+    const SUB: &str = "https://www.reddit.com/r/PlugInSolarUK/";
+    const SUB_FEED: &str = "https://www.reddit.com/r/PlugInSolarUK/.rss";
+    const SHELL: &str = r#"<html><head><script>(async e=>e+e)("ab12");</script></head><body><form hidden method="GET" action="/r/PlugInSolarUK/"><input type="hidden" name="solution" /><input type="hidden" name="jsc_token" value="t1"/></form></body></html>"#;
+    const ANSWER: &str = "https://www.reddit.com/r/PlugInSolarUK/?solution=ab12ab12&jsc_token=t1";
+
+    #[tokio::test]
+    async fn a_refused_feed_reports_the_page_block_not_its_own_404() {
+        let resp = fetch_with(
+            SUB,
+            &[
+                (SUB_FEED, response(404, "<feed></feed>")),
+                (SUB, response(200, SHELL)),
+                (ANSWER, response(403, "<html>blocked</html>")),
+            ],
+        )
+        .await;
+        assert_eq!((resp.status, resp.url.as_str()), (403, SUB));
+    }
+
+    #[tokio::test]
+    async fn a_refused_feed_falls_back_to_the_answered_page() {
+        let page = r#"<html><shreddit-post permalink="/r/PlugInSolarUK/comments/a/x/"></shreddit-post></html>"#;
+        let resp = fetch_with(
+            SUB,
+            &[
+                (SUB_FEED, response(429, "")),
+                (SUB, response(200, SHELL)),
+                (ANSWER, response(200, page)),
+            ],
+        )
+        .await;
+        assert_eq!((resp.status, resp.html.as_str()), (200, page));
+    }
+
+    #[tokio::test]
+    async fn a_missing_page_stays_missing() {
+        let resp = fetch_with(
+            SUB,
+            &[
+                (SUB_FEED, response(404, "<feed></feed>")),
+                (SUB, response(404, "<html>not found</html>")),
+            ],
+        )
+        .await;
+        assert_eq!(resp.status, 404);
+    }
+
+    #[tokio::test]
+    async fn a_served_feed_is_the_answer() {
+        let feed = "<feed><entry></entry></feed>";
+        let resp = fetch_with(SUB, &[(SUB_FEED, response(200, feed))]).await;
+        assert_eq!((resp.status, resp.html.as_str()), (200, feed));
+    }
+
     #[test]
-    fn rewrites_www_to_old() {
+    fn page_urls_drop_api_suffixes_and_move_to_www() {
+        for (from, to) in [
+            (
+                "https://old.reddit.com/r/macapps/new/",
+                "https://www.reddit.com/r/macapps/new/",
+            ),
+            (
+                "https://www.reddit.com/comments/1w7bugd.json?limit=100",
+                "https://www.reddit.com/comments/1w7bugd?limit=100",
+            ),
+            (
+                "https://www.reddit.com/r/rust/.rss",
+                "https://www.reddit.com/r/rust/",
+            ),
+            ("https://reddit.com", "https://www.reddit.com/"),
+        ] {
+            assert_eq!(to_page_url(from), to, "{from}");
+        }
+        assert!(is_challenge_answer(
+            "https://www.reddit.com/r/rust/?solution=a&jsc_token=b"
+        ));
+    }
+
+    #[test]
+    fn json_suffixes_keep_the_same_feed_and_thread_id() {
+        for path in ["r/rust", "r/rust/comments/abc", "search", "r/rust/top"] {
+            let url = format!("https://www.reddit.com/{path}");
+            for suffix in [".json", "/.json", ".json/"] {
+                let input = format!("{url}{suffix}?sort=new");
+                assert_eq!(to_feed_url(&input), to_feed_url(&format!("{url}?sort=new")));
+                assert_eq!(to_comments_url(&input), to_comments_url(&url));
+            }
+        }
+    }
+
+    #[test]
+    fn thread_maps_to_its_comment_feed() {
+        for url in [
+            "https://www.reddit.com/r/rust/comments/abc123/some_title/",
+            "https://reddit.com/r/rust/comments/abc123",
+            "http://np.reddit.com/r/rust/comments/abc123/some_title/def456/",
+        ] {
+            assert_eq!(
+                to_feed_url(url),
+                "https://www.reddit.com/r/rust/comments/abc123/.rss?limit=500",
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn thread_keeps_its_query_and_limit() {
         assert_eq!(
-            to_old_reddit_url("https://www.reddit.com/r/rust/comments/abc/x/"),
-            "https://old.reddit.com/r/rust/comments/abc/x/"
+            to_feed_url("https://old.reddit.com/r/rust/comments/abc123/x/?sort=new#c"),
+            "https://www.reddit.com/r/rust/comments/abc123/.rss?sort=new&limit=500"
+        );
+        assert_eq!(
+            to_feed_url("https://www.reddit.com/r/rust/comments/abc123/?limit=100"),
+            "https://www.reddit.com/r/rust/comments/abc123/.rss?limit=100"
         );
     }
 
     #[test]
-    fn rewrites_bare_to_old() {
+    fn thread_maps_to_its_comment_tree() {
+        for url in [
+            "https://www.reddit.com/r/rust/comments/1x9w6by/hey_rustaceans/",
+            "https://old.reddit.com/r/rust/comments/1x9w6by/?sort=new",
+            "https://www.reddit.com/r/rust/comments/1x9w6by/.rss?limit=500",
+        ] {
+            assert_eq!(
+                to_comments_url(url).as_deref(),
+                Some("https://www.reddit.com/svc/shreddit/comments/r/rust/t3_1x9w6by"),
+                "{url}"
+            );
+        }
+        assert_eq!(to_comments_url("https://www.reddit.com/r/rust/"), None);
         assert_eq!(
-            to_old_reddit_url("https://reddit.com/r/rust/"),
-            "https://old.reddit.com/r/rust/"
+            to_comments_url("https://www.reddit.com/comments/1x9w6by/"),
+            None
         );
     }
 
     #[test]
-    fn preserves_old_reddit_unchanged() {
-        let url = "https://old.reddit.com/r/rust/comments/abc/x/?context=3";
-        assert_eq!(to_old_reddit_url(url), url);
+    fn listings_map_to_their_feed() {
+        assert_eq!(
+            to_feed_url("https://www.reddit.com/r/rust"),
+            "https://www.reddit.com/r/rust/.rss"
+        );
+        assert_eq!(
+            to_feed_url("https://old.reddit.com/r/AskReddit/top/?t=day"),
+            "https://www.reddit.com/r/AskReddit/top/.rss?t=day"
+        );
+        assert_eq!(
+            to_feed_url("https://www.reddit.com/user/someone/submitted/"),
+            "https://www.reddit.com/user/someone/submitted/.rss"
+        );
+        assert_eq!(
+            to_feed_url("https://reddit.com/"),
+            "https://www.reddit.com/.rss"
+        );
     }
 
     #[test]
-    fn preserves_query_and_hash() {
+    fn search_maps_to_search_feed() {
         assert_eq!(
-            to_old_reddit_url("https://www.reddit.com/r/rust/?sort=top#anchor"),
-            "https://old.reddit.com/r/rust/?sort=top#anchor"
+            to_feed_url("https://www.reddit.com/search/?q=web+scraping&sort=new"),
+            "https://www.reddit.com/search.rss?q=web+scraping&sort=new"
         );
+        assert_eq!(
+            to_feed_url("https://old.reddit.com/r/rust/search?q=async&restrict_sr=on"),
+            "https://www.reddit.com/r/rust/search.rss?q=async&restrict_sr=on"
+        );
+    }
+
+    #[test]
+    fn feed_urls_are_unchanged() {
+        for url in [
+            "https://www.reddit.com/r/rust/comments/abc123/.rss?limit=500",
+            "https://www.reddit.com/r/rust/new/.rss",
+            "https://www.reddit.com/search.rss?q=x&sort=new",
+        ] {
+            assert_eq!(to_feed_url(url), url);
+        }
     }
 }

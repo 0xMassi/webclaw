@@ -10,6 +10,10 @@ description = "Minimal REST API server for self-hosting webclaw extraction. Wrap
 name = "webclaw-server"
 path = "src/main.rs"
 
+[features]
+default = ["quickjs"]
+quickjs = ["webclaw-core/quickjs", "webclaw-fetch/quickjs"]
+
 [dependencies]
 webclaw-core   = { workspace = true }
 webclaw-fetch  = { workspace = true }
@@ -28,3 +32,6 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 anyhow         = "1"
 thiserror      = { workspace = true }
 subtle         = "2.6"
+
+[lints]
+workspace = true

@@ -12,26 +12,49 @@ use chromiumoxide::cdp::browser_protocol::fetch::{
     ContinueRequestParams, EnableParams, EventRequestPaused, FailRequestParams,
     FulfillRequestParams, HeaderEntry,
 };
-use chromiumoxide::cdp::browser_protocol::io::{CloseParams, ReadParams};
 use chromiumoxide::cdp::browser_protocol::network::{
     CookieParam, ErrorReason, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent,
-    EventResponseReceived, GetCookiesParams, GetResponseBodyParams, ResourceType, SetCookieParams,
+    EventResponseReceived, GetCookiesParams, ResourceType, SetCookieParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
-    CaptureScreenshotFormat, CaptureSnapshotFormat, CaptureSnapshotParams, PrintToPdfParams,
-    PrintToPdfTransferMode,
+    CaptureScreenshotFormat, PrintToPdfParams, PrintToPdfTransferMode,
 };
 use chromiumoxide::cdp::browser_protocol::target::{
     CreateBrowserContextParams, CreateTargetParams,
 };
 use chromiumoxide::page::ScreenshotParams;
-use futures_util::{FutureExt, StreamExt};
+use futures_util::StreamExt;
 use rand::seq::SliceRandom;
 use tokio::sync::{RwLock, RwLockReadGuard, Semaphore};
 use tracing::warn;
 use url::Url;
 
+mod export;
+mod network;
+mod profile;
 mod solve;
+mod ssrf;
+
+pub use export::{Captured, Mhtml, Paper, Pdf, PdfOptions, Screenshot, ScreenshotOptions, base64};
+pub use network::{NetworkCapture, NetworkResponse};
+pub use profile::close_profiles;
+#[cfg(unix)]
+pub use profile::wait_for_terminate_and_close_profiles;
+
+use export::{copy_mhtml, copy_pdf};
+use network::network_quiet;
+#[cfg(test)]
+use network::{MAX_RESPONSES, char_floor, is_credential, redact_query};
+#[cfg(test)]
+use profile::{INSTALL_PATHS, PROFILE_MARKER, agent_for_version, shut_down, without_prediction};
+use profile::{
+    OPEN_PROFILES, chrome_agent, chrome_executable, chrome_major, is_headless_shell, launch_error,
+    prepare_profile,
+};
+use ssrf::{
+    blocked_non_http_urls, cookie_domain_matches, host, is_public, keep_public, private_address,
+    same_document,
+};
 
 use crate::Block;
 pub use crate::actions::{Action, Direction, parse_actions};
@@ -76,357 +99,6 @@ impl Default for RenderOptions {
         }
     }
 }
-
-/// A response a rendered page received, as [`Renderer::capture`] keeps it.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct NetworkResponse {
-    /// The response's URL, after redirects.
-    pub url: String,
-    pub method: String,
-    pub status: u16,
-    /// The browser's resource type in lowercase, such as `xhr`, `fetch` or `script`.
-    pub resource_type: String,
-    pub mime_type: String,
-    /// The headers the page set on the request. Cookies are added by the
-    /// browser afterwards and are never here; headers that carry credentials
-    /// are left out unless the capture asked for them.
-    pub request_headers: std::collections::BTreeMap<String, String>,
-    /// The body of a text response (JSON, HTML, JavaScript, XML, plain text),
-    /// cut to the capture's size limits. `None` for binary responses and for
-    /// bodies the browser no longer holds.
-    pub body: Option<String>,
-    /// Whether the size limits cut `body` short.
-    pub truncated: bool,
-}
-
-/// Which of a rendered page's network responses to keep.
-///
-/// At most 100 responses are kept. Each body is cut to 1 MB and all bodies
-/// together to 5 MB, unless [`NetworkCapture::limit_bytes`] sets other limits.
-#[derive(Debug, Clone)]
-pub struct NetworkCapture {
-    pattern: Option<regex::Regex>,
-    types: Vec<String>,
-    credentials: bool,
-    max_body: usize,
-    max_total: usize,
-}
-
-const RESOURCE_TYPES: &[&str] = &[
-    "xhr",
-    "fetch",
-    "document",
-    "script",
-    "stylesheet",
-    "image",
-    "font",
-    "media",
-    "texttrack",
-    "eventsource",
-    "websocket",
-    "manifest",
-    "prefetch",
-    "preflight",
-    "ping",
-    "signedexchange",
-    "cspviolationreport",
-    "fedcm",
-    "other",
-];
-const MAX_RESPONSES: usize = 100;
-const QUIET: Duration = Duration::from_secs(1);
-const MAX_BODY_BYTES: usize = 1_000_000;
-const MAX_TOTAL_BYTES: usize = 5_000_000;
-
-impl NetworkCapture {
-    /// Keep the responses whose URL matches the regular expression `pattern`
-    /// (every URL when it is `None` or empty) and whose resource type is in
-    /// the comma list `types` (`xhr,fetch` when `None`, `all` for every type).
-    /// Without `credentials`, request headers whose name looks like a
-    /// credential, such as `Authorization` or `X-Api-Key`, are left out and
-    /// URL query parameters named that way read `REDACTED`.
-    pub fn new(
-        pattern: Option<&str>,
-        types: Option<&str>,
-        credentials: bool,
-    ) -> Result<Self, String> {
-        let pattern = pattern
-            .filter(|p| !p.is_empty())
-            .map(regex::Regex::new)
-            .transpose()
-            .map_err(|e| format!("invalid capture pattern: {e}"))?;
-        let mut types: Vec<String> = types
-            .unwrap_or("xhr,fetch")
-            .split(',')
-            .map(|t| t.trim().to_ascii_lowercase())
-            .filter(|t| !t.is_empty())
-            .collect();
-        if types.is_empty() {
-            return Err(format!(
-                "no resource types to capture: use all or a comma list of {}",
-                RESOURCE_TYPES.join(", ")
-            ));
-        }
-        if let Some(unknown) = types
-            .iter()
-            .find(|t| *t != "all" && !RESOURCE_TYPES.contains(&t.as_str()))
-        {
-            return Err(format!(
-                "unknown resource type \"{unknown}\": use all or a comma list of {}",
-                RESOURCE_TYPES.join(", ")
-            ));
-        }
-        if types.iter().any(|t| t == "all") {
-            types.clear();
-        }
-        Ok(Self {
-            pattern,
-            types,
-            credentials,
-            max_body: MAX_BODY_BYTES,
-            max_total: MAX_TOTAL_BYTES,
-        })
-    }
-
-    /// Cut each body to `body` bytes and all bodies together to `total`
-    /// bytes, for output that has to fit in a smaller space, such as a
-    /// model's context.
-    pub fn limit_bytes(mut self, body: usize, total: usize) -> Self {
-        self.max_body = body;
-        self.max_total = total;
-        self
-    }
-
-    fn cut(&self, bodies: Vec<Option<String>>) -> Vec<(Option<String>, bool)> {
-        let mut budget = self.max_total;
-        bodies
-            .into_iter()
-            .map(|body| {
-                let limit = self.max_body.min(budget);
-                let truncated = body.as_ref().is_some_and(|text| text.len() > limit);
-                let body = body.map(|mut text| {
-                    text.truncate(char_floor(&text, limit));
-                    text
-                });
-                budget -= body.as_ref().map_or(0, String::len);
-                (body, truncated)
-            })
-            .collect()
-    }
-
-    fn wants(&self, kind: &ResourceType, url: &str) -> bool {
-        (self.types.is_empty()
-            || self
-                .types
-                .iter()
-                .any(|t| t.eq_ignore_ascii_case(kind.as_ref())))
-            && self.pattern.as_ref().is_none_or(|p| p.is_match(url))
-    }
-
-    fn keeps(&self, event: &EventResponseReceived, check_addresses: bool) -> bool {
-        self.wants(&event.r#type, &event.response.url)
-            && !(check_addresses && private_address(&event.response).is_some())
-    }
-
-    async fn collect(
-        &self,
-        page: &chromiumoxide::Page,
-        mut sent: impl futures_util::Stream<Item = Arc<EventRequestWillBeSent>> + Unpin,
-        mut received: impl futures_util::Stream<Item = Arc<EventResponseReceived>> + Unpin,
-        check_addresses: bool,
-    ) -> Vec<NetworkResponse> {
-        let (requests, kept) = tokio::task::unconstrained(async {
-            let mut requests = HashMap::new();
-            while let Some(Some(event)) = sent.next().now_or_never() {
-                requests.insert(event.request_id.clone(), event);
-            }
-            let mut kept = Vec::new();
-            while let Some(Some(event)) = received.next().now_or_never() {
-                if kept.len() < MAX_RESPONSES && self.keeps(&event, check_addresses) {
-                    kept.push(event);
-                }
-            }
-            (requests, kept)
-        })
-        .await;
-        let bodies =
-            futures_util::future::join_all(kept.iter().map(|event| response_body(page, event)))
-                .await;
-        kept.iter()
-            .zip(self.cut(bodies))
-            .map(|(event, (body, truncated))| {
-                let request = requests.get(&event.request_id).map(|sent| &sent.request);
-                NetworkResponse {
-                    url: if self.credentials {
-                        event.response.url.clone()
-                    } else {
-                        redact_query(&event.response.url)
-                    },
-                    method: request.map(|r| r.method.clone()).unwrap_or_default(),
-                    status: u16::try_from(event.response.status).unwrap_or_default(),
-                    resource_type: event.r#type.as_ref().to_ascii_lowercase(),
-                    mime_type: event.response.mime_type.clone(),
-                    request_headers: request
-                        .map(|r| self.headers(r.headers.inner()))
-                        .unwrap_or_default(),
-                    body,
-                    truncated,
-                }
-            })
-            .collect()
-    }
-
-    fn headers(&self, sent: &serde_json::Value) -> std::collections::BTreeMap<String, String> {
-        sent.as_object()
-            .into_iter()
-            .flatten()
-            .filter(|(name, _)| self.credentials || !is_credential(name))
-            .filter_map(|(name, value)| {
-                let value = value.as_str()?;
-                let value = if !self.credentials && name.eq_ignore_ascii_case("referer") {
-                    redact_query(value)
-                } else {
-                    value.to_string()
-                };
-                Some((name.clone(), value))
-            })
-            .collect()
-    }
-}
-
-async fn response_body(
-    page: &chromiumoxide::Page,
-    event: &EventResponseReceived,
-) -> Option<String> {
-    let mime = event.response.mime_type.to_ascii_lowercase();
-    if ["image/", "audio/", "video/", "font/"]
-        .iter()
-        .any(|kind| mime.starts_with(kind))
-    {
-        return None;
-    }
-    let body = page
-        .execute(GetResponseBodyParams::new(event.request_id.clone()))
-        .await
-        .ok()?
-        .result;
-    (!body.base64_encoded).then_some(body.body)
-}
-
-async fn network_quiet(
-    capture: &NetworkCapture,
-    mut sent: impl futures_util::Stream<Item = Arc<EventRequestWillBeSent>> + Unpin,
-    finished: impl futures_util::Stream<Item = Arc<EventLoadingFinished>> + Unpin,
-    failed: impl futures_util::Stream<Item = Arc<EventLoadingFailed>> + Unpin,
-) {
-    let mut done = futures_util::stream::select(
-        finished.map(|event| event.request_id.clone()),
-        failed.map(|event| event.request_id.clone()),
-    );
-    let mut in_flight = std::collections::HashSet::new();
-    let quiet = tokio::time::sleep(QUIET);
-    tokio::pin!(quiet);
-    loop {
-        tokio::select! {
-            biased;
-            Some(event) = sent.next() => {
-                let kept = event
-                    .r#type
-                    .as_ref()
-                    .is_some_and(|kind| capture.wants(kind, &event.request.url));
-                if kept && in_flight.insert(event.request_id.clone()) {
-                    quiet.as_mut().reset(tokio::time::Instant::now() + QUIET);
-                }
-            }
-            Some(id) = done.next() => {
-                if in_flight.remove(&id) {
-                    quiet.as_mut().reset(tokio::time::Instant::now() + QUIET);
-                }
-            }
-            _ = &mut quiet, if in_flight.is_empty() => return,
-            else => return,
-        }
-    }
-}
-
-fn is_credential(name: &str) -> bool {
-    const WORDS: &[&str] = &[
-        "access",
-        "apikey",
-        "appcheck",
-        "auth",
-        "authorization",
-        "bearer",
-        "cookie",
-        "credential",
-        "credentials",
-        "csrf",
-        "jwt",
-        "key",
-        "passwd",
-        "password",
-        "secret",
-        "session",
-        "sessionid",
-        "sig",
-        "signature",
-        "token",
-        "xsrf",
-    ];
-    let name = name.to_ascii_lowercase();
-    if name == "x-client-data" {
-        return true;
-    }
-    if name.starts_with("access-control-") {
-        return false;
-    }
-    name.split(['-', '_', '.']).any(|word| {
-        WORDS.contains(&word)
-            || ["token", "secret", "password", "apikey"]
-                .iter()
-                .any(|end| word.ends_with(end))
-    })
-}
-
-fn redact_query(url: &str) -> String {
-    let (rest, fragment) = match url.split_once('#') {
-        Some((rest, fragment)) => (rest, Some(fragment)),
-        None => (url, None),
-    };
-    let (base, query) = match rest.split_once('?') {
-        Some((base, query)) => (base, Some(query)),
-        None => (rest, None),
-    };
-    let mut out = base.to_string();
-    if let Some(query) = query {
-        out.push('?');
-        out.push_str(&redact_pairs(query));
-    }
-    if let Some(fragment) = fragment {
-        out.push('#');
-        out.push_str(&redact_pairs(fragment));
-    }
-    out
-}
-
-fn redact_pairs(pairs: &str) -> String {
-    pairs
-        .split('&')
-        .map(|pair| match pair.split_once('=') {
-            Some((name, _)) if is_credential(&percent_decode(name)) => format!("{name}=REDACTED"),
-            _ => pair.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-fn char_floor(text: &str, at: usize) -> usize {
-    (0..=at.min(text.len()))
-        .rev()
-        .find(|&i| text.is_char_boundary(i))
-        .unwrap_or(0)
-}
-
 impl Block {
     fn blocks(self, kind: &ResourceType) -> bool {
         match kind {
@@ -437,123 +109,20 @@ impl Block {
         }
     }
 }
-
-/// What a screenshot captures.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ScreenshotOptions {
-    /// The whole scrollable page instead of the 1280x720 viewport.
-    pub full_page: bool,
-    /// JPEG at quality 80 instead of PNG.
-    pub jpeg: bool,
-}
-
-/// A screenshot of a rendered page.
-#[derive(Debug, Clone)]
-pub struct Screenshot {
-    /// The encoded PNG or JPEG image.
-    pub image: Vec<u8>,
-    /// HTTP status of the page's document.
-    pub status: u16,
-    /// The page's URL after redirects.
-    pub url: String,
-}
-
-impl Screenshot {
-    /// The image in standard base64, as MCP image content carries it.
-    pub fn base64(&self) -> String {
-        base64(&self.image)
-    }
-}
-
-/// A render that kept its network responses; see [`Renderer::capture`].
-#[derive(Debug, Clone)]
-pub struct Captured {
-    pub page: FetchResult,
-    /// The values of the `executeJavascript` steps, the hosted API's `js_results`.
-    pub js_results: Vec<serde_json::Value>,
-    /// The kept responses, in the order they arrived.
-    pub network: Vec<NetworkResponse>,
-}
-
-/// Paper size of a PDF.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Paper {
-    /// US Letter, 8.5x11 inches.
-    #[default]
-    Letter,
-    /// A4, 210x297 mm.
-    A4,
-}
-
-/// How a page is printed to PDF. Start from `PdfOptions::default()` and
-/// set the fields you need.
-#[derive(Debug, Clone, Copy)]
-#[non_exhaustive]
-pub struct PdfOptions {
-    /// Paper size, US Letter by default.
-    pub paper: Paper,
-    /// Turn the paper sideways.
-    pub landscape: bool,
-    /// Print background colors and images, which browsers leave out by default.
-    pub print_background: bool,
-    /// Zoom of the page content, from 0.1 to 2.
-    pub scale: f64,
-}
-
-impl PdfOptions {
-    fn check(&self) -> Result<(), FetchError> {
-        if (0.1..=2.0).contains(&self.scale) {
-            Ok(())
-        } else {
-            Err(FetchError::Build(format!(
-                "PDF scale must be between 0.1 and 2, got {}",
-                self.scale
-            )))
-        }
-    }
-}
-
-impl Default for PdfOptions {
-    fn default() -> Self {
-        Self {
-            paper: Paper::default(),
-            landscape: false,
-            print_background: false,
-            scale: 1.0,
-        }
-    }
-}
-
-/// A rendered page printed to PDF. The file itself went to the writer the
-/// print was given.
-#[derive(Debug, Clone)]
-pub struct Pdf {
-    /// Size of the PDF in bytes.
-    pub bytes: u64,
-    /// HTTP status of the page's document.
-    pub status: u16,
-    /// The page's URL after redirects.
-    pub url: String,
-}
-
-/// A rendered page saved as MHTML: one file with the page and the images,
-/// styles and frames it loaded, which a browser opens offline. The file
-/// itself went to the writer the capture was given.
-#[derive(Debug, Clone)]
-pub struct Mhtml {
-    /// Size of the file in bytes.
-    pub bytes: u64,
-    /// HTTP status of the page's document.
-    pub status: u16,
-    /// The page's URL after redirects.
-    pub url: String,
-}
-
 const SCREENSHOT_VIEWPORT: (i64, i64) = (1280, 720);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Stopped = Arc<Mutex<Option<String>>>;
+
+struct VisitRequest<'a> {
+    url: &'a str,
+    prefetched: Option<Prefetched<'a>>,
+    options: &'a RenderOptions,
+    actions: &'a [Action],
+    capture: Option<&'a NetworkCapture>,
+    viewport: Option<(i64, i64)>,
+    stop: Option<Stopped>,
+}
 
 struct Visited<T> {
     value: T,
@@ -1021,13 +590,15 @@ impl Renderer {
         let start = Instant::now();
         let visited = self
             .visit(
-                url,
-                prefetched,
-                options,
-                actions,
-                capture,
-                None,
-                None,
+                VisitRequest {
+                    url,
+                    prefetched,
+                    options,
+                    actions,
+                    capture,
+                    viewport: None,
+                    stop: None,
+                },
                 async |page| page.content().await,
             )
             .await?;
@@ -1056,13 +627,15 @@ impl Renderer {
         let stop: Stopped = Arc::default();
         let visited = self
             .visit(
-                url,
-                prefetched,
-                options,
-                &[],
-                None,
-                None,
-                Some(stop.clone()),
+                VisitRequest {
+                    url,
+                    prefetched,
+                    options,
+                    actions: &[],
+                    capture: None,
+                    viewport: None,
+                    stop: Some(stop.clone()),
+                },
                 async |page| page.content().await,
             )
             .await;
@@ -1119,18 +692,21 @@ impl Renderer {
             params.format(CaptureScreenshotFormat::Png)
         };
         let params = params.build();
+        let shot_options = RenderOptions {
+            block: Block::default(),
+            ..options.clone()
+        };
         let visited = self
             .visit(
-                url,
-                None,
-                &RenderOptions {
-                    block: Block::default(),
-                    ..options.clone()
+                VisitRequest {
+                    url,
+                    prefetched: None,
+                    options: &shot_options,
+                    actions,
+                    capture: None,
+                    viewport: Some(SCREENSHOT_VIEWPORT),
+                    stop: None,
                 },
-                actions,
-                None,
-                Some(SCREENSHOT_VIEWPORT),
-                None,
                 async move |page| page.screenshot(params).await,
             )
             .await?;
@@ -1191,18 +767,21 @@ impl Renderer {
             .transfer_mode(PrintToPdfTransferMode::ReturnAsStream)
             .generate_tagged_pdf(false)
             .build();
+        let print_options = RenderOptions {
+            block: Block::default(),
+            ..options.clone()
+        };
         let visited = self
             .visit(
-                url,
-                prefetched,
-                &RenderOptions {
-                    block: Block::default(),
-                    ..options.clone()
+                VisitRequest {
+                    url,
+                    prefetched,
+                    options: &print_options,
+                    actions,
+                    capture: None,
+                    viewport: Some(SCREENSHOT_VIEWPORT),
+                    stop: None,
                 },
-                actions,
-                None,
-                Some(SCREENSHOT_VIEWPORT),
-                None,
                 async move |page| Ok(copy_pdf(page, params, out).await),
             )
             .await
@@ -1247,18 +826,21 @@ impl Renderer {
         actions: &[Action],
         out: &mut (dyn std::io::Write + Send),
     ) -> Result<(Mhtml, Vec<serde_json::Value>), FetchError> {
+        let save_options = RenderOptions {
+            block: Block::default(),
+            ..options.clone()
+        };
         let visited = self
             .visit(
-                url,
-                prefetched,
-                &RenderOptions {
-                    block: Block::default(),
-                    ..options.clone()
+                VisitRequest {
+                    url,
+                    prefetched,
+                    options: &save_options,
+                    actions,
+                    capture: None,
+                    viewport: Some(SCREENSHOT_VIEWPORT),
+                    stop: None,
                 },
-                actions,
-                None,
-                Some(SCREENSHOT_VIEWPORT),
-                None,
                 async move |page| Ok(copy_mhtml(page, out).await),
             )
             .await
@@ -1271,29 +853,19 @@ impl Renderer {
         Ok((saved, visited.scripts))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn visit<T>(
         &self,
-        url: &str,
-        prefetched: Option<Prefetched<'_>>,
-        options: &RenderOptions,
-        actions: &[Action],
-        capture: Option<&NetworkCapture>,
-        viewport: Option<(i64, i64)>,
-        stop: Option<Stopped>,
+        req: VisitRequest<'_>,
         read: impl AsyncFnOnce(&chromiumoxide::Page) -> Result<T, chromiumoxide::error::CdpError>,
     ) -> Result<Visited<T>, FetchError> {
         let private = !self.persistent
-            && options
+            && req
+                .options
                 .headers
                 .iter()
                 .any(|(name, _)| name.eq_ignore_ascii_case("cookie"));
         if !private {
-            return self
-                .visit_in(
-                    None, url, prefetched, options, actions, capture, viewport, stop, read,
-                )
-                .await;
+            return self.visit_in(None, req, read).await;
         }
         let context = self
             .browser
@@ -1302,36 +874,26 @@ impl Renderer {
             .map_err(browser_error)?
             .result
             .browser_context_id;
-        let visited = self
-            .visit_in(
-                Some(context.clone()),
-                url,
-                prefetched,
-                options,
-                actions,
-                capture,
-                viewport,
-                stop,
-                read,
-            )
-            .await;
+        let visited = self.visit_in(Some(context.clone()), req, read).await;
         let _ = self.browser.dispose_browser_context(context).await;
         visited
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn visit_in<T>(
         &self,
         context: Option<BrowserContextId>,
-        url: &str,
-        prefetched: Option<Prefetched<'_>>,
-        options: &RenderOptions,
-        actions: &[Action],
-        capture: Option<&NetworkCapture>,
-        viewport: Option<(i64, i64)>,
-        stop: Option<Stopped>,
+        req: VisitRequest<'_>,
         read: impl AsyncFnOnce(&chromiumoxide::Page) -> Result<T, chromiumoxide::error::CdpError>,
     ) -> Result<Visited<T>, FetchError> {
+        let VisitRequest {
+            url,
+            prefetched,
+            options,
+            actions,
+            capture,
+            viewport,
+            stop,
+        } = req;
         let target = crate::url_security::validate_public_http_url(url).await?;
         let url = target.to_string();
         let private = context.is_some();
@@ -1507,6 +1069,7 @@ impl Renderer {
                 .map_err(|e| FetchError::Build(format!("rendering {url}: {e}"))),
             None => Ok(()),
         };
+        let _ = page.execute(blocked_non_http_urls()).await;
         let outcome = tokio::time::timeout(limit, async {
             page.goto(url.as_str()).await.map_err(browser_error)?;
             solved(&page).await?;
@@ -1542,13 +1105,11 @@ impl Renderer {
                             .into(),
                     ));
                 }
-                if final_url.starts_with("http") {
-                    crate::url_security::validate_public_http_url(&final_url)
-                        .await
-                        .map_err(|e| {
-                            FetchError::Build(format!("the actions led to {final_url}: {e}"))
-                        })?;
-                }
+                crate::url_security::validate_public_http_url(&final_url)
+                    .await
+                    .map_err(|e| {
+                        FetchError::Build(format!("the actions led to {final_url}: {e}"))
+                    })?;
             }
             if options.solve && !private {
                 self.keep_clearance(&page, &final_url).await;
@@ -1683,59 +1244,6 @@ impl Renderer {
         self.events.abort();
     }
 }
-
-type OpenProfile = (std::sync::Weak<Browser>, std::path::PathBuf, bool);
-
-static OPEN_PROFILES: Mutex<Vec<OpenProfile>> = Mutex::new(Vec::new());
-
-/// On Unix, when the process gets SIGTERM, shut down every browser it
-/// launched and exit with status 143, so a stopped process leaves no Chrome
-/// running and no profile locked. Call it once, from inside a Tokio runtime.
-#[cfg(unix)]
-pub fn close_profiles_on_terminate() {
-    use tokio::signal::unix::{SignalKind, signal};
-    let Ok(mut terminate) = signal(SignalKind::terminate()) else {
-        return;
-    };
-    tokio::spawn(async move {
-        terminate.recv().await;
-        close_profiles().await;
-        std::process::exit(143);
-    });
-}
-
-/// Shut down every browser this process launched and wait up to five
-/// seconds for each to release its profile, then delete the temporary
-/// profiles, so a process that is about to exit leaves no Chrome running.
-pub async fn close_profiles() {
-    let open = OPEN_PROFILES
-        .lock()
-        .map(|mut open| std::mem::take(&mut *open))
-        .unwrap_or_default();
-    futures_util::future::join_all(
-        open.into_iter()
-            .map(|(browser, dir, persistent)| shut_down(browser, dir, persistent)),
-    )
-    .await;
-}
-
-async fn shut_down(browser: std::sync::Weak<Browser>, dir: std::path::PathBuf, persistent: bool) {
-    let Some(browser) = browser.upgrade() else {
-        return;
-    };
-    let _ = browser.close().await;
-    let lock = dir.join("SingletonLock");
-    for _ in 0..50 {
-        if std::fs::symlink_metadata(&lock).is_err() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    if !persistent {
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
-
 /// Where a [`RenderPool`] gets its browser.
 #[derive(Debug, Clone)]
 pub enum BrowserSource {
@@ -2322,69 +1830,6 @@ impl RenderPool {
         }
     }
 }
-
-async fn keep_public(
-    browser: std::sync::Weak<Browser>,
-    paused: impl futures_util::Stream<Item = Arc<EventRequestPaused>>,
-) {
-    let browser = &browser;
-    paused
-        .for_each_concurrent(None, |event| async move {
-            let Some(browser) = browser.upgrade() else {
-                return;
-            };
-            let id = event.request_id.clone();
-            if is_public(event.request.url.as_str()).await {
-                let _ = browser.execute(ContinueRequestParams::new(id)).await;
-            } else {
-                let _ = browser
-                    .execute(FailRequestParams::new(id, ErrorReason::BlockedByClient))
-                    .await;
-            }
-        })
-        .await;
-}
-
-fn private_address(
-    response: &chromiumoxide::cdp::browser_protocol::network::Response,
-) -> Option<std::net::IpAddr> {
-    response
-        .remote_ip_address
-        .as_deref()
-        .and_then(|ip| ip.trim_matches(['[', ']']).parse().ok())
-        .filter(|ip| crate::url_security::is_blocked_ip(*ip))
-}
-
-async fn is_public(url: &str) -> bool {
-    !url.starts_with("http")
-        || crate::url_security::validate_public_http_url(url)
-            .await
-            .is_ok()
-}
-
-fn same_document(request: &str, target: &Url) -> bool {
-    let Ok(mut request) = Url::parse(request) else {
-        return false;
-    };
-    let mut target = target.clone();
-    request.set_fragment(None);
-    target.set_fragment(None);
-    request == target
-}
-
-fn cookie_domain_matches(domain: &str, host: &str) -> bool {
-    let (domain, host) = (domain.to_ascii_lowercase(), host.to_ascii_lowercase());
-    let bare = domain.trim_start_matches('.');
-    host == bare || (domain.starts_with('.') && host.ends_with(&format!(".{bare}")))
-}
-
-fn host(url: &str) -> Option<String> {
-    Url::parse(url)
-        .ok()?
-        .host_str()
-        .map(str::to_ascii_lowercase)
-}
-
 fn verdict(renders: u32, helped: u32) -> Option<bool> {
     if renders < 3 {
         None
@@ -2396,86 +1841,6 @@ fn verdict(renders: u32, helped: u32) -> Option<bool> {
         None
     }
 }
-
-const INSTALL_PATHS: &[&str] = &[
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-];
-
-fn chrome_executable() -> Option<std::path::PathBuf> {
-    std::env::var_os("WEBCLAW_CHROME")
-        .map(Into::into)
-        .or_else(|| {
-            INSTALL_PATHS
-                .iter()
-                .map(std::path::PathBuf::from)
-                .find(|path| path.exists())
-        })
-        .or_else(|| chromiumoxide::detection::default_executable(Default::default()).ok())
-}
-
-fn chrome_major(text: &str) -> Option<&str> {
-    let (_, version) = text.split_once("Chrome/")?;
-    version
-        .split('.')
-        .next()
-        .filter(|major| !major.is_empty() && major.bytes().all(|b| b.is_ascii_digit()))
-}
-
-fn is_headless_shell(executable: &std::path::Path) -> bool {
-    executable
-        .file_name()
-        .is_some_and(|name| name.to_string_lossy().contains("headless-shell"))
-}
-
-async fn chrome_agent(executable: &std::path::Path) -> Option<String> {
-    if !cfg!(any(target_os = "macos", target_os = "linux")) {
-        return None;
-    }
-    use tokio::io::AsyncReadExt;
-    let mut child = tokio::process::Command::new(executable)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let mut printed = Vec::new();
-    let finished = tokio::time::timeout(Duration::from_secs(2), async {
-        stdout.read_to_end(&mut printed).await?;
-        child.wait().await
-    })
-    .await;
-    if !matches!(finished, Ok(Ok(_))) {
-        let _ = child.kill().await;
-        return None;
-    }
-    agent_for_version(&String::from_utf8_lossy(&printed))
-}
-
-fn agent_for_version(version: &str) -> Option<String> {
-    let number = ["Google Chrome for Testing ", "Google Chrome ", "Chromium "]
-        .iter()
-        .find_map(|name| version.trim_start().strip_prefix(name))?;
-    let major: u32 = number.split('.').next()?.parse().ok()?;
-    let platform = if cfg!(target_os = "macos") {
-        "Macintosh; Intel Mac OS X 10_15_7"
-    } else {
-        "X11; Linux x86_64"
-    };
-    Some(format!(
-        "Mozilla/5.0 ({platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
-    ))
-}
-
 fn settle_floor(http_html: Option<&str>) -> usize {
     http_html.map_or(0, webclaw_core::quality::visible_word_count) + 50
 }
@@ -2552,83 +1917,6 @@ fn percent_decode(text: &str) -> String {
         .next()
         .map_or_else(|| text.to_string(), |(_, v)| v.into_owned())
 }
-
-/// `bytes` in standard base64, as MCP image and resource content carries them.
-pub fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let n =
-            chunk.iter().fold(0u32, |acc, b| (acc << 8) | u32::from(*b)) << (8 * (3 - chunk.len()));
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
-async fn copy_pdf(
-    page: &chromiumoxide::Page,
-    params: PrintToPdfParams,
-    out: &mut (dyn std::io::Write + Send),
-) -> Result<u64, String> {
-    let printed = page.execute(params).await.map_err(|e| match e {
-        chromiumoxide::error::CdpError::Chrome(e) if e.message.contains("Printing failed") => {
-            "Chrome could not print the page: it navigated away while printing, or it is too large to print".to_string()
-        }
-        e => e.to_string(),
-    })?;
-    let handle = printed
-        .result
-        .stream
-        .ok_or("Chrome printed the PDF without a stream")?;
-    let mut bytes = 0;
-    let copied = loop {
-        let mut read = ReadParams::new(handle.clone());
-        read.size = Some(1 << 20);
-        let chunk = match page.execute(read).await {
-            Ok(chunk) => chunk.result,
-            Err(e) => break Err(e.to_string()),
-        };
-        let data = if chunk.base64_encoded == Some(true) {
-            match chromiumoxide::utils::base64::decode(&chunk.data) {
-                Ok(data) => data,
-                Err(e) => break Err(e.to_string()),
-            }
-        } else {
-            chunk.data.into_bytes()
-        };
-        if let Err(e) = out.write_all(&data) {
-            break Err(format!("writing the PDF failed: {e}"));
-        }
-        bytes += data.len() as u64;
-        if chunk.eof {
-            break Ok(bytes);
-        }
-    };
-    let _ = page.execute(CloseParams::new(handle)).await;
-    copied
-}
-
-async fn copy_mhtml(
-    page: &chromiumoxide::Page,
-    out: &mut (dyn std::io::Write + Send),
-) -> Result<u64, String> {
-    let params = CaptureSnapshotParams::builder()
-        .format(CaptureSnapshotFormat::Mhtml)
-        .build();
-    let saved = page.execute(params).await.map_err(|e| e.to_string())?;
-    for chunk in saved.result.data.as_bytes().chunks(1 << 20) {
-        out.write_all(chunk)
-            .map_err(|e| format!("writing the MHTML failed: {e}"))?;
-    }
-    Ok(saved.result.data.len() as u64)
-}
-
 fn timeout_covers(e: FetchError, last: &str) -> FetchError {
     match e {
         FetchError::Build(message) if message.ends_with(" timed out") => {
@@ -2643,127 +1931,58 @@ fn timeout_covers(e: FetchError, last: &str) -> FetchError {
 fn browser_error(e: impl std::fmt::Display) -> FetchError {
     FetchError::Build(format!("browser: {e}"))
 }
-
-const PROFILE_MARKER: &str = ".webclaw-profile";
-
-fn prepare_profile(dir: &std::path::Path, persistent: bool) -> Result<(), String> {
-    if persistent {
-        claim_profile(dir)?;
-    }
-    let default = dir.join("Default");
-    std::fs::create_dir_all(&default).map_err(|e| e.to_string())?;
-    let path = default.join("Preferences");
-    let existing = match std::fs::read(&path) {
-        Ok(bytes) => Some(bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-    };
-    let preferences = without_prediction(existing.as_deref())
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let staged = default.join("Preferences.webclaw");
-    std::fs::write(&staged, preferences)
-        .and_then(|()| std::fs::rename(&staged, &path))
-        .map_err(|e| e.to_string())?;
-    if persistent {
-        let _ = std::fs::remove_dir_all(default.join("Sessions"));
-        let _ = std::fs::remove_dir_all(default.join("Service Worker"));
-    }
-    Ok(())
-}
-
-fn claim_profile(dir: &std::path::Path) -> Result<(), String> {
-    let marker = dir.join(PROFILE_MARKER);
-    let found = match std::fs::symlink_metadata(dir) {
-        Ok(found) => found,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(dir)
-                    .map_err(|e| e.to_string())?;
-            }
-            #[cfg(not(unix))]
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            return std::fs::write(&marker, b"").map_err(|e| e.to_string());
-        }
-        Err(e) => return Err(e.to_string()),
-    };
-    if found.file_type().is_symlink() {
-        return Err("it is a symbolic link; give the directory itself".into());
-    }
-    if !found.is_dir() {
-        return Err("it is not a directory".into());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if found.permissions().mode() & 0o022 != 0 {
-            return Err("other users can write to it; make it private with chmod 700".into());
-        }
-    }
-    if marker.exists() {
-        return Ok(());
-    }
-    let empty = std::fs::read_dir(dir)
-        .map_err(|e| e.to_string())?
-        .next()
-        .is_none();
-    if !empty {
-        return Err(
-            "it is not empty and webclaw did not make it; give webclaw a new or empty directory, \
-             not the profile of a Chrome you browse with"
-                .into(),
-        );
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&marker, b"").map_err(|e| e.to_string())
-}
-
-fn without_prediction(existing: Option<&[u8]>) -> Result<Vec<u8>, String> {
-    let mut preferences = match existing {
-        Some(bytes) => serde_json::from_slice(bytes).map_err(|e| e.to_string())?,
-        None => serde_json::json!({}),
-    };
-    let net = preferences
-        .as_object_mut()
-        .ok_or("not a JSON object")?
-        .entry("net")
-        .or_insert_with(|| serde_json::json!({}));
-    net.as_object_mut()
-        .ok_or("\"net\" is not a JSON object")?
-        .insert("network_prediction_options".into(), 2.into());
-    serde_json::to_vec(&preferences).map_err(|e| e.to_string())
-}
-
-fn launch_error(profile: &std::path::Path, persistent: bool, error: String) -> FetchError {
-    if !persistent {
-        let _ = std::fs::remove_dir_all(profile);
-    }
-    if !persistent || !error.contains("ProcessSingleton") {
-        return browser_error(error);
-    }
-    let owner = std::fs::read_link(profile.join("SingletonLock"))
-        .map(|owner| format!(" (its lock names {})", owner.display()))
-        .unwrap_or_default();
-    FetchError::Build(format!(
-        "the browser profile {} is in use by another browser{owner}, and a profile takes one browser at a time",
-        profile.display()
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::{Prefetched, RenderOptions, Renderer};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn request_guard_fails_closed_on_non_http_schemes() {
+        for url in [
+            "ws://127.0.0.1:9222/devtools",
+            "wss://1.1.1.1/socket",
+            "WS://1.1.1.1/socket",
+            "file:///etc/passwd",
+            "ftp://1.1.1.1/archive.tar.gz",
+            "javascript:alert(1)",
+            "chrome://settings",
+            "devtools://devtools/bundled/inspector.html",
+            "chrome-extension://abcdef/page.html",
+            "view-source:https://1.1.1.1/",
+            "blob:https://1.1.1.1/x",
+            "about:settings",
+            "about:srcdoc",
+            "http://127.0.0.1/",
+            "https://169.254.169.254/latest/meta-data/",
+            "http://[::1]/",
+            "not a url",
+        ] {
+            assert!(!super::is_public(url).await, "{url}");
+        }
+        for url in [
+            "http://1.1.1.1/",
+            "https://1.1.1.1/path",
+            "about:blank",
+            "data:text/plain,hi",
+        ] {
+            assert!(super::is_public(url).await, "{url}");
+        }
+    }
+
+    #[test]
+    fn blocked_url_patterns_cover_non_http_network_schemes() {
+        let params = super::blocked_non_http_urls();
+        let patterns = params.url_patterns.expect("url patterns");
+        for scheme in ["ws://", "wss://", "file://", "ftp://"] {
+            assert!(
+                patterns
+                    .iter()
+                    .any(|p| p.block && p.url_pattern.starts_with(scheme)),
+                "missing block pattern for {scheme}"
+            );
+        }
+    }
 
     #[tokio::test]
     #[ignore = "launches Chrome"]

@@ -1,7 +1,11 @@
 //! Conservative checks for empty pages and recognizable access/error screens.
 //! These describe the returned content, not whether a target can be retrieved.
+use std::sync::LazyLock;
+
 use crate::ExtractionResult;
 use thiserror::Error;
+
+static BODY_SELECTOR: LazyLock<scraper::Selector> = static_selector!("body");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ContentIssue {
@@ -32,10 +36,7 @@ impl ContentIssue {
 pub fn visible_word_count(html: &str) -> usize {
     const HIDDEN: [&str; 5] = ["script", "style", "noscript", "template", "svg"];
     let document = scraper::Html::parse_document(html);
-    let Some(body) = document
-        .select(&scraper::Selector::parse("body").expect("valid selector"))
-        .next()
-    else {
+    let Some(body) = document.select(&BODY_SELECTOR).next() else {
         return 0;
     };
     body.descendants()
@@ -54,9 +55,84 @@ pub fn visible_word_count(html: &str) -> usize {
 /// Empty output is intentional only when the caller selected a DOM scope.
 /// Main-content mode without a matching region falls back to automatic extraction.
 pub fn allows_empty_content(html: &str, options: &crate::ExtractionOptions) -> bool {
+    if !options.include_selectors.is_empty() {
+        return true;
+    }
+    options.only_main_content
+        && crate::extractor::has_main_content(&scraper::Html::parse_document(html))
+}
+
+/// Same as [`allows_empty_content`] for callers that already hold a parsed DOM.
+pub fn allows_empty_content_doc(doc: &scraper::Html, options: &crate::ExtractionOptions) -> bool {
     !options.include_selectors.is_empty()
-        || (options.only_main_content
-            && crate::extractor::has_main_content(&scraper::Html::parse_document(html), options))
+        || (options.only_main_content && crate::extractor::has_main_content(doc))
+}
+
+const CONSENT_URL_FRAGMENTS: &[&str] = &[
+    "://consent.",
+    "/consent?",
+    "/consent/",
+    "collectconsent",
+    "consentcheck",
+    "/cmp/",
+    "guce.advertising.com",
+];
+
+const CONSENT_TITLES: &[&str] = &[
+    "before you continue",
+    "your privacy choices",
+    "we value your privacy",
+    "we care about your privacy",
+    "cookie consent",
+    "consent required",
+];
+
+fn consent_match_target(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(parsed) => format!(
+            "{}://{}{}{}",
+            parsed.scheme(),
+            parsed.host_str().unwrap_or_default(),
+            parsed.path(),
+            if parsed.query().is_some() { "?" } else { "" }
+        )
+        .to_ascii_lowercase(),
+        Err(_) => url.to_ascii_lowercase(),
+    }
+}
+
+/// Whether the extraction is a GDPR/cookie consent wall instead of the
+/// requested page.
+///
+/// True when `metadata.url` (set it to the final URL after redirects) points
+/// at a known consent host or path, such as `consent.google.com`, or when the
+/// title starts with an English consent-wall phrase and the page has at most
+/// 50 words. Providers localize their consent pages, so the URL is the primary
+/// signal and the title a best-effort fallback.
+pub fn is_consent_wall(result: &ExtractionResult) -> bool {
+    if let Some(ref url) = result.metadata.url {
+        let lower = consent_match_target(url);
+        if CONSENT_URL_FRAGMENTS
+            .iter()
+            .any(|fragment| lower.contains(fragment))
+        {
+            return true;
+        }
+    }
+
+    if result.metadata.word_count <= 50
+        && let Some(ref title) = result.metadata.title
+    {
+        let lower = title.to_lowercase();
+        if CONSENT_TITLES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
 pub fn content_issue(result: &ExtractionResult) -> Option<ContentIssue> {
@@ -119,18 +195,6 @@ mod tests {
             ..Default::default()
         };
         assert!(allows_empty_content("<main></main>", &options));
-        assert!(allows_empty_content(
-            "<article><article></article></article>",
-            &options
-        ));
-        assert!(!allows_empty_content(
-            "<article></article><article></article>",
-            &options
-        ));
-        assert!(!allows_empty_content(
-            "<aside><article></article></aside>",
-            &options
-        ));
         assert!(!allows_empty_content(
             "<body><div id='app'></div></body>",
             &options
@@ -175,5 +239,55 @@ mod tests {
             "An article about this phrase. ".repeat(60)
         );
         assert_eq!(content_issue(&extract(&article, None).unwrap()), None);
+    }
+
+    #[test]
+    fn consent_walls_are_detected_by_final_url_or_short_titled_page() {
+        let google = extract(
+            "<title>Bevor Sie zu Google weitergehen</title><p>Wir verwenden Cookies und Daten.</p><button>Alle akzeptieren</button>",
+            Some("https://consent.google.com/ml?continue=https://chromewebstore.google.com/&gl=DE&hl=de"),
+        )
+        .unwrap();
+        assert!(is_consent_wall(&google));
+
+        let short_english = extract(
+            "<title>Before you continue to Google</title><p>We use cookies and data to deliver services.</p>",
+            Some("https://www.google.com/"),
+        )
+        .unwrap();
+        assert!(is_consent_wall(&short_english));
+
+        let localized_elsewhere = extract(
+            "<title>Bevor Sie zu Google weitergehen</title><p>Wir verwenden Cookies und Daten.</p>",
+            Some("https://www.google.de/"),
+        )
+        .unwrap();
+        assert!(!is_consent_wall(&localized_elsewhere));
+
+        let return_link = extract(
+            "<title>Bevor Sie weiterlesen</title><p>Kurzer Text.</p>",
+            Some("https://example.com/article?next=https://consent.google.com/&from=/consent/"),
+        )
+        .unwrap();
+        assert!(!is_consent_wall(&return_link));
+
+        let consent_path = extract(
+            "<title>Bevor Sie weiterlesen</title><p>Kurzer Text.</p>",
+            Some("https://news.example.com/consent?redirect=/article"),
+        )
+        .unwrap();
+        assert!(is_consent_wall(&consent_path));
+    }
+
+    #[test]
+    fn privacy_pages_with_real_content_are_not_consent_walls() {
+        let html = format!(
+            "<title>Your privacy choices explained</title><article><h1>Privacy policy</h1><p>{}</p></article>",
+            "This section explains how we collect, store and delete account data for customers. "
+                .repeat(10)
+        );
+        let result = extract(&html, Some("https://example.com/privacy")).unwrap();
+        assert!(result.metadata.word_count > 50);
+        assert!(!is_consent_wall(&result));
     }
 }

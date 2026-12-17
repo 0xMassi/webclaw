@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
+use super::common::{fetch_json_api, host_of};
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -34,21 +35,13 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
         .ok_or_else(|| FetchError::Build(format!("docker_hub: cannot parse repo from '{url}'")))?;
 
     let api_url = format!("https://hub.docker.com/v2/repositories/{namespace}/{name}");
-    let resp = client.fetch(&api_url).await?;
-    if resp.status == 404 {
-        return Err(FetchError::Build(format!(
-            "docker_hub: repo '{namespace}/{name}' not found"
-        )));
-    }
-    if resp.status != 200 {
-        return Err(FetchError::Build(format!(
-            "docker_hub api returned status {}",
-            resp.status
-        )));
-    }
-
-    let r: RepoResponse = serde_json::from_str(&resp.html)
-        .map_err(|e| FetchError::BodyDecode(format!("docker_hub parse: {e}")))?;
+    let r: RepoResponse = fetch_json_api(
+        client,
+        "docker_hub",
+        &api_url,
+        &format!("repo '{namespace}/{name}'"),
+    )
+    .await?;
 
     Ok(json!({
         "url":               url,
@@ -66,15 +59,6 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
         "status_description":r.status_description,
         "categories":        r.categories,
     }))
-}
-
-fn host_of(url: &str) -> &str {
-    url.split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("")
 }
 
 /// Parse `(namespace, name)` from a Docker Hub URL. The official-image

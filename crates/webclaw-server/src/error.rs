@@ -41,6 +41,8 @@ pub enum ApiError {
 
     #[error("{0}")]
     NotImplemented(String),
+    #[error("request timed out")]
+    Timeout,
 }
 
 impl ApiError {
@@ -66,6 +68,7 @@ impl ApiError {
             Self::Extract(_) | Self::Llm(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
+            Self::Timeout => StatusCode::GATEWAY_TIMEOUT,
         }
     }
 }

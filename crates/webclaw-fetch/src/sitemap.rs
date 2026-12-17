@@ -6,7 +6,10 @@
 /// 3. Recursively resolve sitemap index files
 ///
 /// All HTTP requests go through FetchClient to inherit TLS fingerprinting.
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -23,6 +26,8 @@ use crate::error::FetchError;
 /// more than three levels deep — a top index → per-section index →
 /// per-month index → urlset is already four hops. Three cut those off.
 const MAX_RECURSION_DEPTH: usize = 5;
+const MAX_SITEMAP_INFLATED_BYTES: u64 = 50 * 1024 * 1024;
+const SITEMAP_CONCURRENCY: usize = 8;
 
 /// Common sitemap paths to try when robots.txt doesn't list any.
 const FALLBACK_SITEMAP_PATHS: &[&str] = &[
@@ -115,100 +120,101 @@ pub async fn discover_within(
     }
 
     // Step 3: Fetch and parse each sitemap, handling indexes recursively
-    let mut seen_urls: HashSet<String> = HashSet::new();
-    let mut entries: Vec<SitemapEntry> = Vec::new();
-
-    fetch_sitemaps(
-        client,
-        &sitemap_urls,
-        &mut entries,
-        &mut seen_urls,
-        0,
-        deadline,
-    )
-    .await;
+    let entries = fetch_sitemaps(client, &sitemap_urls, deadline).await;
 
     debug!(total = entries.len(), "sitemap discovery complete");
     Ok(entries)
 }
 
-/// Recursively fetch and parse sitemap URLs, handling both urlsets and indexes.
 async fn fetch_sitemaps(
     client: &FetchClient,
-    urls: &[String],
-    entries: &mut Vec<SitemapEntry>,
-    seen_urls: &mut HashSet<String>,
-    depth: usize,
+    roots: &[String],
     deadline: Option<std::time::Instant>,
-) {
-    if depth > MAX_RECURSION_DEPTH {
-        warn!(depth, "sitemap recursion limit reached, stopping");
-        return;
-    }
+) -> Vec<SitemapEntry> {
+    let mut pending: VecDeque<(Vec<usize>, String)> = roots
+        .iter()
+        .enumerate()
+        .map(|(i, url)| (vec![i], url.clone()))
+        .collect();
+    let mut in_flight = FuturesUnordered::new();
+    let mut parsed: BTreeMap<Vec<usize>, Vec<SitemapEntry>> = BTreeMap::new();
 
-    for sitemap_url in urls {
-        // Stop between fetches rather than being cancelled mid-flight, so
-        // everything parsed so far survives and reaches the caller.
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            debug!(
-                parsed = entries.len(),
-                depth, "sitemap budget spent, returning partial results"
-            );
-            return;
+    loop {
+        while in_flight.len() < SITEMAP_CONCURRENCY
+            && let Some((key, url)) = pending.pop_front()
+        {
+            if key.len() > MAX_RECURSION_DEPTH + 1 {
+                warn!(
+                    depth = key.len() - 1,
+                    "sitemap recursion limit reached, stopping"
+                );
+                continue;
+            }
+            in_flight.push(async move {
+                let xml = fetch_sitemap_xml(client, &url, deadline).await;
+                (key, xml)
+            });
         }
-        debug!(url = %sitemap_url, depth, "fetching sitemap");
-
-        // Fetch raw bytes so gzipped sitemaps survive intact. `fetch` runs
-        // the body through `from_utf8_lossy`, which corrupts binary gzip.
-        let body = match client.fetch_raw(sitemap_url).await {
-            Ok((200, body)) => body,
-            Ok((status, _)) => {
-                debug!(url = %sitemap_url, status, "sitemap not found");
-                continue;
-            }
-            Err(e) => {
-                debug!(url = %sitemap_url, error = %e, "failed to fetch sitemap");
-                continue;
-            }
+        let Some((key, xml)) = in_flight.next().await else {
+            break;
         };
-
-        let xml = match decode_sitemap_body(&body) {
-            Some(xml) => xml,
-            None => {
-                debug!(url = %sitemap_url, "failed to decode sitemap body, skipping");
-                continue;
-            }
+        let Some(xml) = xml else {
+            continue;
         };
-
         match detect_sitemap_type(&xml) {
             SitemapType::UrlSet => {
-                let parsed = parse_urlset(&xml);
-                for entry in parsed {
-                    if seen_urls.insert(entry.url.clone()) {
-                        entries.push(entry);
-                    }
-                }
+                parsed.insert(key, parse_urlset(&xml));
             }
             SitemapType::Index => {
-                let child_urls = parse_sitemap_index(&xml);
-                debug!(count = child_urls.len(), "found child sitemaps in index");
-
-                // Box the recursive call to avoid large future sizes
-                Box::pin(fetch_sitemaps(
-                    client,
-                    &child_urls,
-                    entries,
-                    seen_urls,
-                    depth + 1,
-                    deadline,
-                ))
-                .await;
+                let children = parse_sitemap_index(&xml);
+                debug!(
+                    count = children.len(),
+                    depth = key.len() - 1,
+                    "found child sitemaps in index"
+                );
+                for (i, child) in children.into_iter().enumerate() {
+                    let mut child_key = key.clone();
+                    child_key.push(i);
+                    pending.push_back((child_key, child));
+                }
             }
-            SitemapType::Unknown => {
-                debug!(url = %sitemap_url, "unrecognized sitemap format, skipping");
-            }
+            SitemapType::Unknown => debug!("unrecognized sitemap format, skipping"),
         }
     }
+
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    parsed
+        .into_values()
+        .flatten()
+        .filter(|entry| seen_urls.insert(entry.url.clone()))
+        .collect()
+}
+
+async fn fetch_sitemap_xml(
+    client: &FetchClient,
+    url: &str,
+    deadline: Option<std::time::Instant>,
+) -> Option<String> {
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        debug!(url, "sitemap budget spent, skipping");
+        return None;
+    }
+    let body = match client.fetch_raw_with_retries(url).await {
+        Ok((200, body)) => body,
+        Ok((status, _)) => {
+            debug!(url, status, "sitemap not found");
+            return None;
+        }
+        Err(e) => {
+            debug!(url, error = %e, "failed to fetch sitemap");
+            return None;
+        }
+    };
+    let xml = decode_sitemap_body(&body);
+    if xml.is_none() {
+        debug!(url, "failed to decode sitemap body, skipping");
+    }
+    xml
 }
 
 /// Decode a raw sitemap body into a UTF-8 XML string.
@@ -224,10 +230,19 @@ pub(crate) fn decode_sitemap_body(body: &[u8]) -> Option<String> {
     if body.starts_with(&[0x1f, 0x8b]) {
         use std::io::Read;
 
-        let mut decoder = flate2::read::GzDecoder::new(body);
-        let mut out = String::new();
-        match decoder.read_to_string(&mut out) {
-            Ok(_) => Some(out),
+        let mut buf = Vec::new();
+        match flate2::read::GzDecoder::new(body)
+            .take(MAX_SITEMAP_INFLATED_BYTES + 1)
+            .read_to_end(&mut buf)
+        {
+            Ok(_) if buf.len() as u64 > MAX_SITEMAP_INFLATED_BYTES => {
+                warn!("gzipped sitemap inflates past {MAX_SITEMAP_INFLATED_BYTES} bytes");
+                None
+            }
+            Ok(_) => Some(match String::from_utf8(buf) {
+                Ok(s) => s,
+                Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+            }),
             Err(e) => {
                 warn!(error = %e, "failed to gunzip sitemap body");
                 None
@@ -334,7 +349,8 @@ fn parse_urlset(xml: &str) -> Vec<SitemapEntry> {
     let mut entries = Vec::new();
 
     // State for current <url> element being parsed
-    let mut in_url = false;
+    let mut depth: usize = 0;
+    let mut url_depth = None;
     let mut current_tag: Option<UrlTag> = None;
     let mut loc: Option<String> = None;
     let mut lastmod: Option<String> = None;
@@ -344,25 +360,42 @@ fn parse_urlset(xml: &str) -> Vec<SitemapEntry> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => {
+                depth += 1;
+                let is_url_child = url_depth == Some(depth - 1);
                 let name = e.local_name();
                 match name.as_ref() {
-                    b"url" => {
-                        in_url = true;
+                    b"url" if url_depth.is_none() => {
+                        url_depth = Some(depth);
+                        current_tag = None;
                         loc = None;
                         lastmod = None;
                         priority = None;
                         changefreq = None;
                     }
-                    b"loc" if in_url => current_tag = Some(UrlTag::Loc),
-                    b"lastmod" if in_url => current_tag = Some(UrlTag::LastMod),
-                    b"priority" if in_url => current_tag = Some(UrlTag::Priority),
-                    b"changefreq" if in_url => current_tag = Some(UrlTag::ChangeFreq),
+                    b"loc" if is_url_child => current_tag = Some(UrlTag::Loc),
+                    b"lastmod" if is_url_child => current_tag = Some(UrlTag::LastMod),
+                    b"priority" if is_url_child => current_tag = Some(UrlTag::Priority),
+                    b"changefreq" if is_url_child => current_tag = Some(UrlTag::ChangeFreq),
                     _ => current_tag = None,
                 }
             }
             Ok(Event::Text(ref e)) => {
                 if let Some(ref tag) = current_tag
                     && let Some(text) = crate::xml::decode_text(e)
+                {
+                    append_url_text(
+                        tag,
+                        &text,
+                        &mut loc,
+                        &mut lastmod,
+                        &mut priority,
+                        &mut changefreq,
+                    );
+                }
+            }
+            Ok(Event::CData(ref e)) => {
+                if let Some(ref tag) = current_tag
+                    && let Ok(text) = e.xml10_content()
                 {
                     append_url_text(
                         tag,
@@ -390,7 +423,7 @@ fn parse_urlset(xml: &str) -> Vec<SitemapEntry> {
             }
             Ok(Event::End(ref e)) => {
                 let name = e.local_name();
-                if name.as_ref() == b"url" && in_url {
+                if name.as_ref() == b"url" && url_depth == Some(depth) {
                     if let Some(url) = loc.take().map(|value| value.trim().to_string())
                         && !url.is_empty()
                     {
@@ -401,9 +434,10 @@ fn parse_urlset(xml: &str) -> Vec<SitemapEntry> {
                             change_freq: changefreq.take().map(|value| value.trim().to_string()),
                         });
                     }
-                    in_url = false;
+                    url_depth = None;
                 }
                 current_tag = None;
+                depth = depth.saturating_sub(1);
             }
             Ok(Event::Eof) => break,
             Err(e) => {
@@ -468,6 +502,11 @@ fn parse_sitemap_index(xml: &str) -> Vec<String> {
             }
             Ok(Event::Text(ref e)) => {
                 if in_loc && let Some(text) = crate::xml::decode_text(e) {
+                    current_loc.push_str(&text);
+                }
+            }
+            Ok(Event::CData(ref e)) => {
+                if in_loc && let Ok(text) = e.xml10_content() {
                     current_loc.push_str(&text);
                 }
             }
@@ -636,6 +675,69 @@ mod tests {
         assert_eq!(
             parse_sitemap_index(index),
             ["https://example.com/sitemap?a=1&b=2"]
+        );
+    }
+
+    #[test]
+    fn urlset_preserves_cdata_and_adjacent_text() {
+        let xml = r#"<urlset><url>
+<loc>https://example.com/<![CDATA[search?a=1&b=2]]>&amp;c=3</loc>
+<lastmod><![CDATA[2026-11-17]]></lastmod>
+<priority><![CDATA[0.8]]></priority>
+<changefreq><![CDATA[daily]]></changefreq>
+</url></urlset>"#;
+        let entries = parse_sitemap_xml(xml);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].url, "https://example.com/search?a=1&b=2&c=3");
+        assert_eq!(entries[0].last_modified.as_deref(), Some("2026-11-17"));
+        assert_eq!(entries[0].priority, Some(0.8));
+        assert_eq!(entries[0].change_freq.as_deref(), Some("daily"));
+    }
+
+    #[test]
+    fn urlset_ignores_nested_extension_fields() {
+        for image_loc in [
+            "https://example.com/image?a=1&amp;b=2",
+            "<![CDATA[https://example.com/image?a=1&b=2]]>",
+        ] {
+            let xml = format!(
+                r#"<urlset xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">
+<url>
+<loc>https://example.com/page?a=1&amp;b=2</loc>
+<lastmod>2026-11-17</lastmod>
+<priority>0.8</priority>
+<changefreq>daily</changefreq>
+<image:image>
+<image:loc>{image_loc}</image:loc>
+<lastmod><![CDATA[2000-01-01]]></lastmod>
+<priority>0.1</priority>
+<changefreq>never</changefreq>
+</image:image>
+</url>
+<url><loc><![CDATA[https://example.com/next]]></loc></url>
+</urlset>"#
+            );
+            let entries = parse_sitemap_xml(&xml);
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0].url, "https://example.com/page?a=1&b=2");
+            assert_eq!(entries[0].last_modified.as_deref(), Some("2026-11-17"));
+            assert_eq!(entries[0].priority, Some(0.8));
+            assert_eq!(entries[0].change_freq.as_deref(), Some("daily"));
+            assert_eq!(entries[1].url, "https://example.com/next");
+            assert_eq!(entries[1].last_modified, None);
+        }
+    }
+
+    #[test]
+    fn sitemap_index_preserves_cdata_urls() {
+        let xml = r#"<sitemapindex><sitemap>
+<loc><![CDATA[https://example.com/sitemap?a=1&b=2&amp;c=3]]></loc>
+</sitemap></sitemapindex>"#;
+        let entries = parse_sitemap_xml(xml);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].url,
+            "https://example.com/sitemap?a=1&b=2&amp;c=3"
         );
     }
 
@@ -854,9 +956,133 @@ mod tests {
     }
 
     #[test]
+    fn gzip_bomb_is_refused_at_the_inflate_cap() {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder
+            .write_all(&vec![b' '; MAX_SITEMAP_INFLATED_BYTES as usize + 1])
+            .unwrap();
+        let gz = encoder.finish().unwrap();
+        assert!(gz.len() < 2 * 1024 * 1024);
+        assert!(decode_sitemap_body(&gz).is_none());
+    }
+
+    #[test]
     fn decode_corrupt_gzip_returns_none() {
         // Starts with gzip magic but the rest is garbage -> inflate fails.
         let bad = [0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef];
         assert!(decode_sitemap_body(&bad).is_none());
+    }
+
+    async fn serve_sitemaps(robots: &'static str) -> FetchClient {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    while !buffer.ends_with(b"\r\n\r\n") {
+                        let mut chunk = [0; 1024];
+                        let n = socket.read(&mut chunk).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        buffer.extend_from_slice(&chunk[..n]);
+                    }
+                    let request = String::from_utf8_lossy(&buffer).to_string();
+                    let target = request.split_whitespace().nth(1).unwrap_or("/");
+                    let path = target.strip_prefix("http://example.com").unwrap_or(target);
+                    let body = match path {
+                        "/robots.txt" => robots.to_string(),
+                        "/index.xml" => format!(
+                            "<sitemapindex><sitemap><loc>http://example.com/stall-child.xml</loc></sitemap>{}</sitemapindex>",
+                            (0..12)
+                                .map(|n| format!(
+                                    "<sitemap><loc>http://example.com/child-{n}.xml</loc></sitemap>"
+                                ))
+                                .collect::<String>()
+                        ),
+                        stall if stall.starts_with("/stall") => {
+                            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                            String::new()
+                        }
+                        child => {
+                            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                            let n = child.trim_start_matches("/child-").trim_end_matches(".xml");
+                            format!(
+                                "<urlset><url><loc>http://example.com/page-{n}</loc></url></urlset>"
+                            )
+                        }
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        FetchClient::new(crate::FetchConfig {
+            proxy: Some(proxy),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    fn pages(entries: &[SitemapEntry]) -> Vec<String> {
+        entries.iter().map(|e| e.url.clone()).collect()
+    }
+
+    fn expected_pages() -> Vec<String> {
+        (0..12)
+            .map(|n| format!("http://example.com/page-{n}"))
+            .collect()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local TCP sockets and public DNS"]
+    async fn child_sitemaps_load_in_parallel_past_a_stalled_sibling() {
+        let client = serve_sitemaps("Sitemap: http://example.com/index.xml\n").await;
+        let entries = discover_within(
+            &client,
+            "http://example.com",
+            Some(std::time::Duration::from_secs(2)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pages(&entries), expected_pages());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local TCP sockets and public DNS"]
+    async fn a_stalled_root_sitemap_leaves_time_for_an_index_children() {
+        let client = serve_sitemaps(
+            "Sitemap: http://example.com/stall.xml\nSitemap: http://example.com/index.xml\n",
+        )
+        .await;
+        let entries = discover_within(
+            &client,
+            "http://example.com",
+            Some(std::time::Duration::from_secs(2)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pages(&entries), expected_pages());
+    }
+
+    #[test]
+    fn decode_sitemap_body_handles_non_utf8_gzip_lossily() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(b"<urlset><url><loc>https://example.com/\xff</loc></url></urlset>")
+            .unwrap();
+        let compressed = gz.finish().unwrap();
+
+        let decoded = decode_sitemap_body(&compressed).expect("lossy UTF-8 gzip should decode");
+        assert!(decoded.contains("https://example.com/"));
     }
 }

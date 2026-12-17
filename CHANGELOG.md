@@ -5,8 +5,111 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.7.11] - 2026-12-16
+
+### Added
+- **MCP `usage` tool.** It shows the cloud account behind `WEBCLAW_API_KEY`: plan, credits used and remaining this period, bonus and purchased credits, and research runs.
+- **MCP `scrape` says when a call went through the cloud API.** A call that the cloud API served, and so spent credits, ends with a note saying so. Local calls are unchanged.
+- **`include_paths` and `exclude_paths` on the MCP `crawl` and `map` tools**, with the same glob rules as the CLI's `--include-paths` and `--exclude-paths`.
+
 ### Fixed
-- `--research` now uses the cloud base set in `WEBCLAW_API_URL`, like every other cloud call. Before, it always went to the production API.
+- **MCP `scrape` and `screenshot` no longer require `actions`.** Their published input schemas listed `actions` as required, so strict MCP clients refused calls without it. Only `url` is required now.
+- **A proxy pool now retries through a different proxy.** With `--proxy-file` (or any `proxy_pool`), a fetch that fails on a network error, a 403, a 408 or 429, or a 500/502-504/520-524/530 is retried straight away through up to two other proxies from the pool before webclaw gives up. A single exit still retries once after a pause and keeps a 403, which the same address would only get again. Sitemap downloads, which had no retry, now follow the same rule; `FetchClient::fetch_raw` itself stays a single attempt for callers that run their own fallback. The classification is public as `webclaw_fetch::Failure`, so other callers can apply the same rule.
+- **YouTube transcripts come back in the video's spoken language.** On videos with dubbed audio tracks every caption track is auto-generated, and the `youtube_video` extractor took the first one, often Arabic. It now follows the caption track YouTube pairs with the default audio track, and falls back to the first manual track, then the first track.
+
+## [0.7.10] - 2026-12-16
+
+Security release. It also carries the hardening tagged as v0.7.9, which was never published.
+
+### Security
+- **Size caps on compressed documents.** The parts webclaw reads from DOCX and XLSX files, gzip sitemaps and PDF streams compressed only with Flate (up to four stacked layers, each capped, and truncated streams counted up to where they fail) are measured as they inflate and refused past a fixed cap, and PDF extracted text is capped too. PDFs that stay encrypted after the empty-password attempt are refused instead of parsed.
+- **Bounded work on hostile HTML.** Table padding and rowspans are capped, and several scans that grew with the square of the page size are now linear.
+- **The CLI and MCP server no longer load `.env` or `proxies.txt` from the current directory.** They read `~/.webclaw/.env`, or the file named in `WEBCLAW_ENV_FILE`. `setup.sh` writes its config there, and refuses a config folder that another account could change or replace.
+- **Self-hosted REST server limits.** Crawls stop at 500 pages and depth 10, batches at 100 URLs, at most `WEBCLAW_MAX_CONCURRENCY` requests run at once, and each request has a 300 s deadline. Streamed batch responses hold their slot until they finish, the client disconnects, or the deadline cuts them off, whether or not the client keeps reading. The server refuses to start without an API key on a non-loopback address unless `WEBCLAW_ALLOW_OPEN_PUBLIC=1`.
+- **Browser sessions in the MCP server need an operator opt-in** (`WEBCLAW_ALLOW_SESSION_ACCESS=1`) before they run page scripts or keep credential headers.
+- **`npx @webclaw/mcp` verifies the binary checksum** and refuses to run when it cannot. A cached binary for the pinned release is re-checked on every run; with `WEBCLAW_MCP_VERSION` set to another release, the downloaded archive is checked against that release's published checksums. A binary named by `WEBCLAW_MCP_BIN` is run as given, without a checksum check.
+- **Inline script evaluation is opt-in** in `webclaw-server` (`WEBCLAW_ALLOW_INLINE_JS=1`).
+- **Local rendering blocks non-HTTP schemes** and re-checks the final URL after page actions.
+- **LLM provider responses are read under a byte cap**, and page content is clipped before it is sent.
+- **Self-hosting templates bind to loopback** and run the container as a non-root user.
+- Dependency updates, including `calamine` 0.39.
+
+## [0.7.8] - 2026-12-14
+
+### Fixed
+- Reddit thread extraction now preserves full permalinks when a feed is unavailable, normalizes JSON links, and checks that the returned post matches the requested thread. Deleted comments are marked more consistently.
+
+## [0.7.7] - 2026-12-08
+
+### Changed
+- **Updated default browser TLS profiles with browser-accurate header ordering.** `webclaw-fetch` now preserves browser header wire order across all profiles and updates the default Chrome, Firefox, and Safari profiles to current browser versions.
+- **SSRF DNS checks share a short-TTL validated IP cache.** `url_security::validate_public_http_url` and `wreq`'s `PublicDnsResolver` now share one SSRF-validated lookup per host instead of resolving DNS twice on every request.
+- **Faster pure HTML extraction with lower allocation overhead.** `webclaw-core` now runs inline on Unix without cloning the HTML buffer or spawning an 8 MB thread per call (keeping a zero-clone scoped 8 MB thread on Windows), writes markdown through a single `MdBuf` buffer, skips redundant ancestor noise checks during top-down traversal, and uses allocation-free ASCII case-insensitive noise matching.
+
+### Fixed
+- **Improved HTTP reliability on publishers that reject direct navigations.** `fetch_smart` now retries eligible HTTP 403 responses before failing.
+- **CJK word counts and minimal-page shells extract accurately.** `word_count` now counts CJK/Kana/Hangul characters individually instead of treating unspaced paragraphs as one word, and unscoped pages without `<main>`/`<article>` that yield under 20 words recover short visible `<header>`/`<footer>` copy.
+- **Binary files fail fast instead of downloading in full.** Scraping a URL that serves an installer, archive, image or other binary file used to download the whole file before rejecting it, which could take longer than the caller's timeout on large files. webclaw now stops as soon as the response is clearly an image, audio, video or font file, or its first kilobyte holds binary data, with "the target is a binary file (<type>), not a page or document". PDFs, Word, Excel and CSV files are still extracted as before.
+- **PDFs with a slightly off cross-reference offset open.** Some PDFs point their cross-reference table at the line break just before it. These failed with "invalid file trailer"; webclaw now corrects the offset and reads the text.
+## [0.7.6] - 2026-12-02
+
+### Added
+- **The MCP `research` tool returns a job ID right away.** It used to wait up to ten minutes inside one tool call, so MCP clients timed out and lost the job. `research` now returns `{job_id, status: "running"}`, and the new `research_status` tool reports the job's progress and returns the report once it is done.
+- **A running extraction can be stopped.** `ExtractionOptions::cancel` takes a `webclaw_core::CancelToken`. Call `cancel()` on a clone from any thread and the extraction returns `ExtractError::Cancelled` instead of running to the end. A service can now drop the work of a request whose client already left. `ExtractionOptions` gained this field, so struct literals need `cancel: None` or `..Default::default()`.
+
+### Fixed
+- **The MCP server reads PDFs and other documents.** `scrape`, `extract` and `summarize` failed with "Extraction failed: no content found" on every local PDF. They now extract the document the same way the CLI does.
+- **The MCP server uses `WEBCLAW_API_KEY` for sites behind bot protection.** The Trustpilot, Amazon, Etsy, eBay and Substack extractors asked for the key even when it was set. They now fall back to the cloud API as `webclaw vertical` does.
+- **Letter-spaced PDF headings come out as words.** A heading set with tracking read "P U BL I S HED : D E C EMBER"; it now reads "PUBLISHED: DECEMBER". Body text is unchanged, and horizontally compressed text keeps its word gaps.
+- **Crawl and map path filters match sections deep in the site.** A pattern without wildcards, such as `/reasonable-adjustments`, or one that starts with `*`, such as `*reasonable-adjustments*`, now matches anywhere in the path. Both used to return zero pages when the section sat several folders deep. Anchored patterns such as `/docs/**` and `/api/*` match as before.
+- **The crawler skips malformed links.** Links such as `http://:name@example.org`, with a username, a password or no host, are no longer queued and fetched.
+- **Reddit pages that refuse the request report the block.** A blocked Reddit page came back as HTTP 404, so callers treated it as missing and never retried another way. It now comes back as the block it is, and a page that is really gone still returns 404. Fallback fetches of `/top/?t=all` and `/search?q=...` also keep their query instead of landing on the default listing.
+- **Seers cookie banners are removed.** With main content on, some pages returned only the Seers consent banner. The banner is now dropped, and its headings no longer come back during heading recovery.
+- **Cancelling an extraction also stops HTML parsing.** With a `CancelToken` in `ExtractionOptions`, the page is parsed in 16 KB pieces and the token is checked between them. A cancelled extraction of a deeply nested page used to finish the whole parse first, which can take minutes. Without a token, parsing is unchanged.
+- **The converter's work on deeply nested or unclosed tags now grows with the page instead of exploding.** Tables, lists, content scoring, the noise filter, heading and footer recovery, `<noscript>` fallbacks and JSON-LD parsing each re-read large parts of the page for every element. A 400 KB body with thousands of unclosed tags, such as a JSON API response that escapes its end tags as `<\/td>`, took minutes and gigabytes of memory, and deeply nested lists or links overflowed the stack. On 302 saved real pages, 295 extract byte-for-byte as before; the other 7 drop text the old recovery steps added by mistake: cookie-consent vendor names turned into `##` headings, and paragraphs copied in italics above a later heading. HTML parsing itself is still slow on extreme nesting (about 1 s for 16,000 unclosed levels); a cancelled extraction now stops it.
+- **JSON responses come back as JSON.** A body served as `application/json` or `+json` is returned as sent, in a fenced block, instead of being parsed as an HTML page.
+
+## [0.7.5] - 2026-11-23
+
+### Added
+- **The MCP `scrape` tool returns a page's full HTML with `format: "raw_html"`.** Markdown leaves out what sits outside the readable content: meta tags, JSON-LD and data in inline scripts, such as a product price in a meta tag or a gallery in script JSON. `raw_html` returns the fetched or rendered page source instead, from a local fetch, a browser render or the hosted API. `citations` and `chunk` work on markdown, so the tool rejects them with `raw_html`. `webclaw_fetch::cloud::smart_fetch` now fills `content.raw_html` with the whole page when `"rawHtml"` is among the requested formats, and with no API key it returns that page source instead of an error when the page has no readable text.
+- **`webclaw_core::is_consent_wall` tells a GDPR/cookie consent page apart from the page you asked for.** It reads the final URL (`consent.google.com` and other known consent hosts and paths) and, for short pages, the title. The CLI used to keep this check to itself; it now calls the shared function, so services built on `webclaw-core` can flag the same pages. CLI behaviour is unchanged.
+
+### Fixed
+- Sitemap URL lists preserve CDATA URLs and metadata, and indexes preserve CDATA URLs, including literal ampersands. Nested extension fields no longer alter page entries.
+- **`only_main_content` keeps every item on listing pages.** It took the first `<article>` on the page, so a catalogue that wraps each product in its own `<article>` (books.toscrape.com, for one) came back with 1 of 20 items. A `<main>` or `role="main"` element now wins when the page has one; otherwise several `<article>` elements are extracted together through their closest shared container. A page with a single `<article>` extracts as before.
+- **Sitemap discovery loads child sitemaps 8 at a time.** It fetched them one by one, so a large sitemap index or a site without a `Sitemap:` line in robots.txt ran out of time after a few sitemaps and returned a handful of URLs. The URLs found are the same; they arrive several times faster.
+- **Collapsed sections that hold a data table are extracted again.** Since 0.7.0 webclaw drops content a page hides, so hidden text can't slip instructions into what an LLM reads. That also dropped collapsed sections such as a download list behind a closed tab, so extraction from those pages came back empty. A hidden block now stays when it holds a table with at least three rows of filled cells. Hidden text, menus, single rows and empty template tables are still dropped.
+
+## [0.7.4] - 2026-11-11
+
+### Security
+- **The self-hosted REST server refuses requests from other websites when it runs without an API key.** A web page could call a `webclaw-server` running on your machine in open mode, directly or through DNS rebinding, and read the responses. In open mode the server now answers 403 when a request's `Origin` is not a localhost address, or when its `Host` is not localhost while the server listens on loopback, and CORS allows only localhost origins. Nothing changes when `WEBCLAW_API_KEY` is set. If you run an open-mode server behind a reverse proxy under your own domain, set an API key. Thanks to Liam Giannini for the report.
+
+## [0.7.3] - 2026-11-10
+
+### Fixed
+- **MCP tools load in Claude Code when the server starts slowly.** Claude Code first asks the server what it supports and falls back to the classic handshake when the answer comes late, which `npx` on Windows can cause. The server then refused the tool list with "request _meta is missing or has malformed required fields". It now accepts both, so the tools load either way.
+- **Large files on slow connections finish downloading.** A response that was still arriving when the time budget ran out was cut off and reported as unreachable. A download now keeps going as long as data keeps arriving, up to 60 seconds in total. A server that sends nothing still times out at the usual budget.
+- **PDF extraction uses less memory.** webclaw kept two parsed copies of a PDF while reading its text and now keeps one. Peak memory on large PDFs dropped by a third or more in our tests.
+
+## [0.7.2] - 2026-11-04
+
+### Fixed
+- **The MCP `scrape` tool says when a page needs JavaScript.** In a `webclaw-mcp` built without the `browser` feature and run without `WEBCLAW_API_KEY`, a page that builds its content with scripts still comes back as fetched, followed by a one-line notice that it needs JavaScript and how to get it rendered.
+- **The prebuilt MCP server renders through the hosted API.** The prebuilt `webclaw-mcp` binaries have no local browser, so `render: "always"`, `wait_for`, `solve` and `actions` on `scrape` and the `screenshot` tool used to fail with a build error even when `WEBCLAW_API_KEY` was set. With a key they now run through the hosted API; `screenshot` returns PNG images that way. Without a key they return one error that says how to get rendering. `capture_network`, cookies on a rendered page, JPEG, PDF and MHTML captures, and the `nth`, `all`, `repeat` and scroll `selector` step options still need a build with `--features browser`, and the error says so.
+
+## [0.7.1] - 2026-11-03
+
+### Fixed
+- **Claude replies work with current models.** The Anthropic client reads the first text block of a reply and no longer sends `temperature`, which current Claude models reject.
+- **Reddit works again.** Threads, subreddits, listings and search are read from Reddit's public feeds. Threads return the post and up to 500 comments. Scores and reply nesting are not available this way, so `score` is `null` and comments come back as a flat list.
+- **Substack posts come back whole.** The `substack_post` vertical's `body_text` was only the first paragraph; it is now the text of the whole post.
+- **Fake-IP DNS no longer blocks every page.** `WEBCLAW_ALLOW_CIDRS` (comma-separated CIDRs or addresses) lets webclaw fetch private or reserved ranges you list, such as `198.18.0.0/15` handed out by TUN-mode proxies, in the CLI, the MCP server and the self-hosted server. Loopback, link-local, multicast and cloud metadata addresses stay blocked whatever it lists. Unset, nothing changes.
+- **YouTube transcripts.** The `youtube_video` vertical returns `transcript` (`lang`, timed `segments`, joined `text`). The caption URLs in YouTube's web page answer with an empty body, so `caption_tracks` now lists URLs from YouTube's app player API, which can be fetched. When that API does not answer, `transcript` is `null` and the page's URLs are kept.
+- **Reddit comment scores.** The `reddit` vertical fills `score` for the first page of a thread's comments from Reddit's server-rendered comment tree. Comments past the first page and the post itself still have `score: null`.
+- **Pages streamed by React servers keep their content.** Sites built with streaming server rendering send the page body in hidden blocks that the browser reveals right away. Since 0.7.0 those blocks were dropped as hidden text, so such pages came back empty or missing their main section.
+- **A rate-limited page gets its retry again.** Since 0.7.0 a 429 or 5xx whose `Retry-After` did not fit the time budget came back with no retry. It now retries after the short pause, as 0.6 did, and still waits the full `Retry-After` when it fits.
 
 ## [0.7.0] - 2026-10-19
 
@@ -320,7 +423,7 @@ Thanks to Nenad Oric (`@devnen`) for the report and patch work in PR #43.
 ## [0.5.7] — 2026-04-30
 
 ### Security
-- Hardened server-side URL fetching against SSRF by rejecting private/internal IP ranges and unsafe redirect targets across CLI, MCP, and the self-hosted REST server. Thanks to KairoKid / dodge1218 (vonbrubeck@gmail.com) for the responsible report.
+- Hardened server-side URL fetching against SSRF by rejecting private/internal IP ranges and unsafe redirect targets across CLI, MCP, and the self-hosted REST server. Thanks to KairoKid (`@dodge1218`) for the responsible report.
 
 ### Docs
 - README header now uses an `<h1>webclaw</h1>` instead of an `<h3>` slogan. The repo had no heading-level brand anchor before, only a banner image, so search engines indexing the README were missing the canonical brand signal. The new heading is what GitHub renders as the title of the page and what Google co-ranks with webclaw.io.

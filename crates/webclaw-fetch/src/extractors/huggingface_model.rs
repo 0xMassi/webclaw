@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
+use super::common::{fetch_json_api, host_of};
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -67,26 +68,8 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
     })?;
 
     let api_url = format!("https://huggingface.co/api/models/{owner}/{name}");
-    let resp = client.fetch(&api_url).await?;
-    if resp.status == 404 {
-        return Err(FetchError::Build(format!(
-            "hf model: '{owner}/{name}' not found"
-        )));
-    }
-    if resp.status == 401 {
-        return Err(FetchError::Build(format!(
-            "hf model: '{owner}/{name}' requires authentication (gated repo)"
-        )));
-    }
-    if resp.status != 200 {
-        return Err(FetchError::Build(format!(
-            "hf api returned status {}",
-            resp.status
-        )));
-    }
-
-    let m: ModelInfo = serde_json::from_str(&resp.html)
-        .map_err(|e| FetchError::BodyDecode(format!("hf api parse: {e}")))?;
+    let m: ModelInfo =
+        fetch_json_api(client, "hf model", &api_url, &format!("'{owner}/{name}'")).await?;
 
     // Surface a flat file list — full siblings can be hundreds of entries
     // for big repos. We keep it as-is because callers want to know about
@@ -120,15 +103,6 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
         "file_count":      m.siblings.len(),
         "files":           files,
     }))
-}
-
-fn host_of(url: &str) -> &str {
-    url.split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("")
 }
 
 fn parse_owner_name(url: &str) -> Option<(String, String)> {

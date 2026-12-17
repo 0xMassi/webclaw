@@ -366,6 +366,7 @@ webclaw/
 | `ORCAROUTER_BASE_URL` | OrcaRouter 接口地址（默认 https://api.orcarouter.ai/v1） |
 | `WEBCLAW_PROXY` | 单个代理 URL |
 | `WEBCLAW_PROXY_FILE` | 代理池文件 |
+| `WEBCLAW_ALLOW_CIDRS` | 逗号分隔的 CIDR 或 IP，允许抓取这些私有或保留地址，例如 TUN 模式代理的 fake-IP DNS 把所有域名解析到 `198.18.0.0/15` 时设为该网段。MCP 服务器请写在其 `env` 中。回环、链路本地、组播和云元数据地址始终被拦截 |
 
 ---
 
@@ -420,6 +421,21 @@ URL:
       详见<a href="examples/proxy-backed-crawling/#using-coldproxy">代理支持爬取指南</a>，了解如何把 ColdProxy 接入 webclaw。
     </td>
   </tr>
+  <tr>
+    <td align="center">
+      <a href="https://byteful.com/?utm_source=github&utm_medium=github-sponsor&utm_campaign=webclaw_github_sponsorship">
+        <img src="./assets/sponsors/byteful-banner.png" alt="Byteful" width="720" />
+      </a>
+    </td>
+  </tr>
+  <tr>
+    <td>
+      <a href="https://byteful.com/?utm_source=github&utm_medium=github-sponsor&utm_campaign=webclaw_github_sponsorship"><strong>Byteful</strong></a> 作为基础设施合作伙伴支持 webclaw。
+      Byteful 提供合规来源的住宅、移动、ISP 与数据中心代理，以及抓取与 AI 自动化工具。
+      使用优惠码 <code>WEBCLAW10</code>，住宅代理可享 9 折。
+      详见<a href="examples/proxy-backed-crawling/#using-byteful">代理支持爬取指南</a>，了解如何把 Byteful 代理接入 webclaw。
+    </td>
+  </tr>
 </table>
 
 ---
@@ -452,14 +468,14 @@ URL:
   </tr>
   <tr>
     <td width="340" align="center">
-      <a href="https://mangoproxy.com/?utm_source=github&utm_medium=partner&utm_campaign=0xmassi">
+      <a href="https://mangoproxy.com/prod-isp-static/?utm_source=0xmassi&utm_medium=partner&utm_campaign=0xmassi_github">
         <img src="./assets/sponsors/mangoproxy-banner.png" alt="MangoProxy" width="300" />
       </a>
     </td>
     <td>
       <strong>MangoProxy</strong> 提供覆盖 200+ 地区的住宅、ISP、数据中心与移动代理，背靠 9000 万+ IP 池，
       支持 HTTP 与 SOCKS5，为大规模网页抓取与数据采集提供高稳定性。在
-      <a href="https://mangoproxy.com/?utm_source=github&utm_medium=partner&utm_campaign=0xmassi">mangoproxy.com</a>
+      <a href="https://mangoproxy.com/prod-isp-static/?utm_source=0xmassi&utm_medium=partner&utm_campaign=0xmassi_github">mangoproxy.com</a>
       使用优惠码 <code>0XMASSI</code> 享 ISP（静态）代理 8% 折扣。
     </td>
   </tr>
@@ -482,6 +498,17 @@ URL:
       <ul>
         <li><code>WEBCLAW</code> - 享 10% 折扣</li>
       </ul>
+    </td>
+  </tr>
+  <tr>
+    <td width="340" align="center">
+      <a href="https://niuproxy.com/?utm_source=webclaw&amp;utm_medium=webclaw&amp;ref=webclaw">
+        <img src="./assets/sponsors/niuproxy-banner-20261209.png" alt="NiuProxy" width="300" />
+      </a>
+    </td>
+    <td>
+      <p><a href="https://niuproxy.com/?utm_source=webclaw&amp;utm_medium=webclaw&amp;ref=webclaw"><strong>NiuProxy</strong></a>: 覆盖 190+ 国家和地区的全球代理解决方案。轮换住宅代理 Plus 低至 $0.20/GB（100TB）或 $0.25/GB（10TB）。</p>
+      <p>使用优惠码 <code>webclaw80</code>，所有充值享 20% 折扣。</p>
     </td>
   </tr>
 </table>

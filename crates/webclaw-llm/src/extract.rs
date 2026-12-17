@@ -18,26 +18,7 @@ pub async fn extract_json(
          Schema:\n```json\n{}\n```",
         serde_json::to_string_pretty(schema).unwrap_or_else(|_| schema.to_string())
     );
-
-    let request = CompletionRequest {
-        model: model.unwrap_or_default().to_string(),
-        messages: vec![
-            Message {
-                role: "system".into(),
-                content: system,
-            },
-            Message {
-                role: "user".into(),
-                content: content.to_string(),
-            },
-        ],
-        temperature: Some(0.0),
-        max_tokens: None,
-        json_mode: true,
-    };
-
-    let response = provider.complete(&request).await?;
-    parse_json_response(&response)
+    extract_with_system(content, system, provider, model).await
 }
 
 /// Extract information using a natural language prompt.
@@ -53,7 +34,15 @@ pub async fn extract_with_prompt(
          Return ONLY valid JSON. No explanations, no markdown, no commentary.\n\n\
          Instructions: {prompt}"
     );
+    extract_with_system(content, system, provider, model).await
+}
 
+async fn extract_with_system(
+    content: &str,
+    system: String,
+    provider: &dyn LlmProvider,
+    model: Option<&str>,
+) -> Result<serde_json::Value, LlmError> {
     let request = CompletionRequest {
         model: model.unwrap_or_default().to_string(),
         messages: vec![
@@ -63,7 +52,7 @@ pub async fn extract_with_prompt(
             },
             Message {
                 role: "user".into(),
-                content: content.to_string(),
+                content: crate::clip_content(content),
             },
         ],
         temperature: Some(0.0),
@@ -77,7 +66,7 @@ pub async fn extract_with_prompt(
 
 /// Parse an LLM response string as JSON. Handles common edge cases:
 /// - Thinking tags (`<think>...</think>`)
-/// - Markdown code fences (```json ... ```)
+/// - Markdown code fences (```json / ```JSON / ``` ... ```)
 /// - Leading/trailing whitespace
 fn parse_json_response(response: &str) -> Result<serde_json::Value, LlmError> {
     // Strip thinking tags before any JSON parsing — providers already do this,
@@ -85,22 +74,27 @@ fn parse_json_response(response: &str) -> Result<serde_json::Value, LlmError> {
     let cleaned = strip_thinking_tags(response);
     let trimmed = cleaned.trim();
 
-    // Strip markdown code fences if present
-    let json_str = if trimmed.starts_with("```") {
-        let without_opener = trimmed
-            .strip_prefix("```json")
-            .or_else(|| trimmed.strip_prefix("```"))
-            .unwrap_or(trimmed);
-        without_opener
-            .strip_suffix("```")
-            .unwrap_or(without_opener)
-            .trim()
+    // Strip markdown code fences (```json\n...\n```, ```json {...}```, ```{...}```) if present.
+    let json_str = if let Some(after_ticks) = trimmed.strip_prefix("```") {
+        let body = if let Some(tag_end) = after_ticks.find(|c: char| !c.is_ascii_alphanumeric()) {
+            let tag = &after_ticks[..tag_end];
+            if !tag.is_empty() && after_ticks.as_bytes()[tag_end].is_ascii_whitespace() {
+                &after_ticks[tag_end..]
+            } else {
+                after_ticks
+            }
+        } else {
+            after_ticks
+        };
+        body.trim().strip_suffix("```").unwrap_or(body).trim()
     } else {
         trimmed
     };
 
-    serde_json::from_str(json_str)
-        .map_err(|e| LlmError::InvalidJson(format!("{e} — raw response: {response}")))
+    serde_json::from_str(json_str).map_err(|e| {
+        let preview = crate::providers::truncate_for_error(response, 500);
+        LlmError::InvalidJson(format!("{e} — raw response: {preview}"))
+    })
 }
 
 #[cfg(test)]
@@ -120,6 +114,18 @@ mod tests {
         let response = "```json\n{\"key\": \"value\"}\n```";
         let result = parse_json_response(response).unwrap();
         assert_eq!(result["key"], "value");
+    }
+
+    #[test]
+    fn parse_json_with_inline_and_untagged_code_fences() {
+        let untagged = "```{\"a\":1,\n\"b\":2}\n```";
+        let r1 = parse_json_response(untagged).unwrap();
+        assert_eq!(r1["a"], 1);
+        assert_eq!(r1["b"], 2);
+
+        let inline = "```json {\"a\":1}```";
+        let r2 = parse_json_response(inline).unwrap();
+        assert_eq!(r2["a"], 1);
     }
 
     #[test]
@@ -147,6 +153,21 @@ mod tests {
         let response = "<think>let me think</think>\n```json\n{\"key\": \"value\"}\n```";
         let result = parse_json_response(response).unwrap();
         assert_eq!(result["key"], "value");
+    }
+
+    #[test]
+    fn parse_json_with_uppercase_code_fence_and_caps_error_preview() {
+        let response = "```JSON\n{\"upper\": true}\n```";
+        let result = parse_json_response(response).unwrap();
+        assert_eq!(result["upper"], true);
+
+        let huge = "x".repeat(5_000);
+        let err = parse_json_response(&huge).unwrap_err().to_string();
+        assert!(
+            err.len() < 700,
+            "error preview should stay bounded: {}",
+            err.len()
+        );
     }
 
     #[tokio::test]

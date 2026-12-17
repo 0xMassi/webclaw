@@ -9,6 +9,8 @@ use crate::clean::strip_thinking_tags;
 use crate::error::LlmError;
 use crate::provider::{CompletionRequest, LlmProvider};
 
+use super::shared_http_client;
+
 pub struct OllamaProvider {
     client: reqwest::Client,
     base_url: String,
@@ -19,18 +21,16 @@ impl OllamaProvider {
     pub fn new(base_url: Option<String>, model: Option<String>) -> Self {
         let base_url = base_url
             .or_else(|| std::env::var("OLLAMA_HOST").ok())
-            .unwrap_or_else(|| "http://localhost:11434".into());
+            .unwrap_or_else(|| "http://localhost:11434".into())
+            .trim_end_matches('/')
+            .to_string();
 
         let default_model = model
             .or_else(|| std::env::var("OLLAMA_MODEL").ok())
             .unwrap_or_else(|| "qwen3:8b".into());
 
         Self {
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(120))
-                .connect_timeout(Duration::from_secs(10))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+            client: shared_http_client(),
             base_url,
             default_model,
         }
@@ -75,23 +75,21 @@ impl LlmProvider for OllamaProvider {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            let safe_text = text.chars().take(500).collect::<String>();
+            let safe_text = super::error_snippet(resp).await;
             return Err(LlmError::ProviderError(format!(
                 "ollama returned {status}: {safe_text}"
             )));
         }
 
-        // Cap response body size to defend against adversarial payloads
-        // or a runaway local model streaming gigabytes.
         let json = super::response_json_capped(resp).await?;
 
         let raw = json["message"]["content"]
             .as_str()
             .map(String::from)
             .ok_or_else(|| {
+                let preview = super::truncate_for_error(&json.to_string(), 500);
                 LlmError::InvalidJson(format!(
-                    "missing message.content in ollama response: {json}"
+                    "missing message.content in ollama response: {preview}"
                 ))
             })?;
 
@@ -149,7 +147,6 @@ mod tests {
     #[test]
     #[ignore = "mutates process env; run with --test-threads=1"]
     fn env_var_fallback() {
-        // SAFETY: #[ignore]d and run only with --test-threads=1, so no other thread reads the env.
         unsafe {
             std::env::set_var("OLLAMA_HOST", "http://remote:11434");
             std::env::set_var("OLLAMA_MODEL", "mistral:7b");
@@ -159,7 +156,6 @@ mod tests {
         assert_eq!(provider.base_url, "http://remote:11434");
         assert_eq!(provider.default_model, "mistral:7b");
 
-        // SAFETY: #[ignore]d and run only with --test-threads=1, so no other thread reads the env.
         unsafe {
             std::env::remove_var("OLLAMA_HOST");
             std::env::remove_var("OLLAMA_MODEL");

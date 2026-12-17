@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
+use super::github_common::{fetch_github_json, is_github_host, path_segments};
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -20,17 +21,7 @@ pub const INFO: ExtractorInfo = ExtractorInfo {
 };
 
 pub fn matches(url: &str) -> bool {
-    let host = url
-        .split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("");
-    if host != "github.com" && host != "www.github.com" {
-        return false;
-    }
-    parse_pr(url).is_some()
+    is_github_host(url) && parse_pr(url).is_some()
 }
 
 pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchError> {
@@ -39,26 +30,13 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
     })?;
 
     let api_url = format!("https://api.github.com/repos/{owner}/{repo}/pulls/{number}");
-    let resp = client.fetch(&api_url).await?;
-    if resp.status == 404 {
-        return Err(FetchError::Build(format!(
-            "github_pr: pull request '{owner}/{repo}#{number}' not found"
-        )));
-    }
-    if resp.status == 403 {
-        return Err(FetchError::Build(
-            "github_pr: rate limited (60/hour unauth). Set GITHUB_TOKEN for 5,000/hour.".into(),
-        ));
-    }
-    if resp.status != 200 {
-        return Err(FetchError::Build(format!(
-            "github api returned status {}",
-            resp.status
-        )));
-    }
-
-    let p: PullRequest = serde_json::from_str(&resp.html)
-        .map_err(|e| FetchError::BodyDecode(format!("github pr parse: {e}")))?;
+    let p: PullRequest = fetch_github_json(
+        client,
+        "github_pr",
+        &api_url,
+        &format!("pull request '{owner}/{repo}#{number}'"),
+    )
+    .await?;
 
     Ok(json!({
         "url":            url,
@@ -92,9 +70,7 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
 }
 
 fn parse_pr(url: &str) -> Option<(String, String, u64)> {
-    let path = url.split("://").nth(1)?.split_once('/').map(|(_, p)| p)?;
-    let stripped = path.split(['?', '#']).next()?.trim_end_matches('/');
-    let segs: Vec<&str> = stripped.split('/').filter(|s| !s.is_empty()).collect();
+    let segs = path_segments(url)?;
     // /{owner}/{repo}/pull/{number} (or /pulls/{number} variant)
     if segs.len() < 4 {
         return None;

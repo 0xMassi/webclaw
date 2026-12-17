@@ -1,12 +1,21 @@
+//! webclaw-core: Pure HTML content extraction engine for LLMs.
+//!
+//! Takes raw HTML + optional URL, returns structured content
+//! (metadata, markdown, plain text, links, images, code blocks).
+//! Zero network dependencies — WASM-compatible by design.
+#![cfg_attr(
+    not(test),
+    deny(clippy::exit, clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
+
+#[macro_use]
+mod macros;
+
 pub mod brand;
+pub mod cancel;
 pub mod chunk;
 pub mod citations;
 pub(crate) mod data_island;
-/// webclaw-core: Pure HTML content extraction engine for LLMs.
-///
-/// Takes raw HTML + optional URL, returns structured content
-/// (metadata, markdown, plain text, links, images, code blocks).
-/// Zero network dependencies — WASM-compatible by design.
 pub mod diff;
 pub mod domain;
 pub mod endpoints;
@@ -25,11 +34,13 @@ pub mod reddit;
 pub mod select;
 pub mod structured_data;
 pub mod tables;
+pub(crate) mod text;
 pub mod types;
 pub mod xpath;
 pub mod youtube;
 
 pub use brand::BrandIdentity;
+pub use cancel::CancelToken;
 pub use chunk::{Chunk, chunk};
 pub use citations::{to_citations, to_citations_after};
 pub use diff::{ChangeStatus, ContentDiff, MetadataChange};
@@ -40,6 +51,7 @@ pub use find::{
 };
 pub use focus::{PageWords, Question, Relevance, focus, focus_extraction};
 pub use llm::to_llm_text;
+pub use quality::is_consent_wall;
 pub use select::{SelectError, select, select_records};
 pub use tables::{Table, tables};
 pub use types::{
@@ -47,8 +59,26 @@ pub use types::{
 };
 pub use xpath::{select_xpath, select_xpath_records};
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use scraper::Html;
 use url::Url;
+
+static INLINE_JS_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Enable or disable inline QuickJS evaluation during HTML extraction.
+///
+/// Enabled by default when the `quickjs` feature is compiled in; server builds
+/// should disable it unless operators explicitly opt in.
+pub fn set_inline_js_enabled(enabled: bool) {
+    INLINE_JS_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns whether inline QuickJS evaluation is active for this process.
+pub fn inline_js_enabled() -> bool {
+    cfg!(all(feature = "quickjs", not(target_arch = "wasm32")))
+        && INLINE_JS_ENABLED.load(Ordering::Relaxed)
+}
 
 /// Extract structured content from raw HTML.
 ///
@@ -70,30 +100,30 @@ pub fn extract(html: &str, url: Option<&str>) -> Result<ExtractionResult, Extrac
 ///
 /// On `wasm32`, threads are unavailable (`std::thread::spawn` panics at
 /// runtime), so extraction runs inline on the caller's stack.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(windows)]
 pub fn extract_with_options(
     html: &str,
     url: Option<&str>,
     options: &ExtractionOptions,
 ) -> Result<ExtractionResult, ExtractError> {
     // The default main-thread stack on Windows is 1 MB, which can overflow
-    // on deeply nested pages.  Spawn a worker thread with 8 MB to be safe.
+    // on deeply nested pages. Use a scoped 8 MB worker thread that borrows
+    // `html` without cloning it.
     const STACK_SIZE: usize = 8 * 1024 * 1024; // 8 MB
 
-    let html = html.to_string();
-    let url = url.map(|u| u.to_string());
-    let options = options.clone();
-
-    std::thread::Builder::new()
-        .stack_size(STACK_SIZE)
-        .spawn(move || extract_with_options_inner(&html, url.as_deref(), &options))
-        .map_err(|_| ExtractError::NoContent)?
-        .join()
-        .unwrap_or(Err(ExtractError::NoContent))
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(STACK_SIZE)
+            .spawn_scoped(scope, || extract_with_options_inner(html, url, options))
+            .map_err(|_| ExtractError::NoContent)?
+            .join()
+            .unwrap_or(Err(ExtractError::NoContent))
+    })
 }
 
-/// WASM has no threads; run extraction directly on the caller's stack.
-#[cfg(target_arch = "wasm32")]
+/// Unix (8 MB default stack) and WASM (no threads) run extraction directly on
+/// the caller's stack with zero thread-spawn or clone overhead.
+#[cfg(not(windows))]
 pub fn extract_with_options(
     html: &str,
     url: Option<&str>,
@@ -107,44 +137,47 @@ fn extract_with_options_inner(
     url: Option<&str>,
     options: &ExtractionOptions,
 ) -> Result<ExtractionResult, ExtractError> {
+    let _scope = cancel::enter(options.cancel.clone());
+    if cancel::requested() {
+        return Err(ExtractError::Cancelled);
+    }
+    let result = extract_uncancelled(html, url, options);
+    if cancel::requested() {
+        return Err(ExtractError::Cancelled);
+    }
+    result
+}
+
+fn extract_uncancelled(
+    html: &str,
+    url: Option<&str>,
+    options: &ExtractionOptions,
+) -> Result<ExtractionResult, ExtractError> {
     if html.is_empty() {
         return Err(ExtractError::NoContent);
     }
 
-    // Explicit DOM selection must also constrain recovery and specialized parsers.
     let has_selectors =
         !options.include_selectors.is_empty() || !options.exclude_selectors.is_empty();
 
-    // Reddit fast path: parse old.reddit.com HTML directly.
-    // The fetch layer rewrites all Reddit hosts to old.reddit.com before
-    // calling extract, so we always get stable server-rendered HTML here.
     if let Some(u) = url
-        && !has_selectors
-        && !options.only_main_content
         && reddit::is_reddit_url(u)
     {
         if let Some(result) = reddit::try_extract(html, u) {
             return Ok(result);
         }
-        // A recognised comment thread that we couldn't parse (Reddit markup
-        // change, or a block/challenge page) — don't fall through to generic
-        // extraction, which would emit Reddit nav/sidebar chrome. Listings
-        // and profiles (no `/comments/`) intentionally fall through below.
         if u.contains("/comments/") {
             return Err(ExtractError::NoContent);
         }
     }
 
-    // YouTube fast path: if the URL is a YouTube video page, try extracting
-    // structured metadata from ytInitialPlayerResponse before DOM scoring.
-    // This gives LLMs a clean, structured view of video metadata.
     if let Some(u) = url
         && !has_selectors
         && !options.only_main_content
         && youtube::is_youtube_url(u)
         && let Some(yt_md) = youtube::try_extract(html)
     {
-        let doc = Html::parse_document(html);
+        let doc = cancel::parse_document(html);
         let mut meta = metadata::extract(&doc, url);
         meta.word_count = extractor::word_count(&yt_md);
 
@@ -177,51 +210,40 @@ fn extract_with_options_inner(
         });
     }
 
-    let mut doc = Html::parse_document(html);
-    noise::strip_hidden(&mut doc);
-
     let base_url = url
         .map(|u| Url::parse(u).map_err(|_| ExtractError::InvalidUrl(u.to_string())))
         .transpose()?;
 
-    // Metadata from <head>
+    let mut doc = cancel::parse_document(html);
+    noise::strip_hidden(&mut doc);
+
     let mut meta = metadata::extract(&doc, url);
 
-    // Main content extraction (Readability-style scoring + markdown conversion)
     let mut content = extractor::extract_content(&doc, base_url.as_ref(), options);
-    // Use the higher of plain_text and markdown word counts.
-    // Some pages (headings + links) have content in markdown but empty plain_text.
     let pt_wc = extractor::word_count(&content.plain_text);
     let md_wc = extractor::word_count(&content.markdown);
     meta.word_count = pt_wc.max(md_wc);
 
-    // Never widen a selected main region, even when it is empty or very short.
     let scoped = !options.include_selectors.is_empty()
-        || (options.only_main_content && extractor::has_main_content(&doc, options));
+        || (options.only_main_content && extractor::has_main_content(&doc));
 
-    // Strategy 2: if scored extraction is sparse (<200 words) AND the page has
-    // significantly more visible text, retry with include_selectors: ["body"].
-    // This bypasses the readability scorer entirely — catches blogs, pricing
-    // pages, and modern sites where no single element scores well.
     if meta.word_count < 200 && !scoped {
         let body_opts = ExtractionOptions {
             include_selectors: vec!["body".to_string()],
             exclude_selectors: options.exclude_selectors.clone(),
             only_main_content: false,
             include_raw_html: false,
+            cancel: options.cancel.clone(),
         };
         let body_content = extractor::extract_content(&doc, base_url.as_ref(), &body_opts);
         let body_wc = extractor::word_count(&body_content.plain_text)
             .max(extractor::word_count(&body_content.markdown));
-        // Use body extraction if it captures significantly more content (>2x)
         if body_wc > meta.word_count * 2 && body_wc > 50 {
             content = body_content;
             meta.word_count = body_wc;
         }
     }
 
-    // Fallback: if DOM extraction was sparse, try JSON data islands
-    // (React SPAs, Next.js, Contentful CMS embed page data in <script> tags)
     if !scoped
         && !has_selectors
         && let Some(island_md) = data_island::try_extract(&doc, meta.word_count, &content.markdown)
@@ -231,11 +253,8 @@ fn extract_with_options_inner(
         meta.word_count = extractor::word_count(&content.markdown);
     }
 
-    // QuickJS: execute inline <script> tags to capture JS-assigned data blobs
-    // (e.g., window.__PRELOADED_STATE__, self.__next_f). This supplements the
-    // static JSON data island extraction above with runtime-evaluated data.
     #[cfg(all(feature = "quickjs", not(target_arch = "wasm32")))]
-    if !scoped && !has_selectors && js_eval::has_js_candidate_data(html) {
+    if !scoped && !has_selectors && inline_js_enabled() && js_eval::has_js_candidate_data(html) {
         let blobs = js_eval::extract_js_data_from_doc(&doc);
         if !blobs.is_empty() {
             let js_text = js_eval::extract_readable_text(&blobs);
@@ -247,17 +266,55 @@ fn extract_with_options_inner(
         }
     }
 
-    // Derive both text formats from the final content, including recovered sections.
+    if !scoped && !has_selectors && !extractor::has_main_content(&doc) && meta.word_count < 20 {
+        let mut recovered = Vec::new();
+        static MINIMAL_FALLBACK_SEL: std::sync::LazyLock<scraper::Selector> =
+            static_selector!("header h1, header p, footer p");
+        for el in doc.select(&MINIMAL_FALLBACK_SEL) {
+            if noise::is_consent(el)
+                || el
+                    .ancestors()
+                    .filter_map(scraper::ElementRef::wrap)
+                    .any(noise::is_consent)
+            {
+                continue;
+            }
+            let text = el
+                .text()
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let wc = extractor::word_count(&text);
+            if (2..=40).contains(&wc)
+                && !content.markdown.contains(&text)
+                && !recovered.contains(&text)
+            {
+                recovered.push(text);
+            }
+            if recovered.len() >= 5 {
+                break;
+            }
+        }
+        if !recovered.is_empty() {
+            if !content.markdown.is_empty() {
+                content.markdown.push_str("\n\n");
+            }
+            content.markdown.push_str(&recovered.join("\n\n"));
+            meta.word_count = extractor::word_count(&content.markdown);
+        }
+    }
+
     content.plain_text = markdown::strip_markdown(&content.markdown);
 
-    // Domain detection from URL patterns and DOM heuristics
     let domain_type = domain::detect(url, html);
     let domain_data = Some(DomainData { domain_type });
 
-    // Structured data: JSON-LD + __NEXT_DATA__ + SvelteKit data islands
     let mut structured_data = structured_data::extract_json_ld(html);
     structured_data.extend(structured_data::extract_next_data(html));
     structured_data.extend(structured_data::extract_sveltekit(html));
+    structured_data.extend(structured_data::extract_product_meta(&doc));
+    structured_data.extend(structured_data::extract_magento_gallery(&doc));
 
     Ok(ExtractionResult {
         metadata: meta,
@@ -290,9 +347,7 @@ pub fn page_links(html: &str, base_url: &str) -> Vec<String> {
         .collect()
 }
 
-static ANCHORS: std::sync::LazyLock<scraper::Selector> = std::sync::LazyLock::new(|| {
-    scraper::Selector::parse("a[href]").expect("selector literal is valid")
-});
+static ANCHORS: std::sync::LazyLock<scraper::Selector> = static_selector!("a[href]");
 
 /// A link on a page with the words a reader sees on and around it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -341,6 +396,8 @@ pub fn page_anchors(html: &str, base_url: &str) -> Vec<Anchor> {
     let mut anchors = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut targets = std::collections::HashSet::new();
+    let mut contexts: std::collections::HashMap<ego_tree::NodeId, String> =
+        std::collections::HashMap::new();
     for (n, a) in doc.select(&ANCHORS).enumerate() {
         let Some(mut url) = a
             .value()
@@ -372,9 +429,14 @@ pub fn page_anchors(html: &str, base_url: &str) -> Vec<Anchor> {
                 .filter_map(scraper::ElementRef::wrap)
                 .find(|e| BLOCKS.contains(&e.value().name()))
                 .map(|e| {
-                    let mut words = String::new();
-                    block_words(*e, &mut words);
-                    words.trim_end().to_string()
+                    contexts
+                        .entry(e.id())
+                        .or_insert_with(|| {
+                            let mut words = String::new();
+                            block_words(*e, &mut words);
+                            words.trim_end().to_string()
+                        })
+                        .clone()
                 })
                 .unwrap_or_default(),
         };
@@ -386,12 +448,19 @@ pub fn page_anchors(html: &str, base_url: &str) -> Vec<Anchor> {
 }
 
 fn block_words(node: ego_tree::NodeRef<'_, scraper::Node>, out: &mut String) {
-    for child in node.children() {
+    let mut stack = vec![node.children()];
+    while let Some(children) = stack.last_mut() {
+        let Some(child) = children.next() else {
+            stack.pop();
+            continue;
+        };
+        if out.len() >= ANCHOR_CONTEXT_CHARS {
+            return;
+        }
         match child.value() {
-            _ if out.len() >= ANCHOR_CONTEXT_CHARS => return,
             scraper::Node::Text(text) => push_words(out, text),
             scraper::Node::Element(e) if matches!(e.name(), "ul" | "ol" | "dl" | "table") => {}
-            _ => block_words(child, out),
+            _ => stack.push(child.children()),
         }
     }
 }
@@ -425,6 +494,12 @@ fn push_words(out: &mut String, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deeply_nested_anchor_context_does_not_overflow_the_stack() {
+        let html = format!("<p>{}<a href=\"/x\">x</a></p>", "<span>".repeat(200_000));
+        assert_eq!(page_anchors(&html, "https://e.com/").len(), 1);
+    }
 
     #[test]
     fn page_links_takes_every_visible_anchor() {
@@ -761,6 +836,7 @@ mod tests {
 
         let options = ExtractionOptions {
             include_raw_html: true,
+            cancel: None,
             ..Default::default()
         };
         let result = extract_with_options(html, None, &options).unwrap();
@@ -922,5 +998,39 @@ mod tests {
             inner.content.markdown, threaded.content.markdown,
             "wasm path and threaded path must produce identical content"
         );
+    }
+
+    #[test]
+    fn inline_js_toggle_gates_quickjs_evaluation() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_inline_js_enabled(true);
+            }
+        }
+        let _reset = Reset;
+        let html = r#"<html><body><p>Static copy.</p><script>
+            window.__PRELOADED_STATE__ = {
+                article: { description: "Dynamic script payload that should only appear when inline JS is allowed." }
+            };
+        </script></body></html>"#;
+
+        set_inline_js_enabled(false);
+        assert!(!inline_js_enabled());
+        let disabled = extract(html, None).unwrap();
+        assert!(!disabled.content.markdown.contains("Dynamic script payload"));
+
+        set_inline_js_enabled(true);
+        let enabled = extract(html, None).unwrap();
+        #[cfg(all(feature = "quickjs", not(target_arch = "wasm32")))]
+        {
+            assert!(inline_js_enabled());
+            assert!(enabled.content.markdown.contains("Dynamic script payload"));
+        }
+        #[cfg(not(all(feature = "quickjs", not(target_arch = "wasm32"))))]
+        {
+            assert!(!inline_js_enabled());
+            assert!(!enabled.content.markdown.contains("Dynamic script payload"));
+        }
     }
 }

@@ -1,8 +1,5 @@
-//! Reddit structured extractor — parses old.reddit.com HTML.
-//!
-//! Fetches old.reddit.com (stable server-rendered HTML, no JS required)
-//! and delegates parsing to `webclaw_core::reddit`. Returns a typed JSON
-//! value with `{ url, post, comments }` structure.
+//! Fetch a Reddit thread by its original permalink, preserving the post and
+//! visible comments. Feed results can be supplemented with comment scores.
 
 use serde_json::Value;
 
@@ -13,7 +10,7 @@ use crate::fetcher::Fetcher;
 pub const INFO: ExtractorInfo = ExtractorInfo {
     name: "reddit",
     label: "Reddit thread",
-    description: "Returns post + nested comment tree with scores, authors, and timestamps.",
+    description: "Returns the post and up to 500 comments with authors and timestamps, and scores for the first page of comments.",
     url_patterns: &[
         "https://www.reddit.com/r/*/comments/*",
         "https://reddit.com/r/*/comments/*",
@@ -26,25 +23,27 @@ pub fn matches(url: &str) -> bool {
 }
 
 pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchError> {
-    let fetch_url = crate::reddit::to_old_reddit_url(url);
-    let resp = client.fetch(&fetch_url).await?;
-    if resp.status != 200 {
-        return Err(FetchError::Build(format!(
-            "reddit: unexpected status {}",
-            resp.status
-        )));
-    }
+    // Passing the shortened feed URL here would lose the slug before
+    // the fetcher can fall back to the full page.
+    let resp = client.fetch_reddit_thread(url).await?;
+    FetchError::check_status(resp.status)?;
 
-    let thread = webclaw_core::reddit::try_extract_thread(&resp.html, url).ok_or_else(|| {
-        FetchError::BodyDecode(
-            "reddit: page structure not recognised — is this a thread URL?".into(),
-        )
-    })?;
+    let mut thread =
+        webclaw_core::reddit::try_extract_thread(&resp.html, url).ok_or_else(|| {
+            FetchError::BodyDecode("reddit: response did not contain the requested thread".into())
+        })?;
+    if !thread.comments.is_empty()
+        && thread.comments.iter().all(|c| c.score.is_none())
+        && let Some(tree) = crate::reddit::to_comments_url(url)
+        && let Ok(scored) = client.fetch(&tree).await
+        && scored.status == 200
+    {
+        webclaw_core::reddit::apply_comment_scores(&mut thread, &scored.html);
+    }
 
     serde_json::to_value(&thread)
         .map_err(|e| FetchError::BodyDecode(format!("reddit: serialisation error: {e}")))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -56,6 +55,54 @@ mod tests {
         ));
         assert!(matches("https://old.reddit.com/r/rust/comments/abc123/x/"));
         assert!(matches("https://reddit.com/r/rust/comments/abc/x"));
+    }
+
+    struct RecordedReddit {
+        tree_status: u16,
+    }
+
+    #[async_trait::async_trait]
+    impl Fetcher for RecordedReddit {
+        async fn fetch(&self, url: &str) -> Result<crate::client::FetchResult, FetchError> {
+            let (file, status) = if url.contains("/svc/shreddit/") {
+                ("thread-scored-comments.html", self.tree_status)
+            } else {
+                assert_eq!(url, THREAD);
+                ("thread-scored.atom", 200)
+            };
+            Ok(crate::client::FetchResult {
+                html: std::fs::read_to_string(format!(
+                    "../webclaw-core/testdata/reddit-feed/{file}"
+                ))
+                .unwrap(),
+                document_bytes: None,
+                status,
+                url: url.to_string(),
+                headers: http::HeaderMap::new(),
+                elapsed: std::time::Duration::ZERO,
+            })
+        }
+    }
+
+    const THREAD: &str = "https://www.reddit.com/r/rust/comments/1x9w6by/hey_rustaceans_got_an_easy_question_ask_here/";
+
+    #[tokio::test]
+    async fn thread_comments_carry_scores() {
+        let v = extract(&RecordedReddit { tree_status: 200 }, THREAD)
+            .await
+            .unwrap();
+        assert_eq!(v["comments"][2]["score"], 3);
+        assert_eq!(v["comments"][5]["score"], 5);
+        assert!(v["comments"][6]["score"].is_null());
+    }
+
+    #[tokio::test]
+    async fn blocked_comment_tree_keeps_the_feed_thread() {
+        let v = extract(&RecordedReddit { tree_status: 403 }, THREAD)
+            .await
+            .unwrap();
+        assert_eq!(v["comments"].as_array().unwrap().len(), 7);
+        assert!(v["comments"][2]["score"].is_null());
     }
 
     #[test]

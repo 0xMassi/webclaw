@@ -45,6 +45,12 @@ pub trait Fetcher: Send + Sync {
     /// Extractors branch on response status and body shape.
     async fn fetch(&self, url: &str) -> Result<FetchResult, FetchError>;
 
+    /// Fetch a thread from its original permalink. Managed fetchers already
+    /// handle feed selection and page fallback as part of their normal fetch.
+    async fn fetch_reddit_thread(&self, url: &str) -> Result<FetchResult, FetchError> {
+        self.fetch(url).await
+    }
+
     /// Fetch with additional request headers. Needed for endpoints
     /// that authenticate via a specific header (Instagram's
     /// `x-ig-app-id`, for example). Default implementation routes to
@@ -57,6 +63,22 @@ pub trait Fetcher: Send + Sync {
         _headers: &[(&str, &str)],
     ) -> Result<FetchResult, FetchError> {
         self.fetch(url).await
+    }
+
+    /// POST `body` as JSON with additional request headers and return the
+    /// response like [`Self::fetch`]. Needed for JSON APIs that only answer
+    /// POST (YouTube's player API, for one). The default implementation
+    /// refuses, so implementers without POST support stay functional and
+    /// the extractors that call it fall back.
+    async fn post_json(
+        &self,
+        url: &str,
+        _body: &str,
+        _headers: &[(&str, &str)],
+    ) -> Result<FetchResult, FetchError> {
+        Err(FetchError::Build(format!(
+            "this fetcher does not send POST requests ({url})"
+        )))
     }
 
     /// Optional cloud-escalation client for antibot bypass. Returning
@@ -112,12 +134,25 @@ impl<T: Fetcher + ?Sized> Fetcher for &T {
         (**self).fetch(url).await
     }
 
+    async fn fetch_reddit_thread(&self, url: &str) -> Result<FetchResult, FetchError> {
+        (**self).fetch_reddit_thread(url).await
+    }
+
     async fn fetch_with_headers(
         &self,
         url: &str,
         headers: &[(&str, &str)],
     ) -> Result<FetchResult, FetchError> {
         (**self).fetch_with_headers(url, headers).await
+    }
+
+    async fn post_json(
+        &self,
+        url: &str,
+        body: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<FetchResult, FetchError> {
+        (**self).post_json(url, body, headers).await
     }
 
     fn cloud(&self) -> Option<&CloudClient> {
@@ -150,12 +185,25 @@ impl<T: Fetcher + ?Sized> Fetcher for std::sync::Arc<T> {
         (**self).fetch(url).await
     }
 
+    async fn fetch_reddit_thread(&self, url: &str) -> Result<FetchResult, FetchError> {
+        (**self).fetch_reddit_thread(url).await
+    }
+
     async fn fetch_with_headers(
         &self,
         url: &str,
         headers: &[(&str, &str)],
     ) -> Result<FetchResult, FetchError> {
         (**self).fetch_with_headers(url, headers).await
+    }
+
+    async fn post_json(
+        &self,
+        url: &str,
+        body: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<FetchResult, FetchError> {
+        (**self).post_json(url, body, headers).await
     }
 
     fn cloud(&self) -> Option<&CloudClient> {

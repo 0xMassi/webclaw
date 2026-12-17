@@ -88,8 +88,8 @@ Download macOS, Linux, and Windows binaries from [GitHub Releases](https://githu
 #### Windows (x64)
 
 The prebuilt ZIP is the easiest installation and does not require Rust. On the
-[v0.6.22 release page](https://github.com/0xMassi/webclaw/releases/tag/v0.6.22),
-download `webclaw-v0.6.22-x86_64-pc-windows-msvc.zip`. Extract it in File Explorer,
+[v0.7.11 release page](https://github.com/0xMassi/webclaw/releases/tag/v0.7.11),
+download `webclaw-v0.7.11-x86_64-pc-windows-msvc.zip`. Extract it in File Explorer,
 open PowerShell in the extracted folder containing `webclaw.exe`, and run:
 
 ```powershell
@@ -112,7 +112,7 @@ directory if bindgen cannot find it, for example:
 
 ```powershell
 $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
-cargo install --git https://github.com/0xMassi/webclaw.git --tag v0.6.22 --locked webclaw-cli
+cargo install --git https://github.com/0xMassi/webclaw.git --tag v0.7.11 --locked webclaw-cli
 webclaw --version
 ```
 
@@ -131,8 +131,8 @@ docker run --rm ghcr.io/0xmassi/webclaw https://example.com
 ### Cargo
 
 ```bash
-cargo install --git https://github.com/0xMassi/webclaw.git --tag v0.6.22 --locked webclaw-cli
-cargo install --git https://github.com/0xMassi/webclaw.git --tag v0.6.22 --locked webclaw-mcp
+cargo install --git https://github.com/0xMassi/webclaw.git --tag v0.7.11 --locked webclaw-cli
+cargo install --git https://github.com/0xMassi/webclaw.git --tag v0.7.11 --locked webclaw-mcp
 ```
 
 If building from source fails because native build tools are missing, install the platform prerequisites:
@@ -454,7 +454,7 @@ The index is a free shared service, so webclaw sends it one request at a time, a
 
 `--path-prefix`, `--include-paths` and `--exclude-paths` filter the list as they filter a crawl, and the fallback crawl spends its pages inside them. `--query` lists the URLs best match first by the words in their paths, weighting words that few of the site's paths share, and putting whole-word matches ahead of longer words a query word only starts ("auto" in `auto.html` before `autovacuum.html`). It reads no page, so it only helps when the URL names the topic: "cancel an asyncio task" puts `asyncio-task.html` first among the docs.python.org URLs. `--map-limit` keeps the first N, after the ranking. The MCP `map` tool takes `source`, `limit` and `query`.
 
-On 10 sites in our benchmark (docs, news, shops and blogs, half of them without a sitemap), `--map-source sitemap,cc` found 44,122 URLs on the sites' own hosts against 17,026 for plain `--map`, and 96% of a sample answered 200 with HTML. On the day we measured, the index failed on 4 of the 10 sites even so. See [benchmarks](benchmarks/README.md#url-discovery).
+On 10 sites in our benchmark (docs, news, shops and blogs, half of them without a sitemap), `--map-source sitemap,cc` found 44,122 URLs on the sites' own hosts against 17,026 for plain `--map`, and 96% of a sample answered 200 with HTML. On the day we measured, the index failed on 4 of the 10 sites even so.
 
 ### Workflow examples
 
@@ -561,7 +561,7 @@ Find it on [skills.sh](https://www.skills.sh/0xMassi/webclaw-skill/webclaw).
 | `scrape` | Extract one URL as markdown, text, JSON, LLM format, or HTML | Yes |
 | `select` | Pick values or records from a page with CSS selectors or XPath, its data tables, elements found by text, or every element like an example, as JSON | Yes |
 | `screenshot` | Capture a page's viewport or the whole page as PNG or JPEG, print it to PDF, or save it as one MHTML file | Yes, with a `browser` build |
-| `crawl` | Follow same-origin links and extract discovered pages, most relevant first with a `query` | Yes |
+| `crawl` | Follow same-origin links and extract discovered pages, most relevant first with a `query`, limited to paths with `include_paths` / `exclude_paths` | Yes |
 | `map` | Discover URLs from sitemaps, a short crawl and the Common Crawl index without extracting every page | Yes |
 | `batch` | Scrape multiple URLs in parallel | Yes |
 | `extract` | Convert page content into structured data | Yes, with local or configured LLM |
@@ -570,6 +570,9 @@ Find it on [skills.sh](https://www.skills.sh/0xMassi/webclaw-skill/webclaw).
 | `brand` | Extract colors, fonts, logos, and metadata | Yes |
 | `search` | Search the web and scrape results | Hosted API |
 | `research` | Multi-source research workflow | Hosted API |
+| `usage` | Show the cloud account's plan and credit balance | Hosted API |
+| `list_extractors` | List the site-specific extractors and the URLs each one handles | Yes |
+| `vertical_scrape` | Run a site-specific extractor and return typed JSON for that site | Yes, bot-protected sites need `WEBCLAW_API_KEY` |
 
 ---
 
@@ -700,6 +703,10 @@ webclaw/
 
 ## Configuration
 
+The CLI and the MCP server read these from the environment, and from `~/.webclaw/.env`
+when it exists, or from the file `WEBCLAW_ENV_FILE` names instead. They never read a
+`.env` or `proxies.txt` from the current directory.
+
 | Variable | Description |
 | --- | --- |
 | `WEBCLAW_API_KEY` | Hosted API key |
@@ -712,9 +719,12 @@ webclaw/
 | `ORCAROUTER_BASE_URL` | OrcaRouter base URL (defaults to https://api.orcarouter.ai/v1) |
 | `WEBCLAW_PROXY` | Single proxy URL |
 | `WEBCLAW_PROXY_FILE` | Proxy pool file |
+| `WEBCLAW_ENV_FILE` | Env file the CLI and MCP server load instead of `~/.webclaw/.env` |
+| `WEBCLAW_ALLOW_CIDRS` | Comma-separated CIDRs or addresses that webclaw may fetch although they are private or reserved, e.g. `198.18.0.0/15` when a TUN-mode proxy's fake-IP DNS answers every domain with an address from that range (otherwise every page tool fails with "blocked private or internal address"). For the MCP server, set it in the server's `env` block. Loopback, link-local, multicast and cloud metadata addresses stay blocked whatever it lists |
 | `WEBCLAW_RENDER` | MCP server rendering: `auto` (default), `always` or `never`; needs a `browser` build |
 | `WEBCLAW_CDP_URL` | MCP server renders with the browser at this DevTools endpoint instead of launching Chrome |
 | `WEBCLAW_BROWSER_PROFILE` | MCP server keeps its browser's cookies and storage in this directory between runs; see `--browser-profile` |
+| `WEBCLAW_ALLOW_SESSION_ACCESS` | Set to `1` to let MCP clients run `executeJavascript` steps in the persistent browser profile and request `capture_credentials`; both are refused otherwise |
 | `WEBCLAW_CHROME` | Chrome executable to launch for rendering |
 | `WEBCLAW_MCP_TOKEN` | Bearer token `webclaw-mcp --http` requires from every client |
 
@@ -781,11 +791,26 @@ Please remove secrets, cookies, private tokens, and customer data from logs befo
       structured search engine results. SerpApi supports webclaw as a Strategic Partner.
     </td>
   </tr>
+  <tr>
+    <td align="center">
+      <a href="https://decodo.com/deals/free-plan-web-data-api?utm_medium=affiliate&amp;utm_source=Webclaw+OSS&amp;promoter_id=15982293&amp;fpr=webclaw-aa612b">
+        <img src="./assets/sponsors/decodo-banner.png" alt="Decodo" width="720" />
+      </a>
+    </td>
+  </tr>
+  <tr>
+    <td>
+      <strong>Decodo</strong> supports webclaw as a Strategic Partner. Extract structured data from
+      websites without managing proxies, handling CAPTCHAs, or rendering JavaScript yourself.
+      Decodo comes with 125M+ built-in proxies, 100+ ready-made templates, and a 99.99% success rate.
+      <a href="https://decodo.com/deals/free-plan-web-data-api?utm_medium=affiliate&amp;utm_source=Webclaw+OSS&amp;promoter_id=15982293&amp;fpr=webclaw-aa612b">Claim 10k requests for free</a>.
+    </td>
+  </tr>
 </table>
 
 ---
 
-## Infrastructure Partner
+## Infrastructure Partners
 
 <table>
   <tr>
@@ -804,6 +829,22 @@ Please remove secrets, cookies, private tokens, and customer data from logs befo
       Use code <code>webclaw8Off</code> for 8% off your first payment.
       See the <a href="examples/proxy-backed-crawling/#using-coldproxy">proxy-backed crawling guide</a>
       for a hands-on walkthrough of wiring ColdProxy into webclaw.
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <a href="https://byteful.com/?utm_source=github&utm_medium=github-sponsor&utm_campaign=webclaw_github_sponsorship">
+        <img src="./assets/sponsors/byteful-banner.png" alt="Byteful" width="720" />
+      </a>
+    </td>
+  </tr>
+  <tr>
+    <td>
+      <a href="https://byteful.com/?utm_source=github&utm_medium=github-sponsor&utm_campaign=webclaw_github_sponsorship"><strong>Byteful</strong></a> supports webclaw as an Infrastructure Partner.
+      Byteful supplies ethical residential, mobile, ISP, and datacenter proxies, plus scraping and AI automation tools.
+      Use code <code>WEBCLAW10</code>: 10% off residential proxies.
+      See the <a href="examples/proxy-backed-crawling/#using-byteful">proxy-backed crawling guide</a>
+      for how to plug Byteful proxies into webclaw.
     </td>
   </tr>
 </table>
@@ -838,14 +879,14 @@ Please remove secrets, cookies, private tokens, and customer data from logs befo
   </tr>
   <tr>
     <td width="340" align="center">
-      <a href="https://mangoproxy.com/?utm_source=github&utm_medium=partner&utm_campaign=0xmassi">
+      <a href="https://mangoproxy.com/prod-isp-static/?utm_source=0xmassi&utm_medium=partner&utm_campaign=0xmassi_github">
         <img src="./assets/sponsors/mangoproxy-banner.png" alt="MangoProxy" width="300" />
       </a>
     </td>
     <td>
       <strong>MangoProxy</strong> provides residential, ISP, datacenter, and mobile proxies across 200+ locations, backed by a 90M+ IP pool with HTTP and SOCKS5 support and high stability for web scraping and data collection at scale.
       Use code <code>0XMASSI</code> for 8% off ISP (Static) proxies at
-      <a href="https://mangoproxy.com/?utm_source=github&utm_medium=partner&utm_campaign=0xmassi">mangoproxy.com</a>.
+      <a href="https://mangoproxy.com/prod-isp-static/?utm_source=0xmassi&utm_medium=partner&utm_campaign=0xmassi_github">mangoproxy.com</a>.
     </td>
   </tr>
   <tr>
@@ -867,6 +908,17 @@ Please remove secrets, cookies, private tokens, and customer data from logs befo
       <ul>
         <li><code>WEBCLAW</code> - 10% OFF</li>
       </ul>
+    </td>
+  </tr>
+  <tr>
+    <td width="340" align="center">
+      <a href="https://niuproxy.com/?utm_source=webclaw&amp;utm_medium=webclaw&amp;ref=webclaw">
+        <img src="./assets/sponsors/niuproxy-banner-20261209.png" alt="NiuProxy" width="300" />
+      </a>
+    </td>
+    <td>
+      <p><a href="https://niuproxy.com/?utm_source=webclaw&amp;utm_medium=webclaw&amp;ref=webclaw"><strong>NiuProxy</strong></a>: Global proxy solutions across 190+ countries. Rotating Residential Proxy Plus from $0.20/GB (100TB) or $0.25/GB (10TB).</p>
+      <p>Use code <code>webclaw80</code> for 20% off all top-ups.</p>
     </td>
   </tr>
 </table>

@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
+use super::common::{fetch_json_api, host_of};
 use crate::error::FetchError;
 use crate::fetcher::Fetcher;
 
@@ -46,26 +47,8 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
     })?;
 
     let api_url = format!("https://huggingface.co/api/datasets/{dataset_path}");
-    let resp = client.fetch(&api_url).await?;
-    if resp.status == 404 {
-        return Err(FetchError::Build(format!(
-            "hf_dataset: '{dataset_path}' not found"
-        )));
-    }
-    if resp.status == 401 {
-        return Err(FetchError::Build(format!(
-            "hf_dataset: '{dataset_path}' requires authentication (gated)"
-        )));
-    }
-    if resp.status != 200 {
-        return Err(FetchError::Build(format!(
-            "hf_dataset api returned status {}",
-            resp.status
-        )));
-    }
-
-    let d: DatasetInfo = serde_json::from_str(&resp.html)
-        .map_err(|e| FetchError::BodyDecode(format!("hf_dataset parse: {e}")))?;
+    let d: DatasetInfo =
+        fetch_json_api(client, "hf_dataset", &api_url, &format!("'{dataset_path}'")).await?;
 
     let files: Vec<Value> = d
         .siblings
@@ -94,15 +77,6 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
         "file_count":      d.siblings.len(),
         "files":           files,
     }))
-}
-
-fn host_of(url: &str) -> &str {
-    url.split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("")
 }
 
 /// Returns the part to append to the API URL — either `name` (legacy

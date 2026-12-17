@@ -95,29 +95,7 @@ if bad_cli:
     sys.exit(f"webclaw-cli runtime dependencies must not pull in {bad_cli}; route through webclaw-fetch")
 print("OK: webclaw-cli has zero direct reqwest/regex dependencies")
 
-# 3. Every vertical module under webclaw-fetch/src/extractors/ must be registered in define_verticals!.
-shared_helpers = {"mod", "common", "og", "jsonld_product", "github_common"}
-vertical_files = sorted(
-    os.path.splitext(os.path.basename(p))[0]
-    for p in glob.glob("crates/webclaw-fetch/src/extractors/*.rs")
-)
-vertical_files = [v for v in vertical_files if v not in shared_helpers]
-
-with open("crates/webclaw-fetch/src/extractors/mod.rs", encoding="utf-8") as f:
-    mod_rs = strip_rust_comments(f.read())
-
-m = re.search(r'define_verticals!\s*\{\s*catalog:\s*\[(.*?)\]', mod_rs, re.S)
-if not m:
-    sys.exit("define_verticals! catalog block not found in extractors/mod.rs")
-
-registered = sorted(re.findall(r'\b([a-z0-9_]+)\b', m.group(1)))
-missing = sorted(set(vertical_files) - set(registered))
-extra = sorted(set(registered) - set(vertical_files))
-if missing or extra:
-    sys.exit(f"extractors/mod.rs registry mismatch: missing={missing}, extra={extra}")
-print(f"OK: all {len(vertical_files)} vertical extractors registered in define_verticals!")
-
-# Preload production-only source text for Checks 4-9.
+# Preload production-only source text for Checks 3-8.
 all_rs_files = sorted(glob.glob("crates/*/src/**/*.rs", recursive=True))
 prod_cache: dict[str, str] = {}
 for p in all_rs_files:

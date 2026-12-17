@@ -9,6 +9,11 @@ pub fn is_reddit_url(url: &str) -> bool {
     webclaw_core::reddit::is_reddit_url(url)
 }
 
+/// True when `url` is a public Reddit post/thread permalink (`/comments/`).
+pub fn is_reddit_post_url(url: &str) -> bool {
+    webclaw_core::reddit::is_reddit_url(url) && url.contains("/comments/")
+}
+
 /// The Atom feed that carries the content of a Reddit page: a thread's post
 /// and up to 500 comments, a listing's posts, or search results.
 pub fn to_feed_url(url: &str) -> String {

@@ -420,7 +420,7 @@ impl WebclawMcp {
         .await
     }
 
-    /// Scrape a single URL and extract its content as markdown, LLM-optimized text, plain text, or full JSON, or return its raw HTML.
+    /// Scrape a single URL and extract its content as markdown, LLM-optimized text, plain text, full JSON, brand identity, LLM summary, discovered API endpoints, or raw HTML.
     /// Pages whose content needs JavaScript are rendered in a local Chrome when this server has browser support; otherwise, and on bot protection, it falls back to the webclaw cloud API when WEBCLAW_API_KEY is set.
     /// A server without browser support sends `render` "always", `wait_for`, `solve` and `actions` to the hosted API when WEBCLAW_API_KEY is set, and without a key returns a page that needs JavaScript with a notice saying so.
     /// With `actions`, in the hosted API's format, the page is rendered and the steps (click, type, press, scroll, wait, waitForSelector, executeJavascript) run before it is read, for infinite scroll, "load more" buttons, tabs and forms.
@@ -433,6 +433,42 @@ impl WebclawMcp {
         validate_url(&params.url).await?;
         let sizes = chunk_sizes(params.chunk, params.chunk_overlap)?;
         let format = params.format.as_deref().unwrap_or("markdown");
+        if params.max_sentences.is_some() && format != "summary" {
+            return Err("max_sentences requires format \"summary\"".into());
+        }
+        if params.include_third_party.is_some() && format != "endpoints" {
+            return Err("include_third_party requires format \"endpoints\"".into());
+        }
+        if matches!(format, "brand" | "summary" | "endpoints") {
+            if sizes.is_some() {
+                return Err(format!(
+                    "chunk splits the markdown, so scrape takes it without the {format} format"
+                ));
+            }
+            if params.citations == Some(true) {
+                return Err(format!(
+                    "citations cannot be combined with format \"{format}\""
+                ));
+            }
+            let text = match format {
+                "brand" => self.extract_brand_url(&params.url).await?,
+                "summary" => {
+                    self.summarize_url(&params.url, params.max_sentences)
+                        .await?
+                }
+                "endpoints" => {
+                    self.extract_endpoints_url(
+                        &params.url,
+                        params.include_third_party.unwrap_or(false),
+                    )
+                    .await?
+                }
+                _ => unreachable!(),
+            };
+            return Ok(CallToolResult::success(vec![
+                rmcp::model::ContentBlock::text(text),
+            ]));
+        }
         if format == "raw_html" && sizes.is_some() {
             return Err(
                 "chunk splits the markdown, so scrape takes it without the raw_html format".into(),
@@ -932,17 +968,24 @@ impl WebclawMcp {
         Parameters(params): Parameters<SummarizeParams>,
     ) -> Result<String, String> {
         validate_url(&params.url).await?;
+        self.summarize_url(&params.url, params.max_sentences).await
+    }
 
+    async fn summarize_url(
+        &self,
+        url: &str,
+        max_sentences: Option<usize>,
+    ) -> Result<String, String> {
         // No local LLM — fall back to cloud API directly
         let Some(chain) = self.llm_chain.as_deref() else {
             let cloud = self.cloud.as_ref().ok_or(
                 "No LLM providers available. Set OPENAI_API_KEY, ANTHROPIC_API_KEY, or WEBCLAW_API_KEY for cloud fallback.",
             )?;
-            let mut body = json!({"url": params.url});
-            if let Some(sentences) = params.max_sentences {
+            let mut body = json!({"url": url, "formats": ["summary"]});
+            if let Some(sentences) = max_sentences {
                 body["max_sentences"] = json!(sentences);
             }
-            let resp = cloud.post("summarize", body).await?;
+            let resp = cloud.post("scrape", body).await?;
             let summary = resp.get("summary").and_then(|v| v.as_str()).unwrap_or("");
             if summary.is_empty() {
                 return Ok(serde_json::to_string_pretty(&resp).unwrap_or_default());
@@ -950,13 +993,12 @@ impl WebclawMcp {
             return Ok(summary.to_string());
         };
 
-        let llm_content = match self.smart_fetch_llm(&params.url).await? {
+        let llm_content = match self.smart_fetch_llm(url).await? {
             SmartFetchResult::Local(extraction) | SmartFetchResult::Unrendered(extraction) => {
-                webclaw_core::to_llm_text(&extraction, Some(&params.url))
+                webclaw_core::to_llm_text(&extraction, Some(url))
             }
             SmartFetchResult::Cloud(resp) => format!(
-                "Source URL: {}\n\n{}",
-                params.url,
+                "Source URL: {url}\n\n{}",
                 resp.get("llm")
                     .or_else(|| resp.get("markdown"))
                     .and_then(|v| v.as_str())
@@ -964,7 +1006,7 @@ impl WebclawMcp {
             ),
         };
 
-        webclaw_llm::summarize::summarize(&llm_content, params.max_sentences, chain, None)
+        webclaw_llm::summarize::summarize(&llm_content, max_sentences, chain, None)
             .await
             .map_err(|e| format!("Summarization failed: {e}"))
     }
@@ -1042,24 +1084,30 @@ impl WebclawMcp {
     #[tool]
     async fn brand(&self, Parameters(params): Parameters<BrandParams>) -> Result<String, String> {
         validate_url(&params.url).await?;
-        let fetch_result =
-            tokio::time::timeout(LOCAL_FETCH_TIMEOUT, self.fetch_client.fetch(&params.url))
-                .await
-                .map_err(|_| format!("Fetch timed out after 30s for {}", params.url))?
-                .map_err(|e| format!("Fetch failed: {e}"))?;
+        self.extract_brand_url(&params.url).await
+    }
+
+    async fn extract_brand_url(&self, url: &str) -> Result<String, String> {
+        let fetch_result = tokio::time::timeout(LOCAL_FETCH_TIMEOUT, self.fetch_client.fetch(url))
+            .await
+            .map_err(|_| format!("Fetch timed out after 30s for {url}"))?
+            .map_err(|e| format!("Fetch failed: {e}"))?;
 
         // Check for bot protection before extracting brand
         if cloud::is_bot_protected(&fetch_result.html, &fetch_result.headers) {
             if let Some(ref c) = self.cloud {
                 let resp = c
-                    .post("brand", serde_json::json!({"url": params.url}))
+                    .post(
+                        "scrape",
+                        serde_json::json!({"url": url, "formats": ["brand"]}),
+                    )
                     .await?;
-                return Ok(serde_json::to_string_pretty(&resp).unwrap_or_default());
+                let payload = resp.get("brand").unwrap_or(&resp);
+                return Ok(serde_json::to_string_pretty(payload).unwrap_or_default());
             } else {
                 return Err(format!(
-                    "Bot protection detected on {}. Set WEBCLAW_API_KEY for automatic cloud bypass. \
-                     Get a key at https://webclaw.io",
-                    params.url
+                    "Bot protection detected on {url}. Set WEBCLAW_API_KEY for automatic cloud bypass. \
+                     Get a key at https://webclaw.io"
                 ));
             }
         }
@@ -1078,6 +1126,97 @@ impl WebclawMcp {
         .map_err(|e| format!("Brand extraction worker failed: {e}"))?;
 
         Ok(serde_json::to_string_pretty(&identity).unwrap_or_default())
+    }
+
+    async fn extract_endpoints_url(
+        &self,
+        url: &str,
+        include_third_party: bool,
+    ) -> Result<String, String> {
+        let fetch_result = tokio::time::timeout(LOCAL_FETCH_TIMEOUT, self.fetch_client.fetch(url))
+            .await
+            .map_err(|_| format!("Fetch timed out after 30s for {url}"))?
+            .map_err(|e| format!("Fetch failed: {e}"))?;
+
+        if cloud::is_bot_protected(&fetch_result.html, &fetch_result.headers) {
+            if let Some(ref c) = self.cloud {
+                let resp = c
+                    .post(
+                        "scrape",
+                        serde_json::json!({
+                            "url": url,
+                            "formats": ["endpoints"],
+                            "include_third_party": include_third_party,
+                        }),
+                    )
+                    .await?;
+                let payload = resp.get("endpoints").unwrap_or(&resp);
+                return Ok(serde_json::to_string_pretty(payload).unwrap_or_default());
+            }
+            return Err(format!(
+                "Bot protection detected on {url}. Set WEBCLAW_API_KEY for automatic cloud bypass. \
+                 Get a key at https://webclaw.io"
+            ));
+        }
+
+        let html = fetch_result.html;
+        let final_url = fetch_result.url;
+        let script_urls: Vec<String> = {
+            let html_for_scripts = html.clone();
+            let url_for_scripts = final_url.clone();
+            tokio::task::spawn_blocking(move || {
+                webclaw_core::endpoints::script_srcs(&html_for_scripts, &url_for_scripts)
+            })
+            .await
+            .unwrap_or_default()
+        };
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for script_url in script_urls.into_iter().take(5) {
+            let client = Arc::clone(&self.fetch_client);
+            join_set.spawn(async move {
+                if validate_url(&script_url).await.is_err() {
+                    return None;
+                }
+                let res = tokio::time::timeout(
+                    std::time::Duration::from_secs(6),
+                    client.fetch(&script_url),
+                )
+                .await;
+                match res {
+                    Ok(Ok(fetched)) if fetched.html.len() <= 2_000_000 => {
+                        Some((script_url, fetched.html))
+                    }
+                    _ => None,
+                }
+            });
+        }
+        let mut bundles = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(Some(bundle)) = res {
+                bundles.push(bundle);
+            }
+        }
+
+        let report = tokio::task::spawn_blocking(move || {
+            webclaw_core::endpoints::extract_endpoints(&html, &final_url, &bundles)
+        })
+        .await
+        .map_err(|e| format!("Endpoint extraction worker failed: {e}"))?;
+
+        let endpoints: Vec<&webclaw_core::endpoints::DiscoveredEndpoint> = report
+            .endpoints
+            .iter()
+            .filter(|e| include_third_party || e.first_party)
+            .collect();
+        let output = json!({
+            "bundles_scanned": report.bundles_scanned,
+            "endpoint_count": endpoints.len(),
+            "endpoints": endpoints,
+            "hosts": report.hosts,
+            "truncated": report.truncated,
+        });
+        Ok(serde_json::to_string_pretty(&output).unwrap_or_default())
     }
 
     /// Start a deep research investigation on a topic or question (the local twin of the hosted webclaw_research). Requires WEBCLAW_API_KEY.
@@ -2003,5 +2142,73 @@ mod tests {
             let err = check(args).unwrap_err();
             assert!(err.contains(word), "{extra} -> {err}");
         }
+    }
+
+    #[cfg(not(feature = "browser"))]
+    #[tokio::test]
+    async fn scrape_format_options_validate_and_summary_uses_unified_cloud_scrape() {
+        use rmcp::handler::server::wrapper::Parameters;
+
+        let err = mcp(None)
+            .scrape(Parameters(
+                serde_json::from_value(json!({
+                    "url": PAGE,
+                    "format": "markdown",
+                    "max_sentences": 2
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap_err();
+        assert!(err.contains("max_sentences"), "{err}");
+
+        let err = mcp(None)
+            .scrape(Parameters(
+                serde_json::from_value(json!({
+                    "url": PAGE,
+                    "format": "markdown",
+                    "include_third_party": true
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap_err();
+        assert!(err.contains("include_third_party"), "{err}");
+
+        let err = mcp(None)
+            .scrape(Parameters(
+                serde_json::from_value(json!({
+                    "url": PAGE,
+                    "format": "brand",
+                    "chunk": 100
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap_err();
+        assert!(err.contains("brand"), "{err}");
+
+        let (cloud, served) = hosted_stub(json!({
+            "url": PAGE,
+            "summary": "Concise summary."
+        }))
+        .await;
+        let out = mcp(Some(cloud))
+            .scrape(Parameters(
+                serde_json::from_value(json!({
+                    "url": PAGE,
+                    "format": "summary",
+                    "max_sentences": 2
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let (req_line, body) = served.await.unwrap();
+        assert!(req_line.starts_with("POST /v1/scrape "), "{req_line}");
+        assert_eq!(body["formats"], json!(["summary"]));
+        assert_eq!(body["max_sentences"], 2);
+        let out = serde_json::to_value(&out).unwrap();
+        assert_eq!(out["content"][0]["text"], "Concise summary.");
     }
 }

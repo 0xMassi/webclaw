@@ -125,8 +125,14 @@ fn actions_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
 pub struct ScrapeParams {
     /// URL to scrape
     pub url: String,
-    /// Output format: "markdown" (default), "llm", "text", "json", or "raw_html" for the page's full HTML, with its meta tags, JSON-LD and inline scripts, instead of extracted content. Raw HTML is often hundreds of KB, far larger than the markdown
+    /// Output format: "markdown" (default), "llm", "text", "json", "brand" (colors, fonts, logos), "summary" (LLM summary), "endpoints" (API endpoints discovered in HTML and JS bundles), or "raw_html" for the page's full HTML, with its meta tags, JSON-LD and inline scripts, instead of extracted content. Raw HTML is often hundreds of KB, far larger than the markdown
     pub format: Option<String>,
+    /// Maximum sentences when format is "summary" (default: 3)
+    #[serde(default, deserialize_with = "deser_opt_usize_or_str")]
+    pub max_sentences: Option<usize>,
+    /// Include third-party API hosts when format is "endpoints" (default: false)
+    #[serde(default, deserialize_with = "deser_opt_bool_or_str")]
+    pub include_third_party: Option<bool>,
     /// CSS selectors to include (only extract matching elements)
     pub include_selectors: Option<Vec<String>>,
     /// CSS selectors to exclude from output

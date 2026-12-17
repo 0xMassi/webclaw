@@ -18,8 +18,11 @@ pub struct ScrapeRequest {
     /// or an array ("formats") for hosted-API compatibility.
     #[serde(alias = "format")]
     pub formats: ScrapeFormats,
+    #[serde(alias = "includeTags", alias = "includeSelectors")]
     pub include_selectors: Vec<String>,
+    #[serde(alias = "excludeTags", alias = "excludeSelectors")]
     pub exclude_selectors: Vec<String>,
+    #[serde(alias = "onlyMainContent")]
     pub only_main_content: bool,
 }
 
@@ -151,5 +154,19 @@ mod tests {
 
         let err = validate_formats(&["markdown".into(), "bogus".into()]).unwrap_err();
         assert!(matches!(err, ApiError::BadRequest(msg) if msg.contains("bogus")));
+    }
+
+    #[test]
+    fn scrape_request_accepts_camelcase_aliases() {
+        let req: ScrapeRequest = serde_json::from_value(json!({
+            "url": "https://example.com",
+            "onlyMainContent": true,
+            "includeTags": ["article"],
+            "excludeTags": ["nav"],
+        }))
+        .expect("camelCase ScrapeRequest should deserialize");
+        assert!(req.only_main_content);
+        assert_eq!(req.include_selectors, vec!["article"]);
+        assert_eq!(req.exclude_selectors, vec!["nav"]);
     }
 }

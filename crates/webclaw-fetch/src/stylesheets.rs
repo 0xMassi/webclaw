@@ -30,7 +30,7 @@ pub fn extract_stylesheet_urls(html: &str, base_url: &str) -> Vec<String> {
         .captures_iter(html)
         .filter_map(|cap| {
             let raw_href = cap.get(1).or_else(|| cap.get(2))?.as_str();
-            let decoded_href = crate::extractors::common::html_decode(raw_href);
+            let decoded_href = crate::html_entities::html_unescape(raw_href);
             let resolved = base.join(&decoded_href).ok()?;
             matches!(resolved.scheme(), "http" | "https").then(|| resolved.to_string())
         })

@@ -1106,72 +1106,6 @@ async fn run() {
                 }
                 return;
             }
-            Commands::Extractors { json } => {
-                let entries = webclaw_fetch::extractors::list();
-                if *json {
-                    match serde_json::to_string_pretty(&entries) {
-                        Ok(s) => println!("{s}"),
-                        Err(e) => {
-                            eprintln!("error: failed to serialise catalog: {e}");
-                            exit(1);
-                        }
-                    }
-                } else {
-                    println!("{} vertical extractors available:\n", entries.len());
-                    let name_w = entries.iter().map(|e| e.name.len()).max().unwrap_or(0);
-                    let label_w = entries.iter().map(|e| e.label.len()).max().unwrap_or(0);
-                    for e in &entries {
-                        let pattern_sample = e.url_patterns.first().copied().unwrap_or("");
-                        println!(
-                            "  {:<nw$}  {:<lw$}  {}",
-                            e.name,
-                            e.label,
-                            pattern_sample,
-                            nw = name_w,
-                            lw = label_w,
-                        );
-                    }
-                    println!("\nRun one: webclaw vertical <name> <url>");
-                }
-                return;
-            }
-            Commands::Vertical { name, url, raw } => {
-                let fetch_cfg = webclaw_fetch::FetchConfig {
-                    browser: webclaw_fetch::BrowserProfile::Firefox,
-                    ..webclaw_fetch::FetchConfig::default()
-                };
-                let mut client = match webclaw_fetch::FetchClient::new(fetch_cfg) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        eprintln!("error: failed to build fetch client: {e}");
-                        exit(1);
-                    }
-                };
-                if let Some(cloud) = webclaw_fetch::cloud::CloudClient::from_env() {
-                    client = client.with_cloud(cloud);
-                }
-                match webclaw_fetch::extractors::dispatch_by_name(&client, name, url).await {
-                    Ok(data) => {
-                        let rendered = if *raw {
-                            serde_json::to_string(&data)
-                        } else {
-                            serde_json::to_string_pretty(&data)
-                        };
-                        match rendered {
-                            Ok(s) => println!("{s}"),
-                            Err(e) => {
-                                eprintln!("error: JSON encode failed: {e}");
-                                exit(1);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        exit(1);
-                    }
-                }
-                return;
-            }
             Commands::Search {
                 query,
                 serper_key,
@@ -1721,19 +1655,7 @@ mod tests {
             ])
             .is_err()
         );
-        assert!(check(&["webclaw", "--warc", "a.warc", "extractors"]).is_err());
         assert!(check(&["webclaw", "https://example.com", "--warc", "-"]).is_err());
-        assert!(
-            check(&[
-                "webclaw",
-                "--warc",
-                "a.warc",
-                "vertical",
-                "github_repo",
-                "https://github.com/a/b"
-            ])
-            .is_err()
-        );
     }
 
     #[test]

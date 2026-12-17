@@ -1,8 +1,13 @@
-/// PDF text extraction for webclaw.
-///
-/// Uses pdf-extract (backed by lopdf) to pull text from PDF bytes.
-/// No OCR -- text-based PDFs only. In Auto mode, PDFs with no extracted
-/// non-whitespace text return EmptyPdf.
+//! PDF text extraction for webclaw.
+//!
+//! Uses pdf-extract (backed by lopdf) to pull text from PDF bytes.
+//! No OCR -- text-based PDFs only. In Auto mode, PDFs with no extracted
+//! non-whitespace text return EmptyPdf.
+#![cfg_attr(
+    not(test),
+    deny(clippy::exit, clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
+
 pub mod error;
 
 pub use error::PdfError;

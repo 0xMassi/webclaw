@@ -230,16 +230,19 @@ pub(crate) fn decode_sitemap_body(body: &[u8]) -> Option<String> {
     if body.starts_with(&[0x1f, 0x8b]) {
         use std::io::Read;
 
-        let mut out = String::new();
+        let mut buf = Vec::new();
         match flate2::read::GzDecoder::new(body)
             .take(MAX_SITEMAP_INFLATED_BYTES + 1)
-            .read_to_string(&mut out)
+            .read_to_end(&mut buf)
         {
-            Ok(_) if out.len() as u64 > MAX_SITEMAP_INFLATED_BYTES => {
+            Ok(_) if buf.len() as u64 > MAX_SITEMAP_INFLATED_BYTES => {
                 warn!("gzipped sitemap inflates past {MAX_SITEMAP_INFLATED_BYTES} bytes");
                 None
             }
-            Ok(_) => Some(out),
+            Ok(_) => Some(match String::from_utf8(buf) {
+                Ok(s) => s,
+                Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+            }),
             Err(e) => {
                 warn!(error = %e, "failed to gunzip sitemap body");
                 None
@@ -1067,5 +1070,19 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(pages(&entries), expected_pages());
+    }
+
+    #[test]
+    fn decode_sitemap_body_handles_non_utf8_gzip_lossily() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(b"<urlset><url><loc>https://example.com/\xff</loc></url></urlset>")
+            .unwrap();
+        let compressed = gz.finish().unwrap();
+
+        let decoded = decode_sitemap_body(&compressed).expect("lossy UTF-8 gzip should decode");
+        assert!(decoded.contains("https://example.com/"));
     }
 }

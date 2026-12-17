@@ -1,7 +1,7 @@
 /// Readability-style content extraction.
 /// Strips noise (nav, ads, sidebars), scores remaining nodes by text density
 /// and structural signals, then converts the best candidate to markdown.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::LazyLock as Lazy;
 
 use ego_tree::NodeId;
@@ -11,32 +11,27 @@ use url::Url;
 
 use crate::markdown;
 use crate::noise;
-use crate::types::{Content, ExtractionOptions, Link};
+use crate::types::{Content, ExtractionOptions};
 
-const MAX_RECOVERY_HEADINGS: usize = 100;
-const MAX_EYEBROW_SIBLINGS: usize = 8;
-const MAX_ANCHOR_CANDIDATES: usize = 200;
-const MAX_FOOTER_HEADINGS: usize = 50;
-const MAX_FOOTER_LINKS: usize = 500;
+mod recovery;
+mod scoring;
+
+#[cfg(test)]
+use recovery::find_content_position;
+use recovery::{
+    is_inside_overlay, recover_announcements, recover_footer_cta, recover_footer_sitemap,
+    recover_hero_paragraph, recover_section_headings,
+};
+use scoring::find_best_node;
+
 const MAX_NOSCRIPT_FALLBACKS: usize = 5;
 
-static CANDIDATE_SELECTOR: Lazy<Selector> =
-    Lazy::new(|| Selector::parse("article, main, [role='main'], div, section, td").unwrap());
-static BODY_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("body").unwrap());
-static H1_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("h1").unwrap());
-static H2_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("h2").unwrap());
-static A_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("a").unwrap());
-static ANNOUNCEMENT_SELECTOR: Lazy<Selector> =
-    Lazy::new(|| Selector::parse("[role='region'][aria-label]").unwrap());
-static FOOTER_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("footer").unwrap());
-static FOOTER_HEADING_SELECTOR: Lazy<Selector> =
-    Lazy::new(|| Selector::parse("h2, h3, h4, h5, h6").unwrap());
+static BODY_SELECTOR: Lazy<Selector> = static_selector!("body");
+static H1_SELECTOR: Lazy<Selector> = static_selector!("h1");
 
-static MAIN_CONTENT_SELECTOR: Lazy<Selector> =
-    Lazy::new(|| Selector::parse("article, main, [role='main']").unwrap());
-static MAIN_SELECTOR: Lazy<Selector> =
-    Lazy::new(|| Selector::parse("main, [role='main']").unwrap());
-static ARTICLE_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("article").unwrap());
+static MAIN_CONTENT_SELECTOR: Lazy<Selector> = static_selector!("article, main, [role='main']");
+static MAIN_SELECTOR: Lazy<Selector> = static_selector!("main, [role='main']");
+static ARTICLE_SELECTOR: Lazy<Selector> = static_selector!("article");
 
 pub(crate) fn has_main_content(doc: &Html) -> bool {
     doc.select(&MAIN_CONTENT_SELECTOR).next().is_some()
@@ -92,6 +87,8 @@ fn main_content_node<'a>(doc: &'a Html, exclude: &HashSet<NodeId>) -> Option<Ele
     }))
 }
 
+static NOSCRIPT_SELECTOR: std::sync::LazyLock<Selector> = static_selector!("noscript");
+
 // A no-script version can be the only readable representation of a page. Keep
 // recovery inside the selected subtree and apply exclusions again to its HTML.
 fn convert_selected(
@@ -99,55 +96,23 @@ fn convert_selected(
     element: ElementRef<'_>,
     base_url: Option<&Url>,
     exclude: &HashSet<NodeId>,
-    options: &ExtractionOptions,
+    parsed_excludes: &[Selector],
 ) -> (String, String, markdown::ConvertedAssets) {
     let mut result = markdown::convert(element, base_url, exclude);
     if word_count(&result.0) >= 30 || exclude.contains(&element.id()) {
         return result;
     }
-    let selector = Selector::parse("noscript").unwrap();
-    for fallback in element.select(&selector).take(MAX_NOSCRIPT_FALLBACKS) {
+    for fallback in element
+        .select(&NOSCRIPT_SELECTOR)
+        .take(MAX_NOSCRIPT_FALLBACKS)
+    {
         if exclude.contains(&fallback.id()) || noise::is_noise_descendant(fallback) {
             continue;
         }
-        let html = if fallback.child_elements().next().is_none() {
-            fallback.text().collect::<String>()
-        } else {
-            fallback.inner_html()
+        let Some(candidate) = decode_noscript_fallback(doc, fallback, base_url, parsed_excludes)
+        else {
+            continue;
         };
-        let mut decoded = doc.clone();
-        for child in fallback.children() {
-            decoded.tree.get_mut(child.id()).unwrap().detach();
-        }
-        let fragment = Html::parse_fragment(&html);
-        let fragment_id = decoded
-            .tree
-            .get_mut(fallback.id())
-            .unwrap()
-            .append_subtree(fragment.tree)
-            .id();
-        let wrapper_id = decoded
-            .tree
-            .get(fragment_id)
-            .unwrap()
-            .first_child()
-            .unwrap()
-            .id();
-        decoded
-            .tree
-            .get_mut(fallback.id())
-            .unwrap()
-            .reparent_from_id_append(wrapper_id);
-        decoded.tree.get_mut(fragment_id).unwrap().detach();
-        decoded.tree.get_mut(wrapper_id).unwrap().detach();
-        let decoded_exclude = build_exclude_set(&decoded, &options.exclude_selectors);
-        if let scraper::node::Node::Element(element) =
-            decoded.tree.get_mut(fallback.id()).unwrap().value()
-        {
-            element.name.local = "section".into();
-        }
-        let decoded_fallback = ElementRef::wrap(decoded.tree.get(fallback.id()).unwrap()).unwrap();
-        let candidate = markdown::convert(decoded_fallback, base_url, &decoded_exclude);
         let words = word_count(&candidate.0);
         if words >= 5 && words > word_count(&result.0) {
             result = candidate;
@@ -156,11 +121,50 @@ fn convert_selected(
     result
 }
 
+fn decode_noscript_fallback(
+    doc: &Html,
+    fallback: ElementRef<'_>,
+    base_url: Option<&Url>,
+    parsed_excludes: &[Selector],
+) -> Option<(String, String, markdown::ConvertedAssets)> {
+    let html = if fallback.child_elements().next().is_none() {
+        fallback.text().collect::<String>()
+    } else {
+        fallback.inner_html()
+    };
+    let mut decoded = doc.clone();
+    for child in fallback.children() {
+        decoded.tree.get_mut(child.id())?.detach();
+    }
+    let fragment = Html::parse_fragment(&html);
+    let fragment_id = decoded
+        .tree
+        .get_mut(fallback.id())?
+        .append_subtree(fragment.tree)
+        .id();
+    let wrapper_id = decoded.tree.get(fragment_id)?.first_child()?.id();
+    decoded
+        .tree
+        .get_mut(fallback.id())?
+        .reparent_from_id_append(wrapper_id);
+    decoded.tree.get_mut(fragment_id)?.detach();
+    decoded.tree.get_mut(wrapper_id)?.detach();
+    let decoded_exclude = build_exclude_set_from_selectors(&decoded, parsed_excludes);
+    if let scraper::node::Node::Element(element) = decoded.tree.get_mut(fallback.id())?.value() {
+        element.name.local = "section".into();
+    }
+    let decoded_fallback = ElementRef::wrap(decoded.tree.get(fallback.id())?)?;
+    Some(markdown::convert(
+        decoded_fallback,
+        base_url,
+        &decoded_exclude,
+    ))
+}
+
 const MAX_SELECTORS: usize = 100;
 
-/// Build a HashSet of NodeIds to exclude based on CSS selector strings.
-/// Invalid selectors are skipped with a warning.
-fn build_exclude_set(doc: &Html, selectors: &[String]) -> HashSet<NodeId> {
+/// Parse exclude CSS selectors up to `MAX_SELECTORS`, logging once if truncated.
+fn parse_exclude_selectors(selectors: &[String]) -> Vec<Selector> {
     if selectors.len() > MAX_SELECTORS {
         warn!(
             "too many CSS selectors ({}, max {}), truncating",
@@ -168,17 +172,13 @@ fn build_exclude_set(doc: &Html, selectors: &[String]) -> HashSet<NodeId> {
             MAX_SELECTORS
         );
     }
+    parse_selectors(&selectors[..selectors.len().min(MAX_SELECTORS)])
+}
 
+fn build_exclude_set_from_selectors(doc: &Html, selectors: &[Selector]) -> HashSet<NodeId> {
     let mut exclude = HashSet::new();
-    for selector_str in selectors.iter().take(MAX_SELECTORS) {
-        let Ok(selector) = Selector::parse(selector_str) else {
-            warn!(
-                selector = selector_str.as_str(),
-                "invalid CSS selector, skipping"
-            );
-            continue;
-        };
-        for el in doc.select(&selector) {
+    for selector in selectors {
+        for el in doc.select(selector) {
             // Add the element itself and all descendants
             exclude.insert(el.id());
             for descendant in el.descendants() {
@@ -205,11 +205,19 @@ fn parse_selectors(strings: &[String]) -> Vec<Selector> {
 
 /// Extract the main content from a parsed HTML document with options.
 pub fn extract_content(doc: &Html, base_url: Option<&Url>, options: &ExtractionOptions) -> Content {
-    let exclude = build_exclude_set(doc, &options.exclude_selectors);
+    let parsed_excludes = parse_exclude_selectors(&options.exclude_selectors);
+    let exclude = build_exclude_set_from_selectors(doc, &parsed_excludes);
 
     // Path 1: Include selectors — skip scoring, extract only matching elements
     if !options.include_selectors.is_empty() {
-        return extract_with_include(doc, base_url, &options.include_selectors, &exclude, options);
+        return extract_with_include(
+            doc,
+            base_url,
+            &options.include_selectors,
+            &exclude,
+            &parsed_excludes,
+            options,
+        );
     }
 
     let best = options
@@ -220,16 +228,16 @@ pub fn extract_content(doc: &Html, base_url: Option<&Url>, options: &ExtractionO
 
     let (content_element, mut markdown, _plain_text, mut assets) = if let Some(node) = best {
         debug!(tag = node.value().name(), "selected content node");
-        let (md, pt, a) = convert_selected(doc, node, base_url, &exclude, options);
+        let (md, pt, a) = convert_selected(doc, node, base_url, &exclude, &parsed_excludes);
         (Some(node), md, pt, a)
     } else {
         debug!("no strong candidate, falling back to body");
         if let Some(body) = doc.select(&BODY_SELECTOR).next() {
-            let (md, pt, a) = convert_selected(doc, body, base_url, &exclude, options);
+            let (md, pt, a) = convert_selected(doc, body, base_url, &exclude, &parsed_excludes);
             (Some(body), md, pt, a)
         } else {
             let root = doc.root_element();
-            let (md, pt, a) = convert_selected(doc, root, base_url, &exclude, options);
+            let (md, pt, a) = convert_selected(doc, root, base_url, &exclude, &parsed_excludes);
             (Some(root), md, pt, a)
         }
     };
@@ -326,6 +334,7 @@ fn extract_with_include(
     base_url: Option<&Url>,
     include_selectors: &[String],
     exclude: &HashSet<NodeId>,
+    parsed_excludes: &[Selector],
     options: &ExtractionOptions,
 ) -> Content {
     let selectors = parse_selectors(include_selectors);
@@ -347,7 +356,7 @@ fn extract_with_include(
                 continue;
             }
 
-            let (md, plain, assets) = convert_selected(doc, el, base_url, exclude, options);
+            let (md, plain, assets) = convert_selected(doc, el, base_url, exclude, parsed_excludes);
 
             if !md.is_empty() {
                 if !all_md.is_empty() {
@@ -380,614 +389,6 @@ fn extract_with_include(
         code_blocks: all_code_blocks,
         raw_html: all_raw_html,
     }
-}
-
-fn is_inside_overlay(element: ElementRef<'_>) -> bool {
-    element.ancestors().filter_map(ElementRef::wrap).any(|el| {
-        el.value().attr("role") == Some("dialog")
-            || el.value().attr("aria-modal") == Some("true")
-            || [el.value().attr("id"), el.value().attr("class")]
-                .into_iter()
-                .flatten()
-                .any(|value| {
-                    value.split_whitespace().any(|token| {
-                        let token = token.to_ascii_lowercase();
-                        matches!(
-                            token.as_str(),
-                            "cookie"
-                                | "consent"
-                                | "modal"
-                                | "overlay"
-                                | "modal-overlay"
-                                | "modal-dialog"
-                                | "popup"
-                                | "cookie-banner"
-                                | "cookie-consent"
-                                | "consent-banner"
-                        ) || ["onetrust-", "didomi-", "cookiebot"]
-                            .iter()
-                            .any(|prefix| token.starts_with(prefix))
-                    })
-                })
-    })
-}
-
-/// Recover announcement banners that were stripped as noise.
-/// Pattern: `<div role="region" aria-label="Announcement">` with short, meaningful text.
-fn recover_announcements(
-    doc: &Html,
-    base_url: Option<&Url>,
-    markdown: &mut String,
-    links: &mut Vec<Link>,
-) {
-    let mut recovered = String::new();
-    let announcements = doc
-        .select(&ANNOUNCEMENT_SELECTOR)
-        .filter(|el| {
-            el.value()
-                .attr("aria-label")
-                .is_some_and(|l| l.to_lowercase().contains("announcement"))
-        })
-        .take(MAX_ANNOUNCEMENTS);
-    for el in announcements {
-        let text = el.text().collect::<String>();
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if text.is_empty() || markdown.contains(&text) || recovered.contains(&text) {
-            continue;
-        }
-
-        let mut announcement = format!("> **{text}**");
-        for a in el.select(&A_SELECTOR) {
-            let link_text = a.text().collect::<String>().trim().to_string();
-            let href = a
-                .value()
-                .attr("href")
-                .map(|h| markdown::resolve_url(h, base_url))
-                .unwrap_or_default();
-            if !link_text.is_empty() && !href.is_empty() {
-                links.push(Link {
-                    text: link_text,
-                    href,
-                });
-            }
-        }
-        announcement.push_str("\n\n");
-
-        debug!("recovered announcement banner");
-        recovered.insert_str(0, &announcement);
-    }
-    if !recovered.is_empty() {
-        markdown.insert_str(0, &recovered);
-    }
-}
-
-const MAX_ANNOUNCEMENTS: usize = 8;
-
-/// Recover the hero paragraph (mission/tagline) that's near the H1 but inside
-/// a noise-stripped container like `<header>`. Walk siblings/cousins of the H1
-/// to find a substantial `<p>` that isn't in the markdown.
-fn recover_hero_paragraph(h1: ElementRef<'_>, markdown: &mut String) {
-    // Walk up to find a container that holds both H1 and sibling content
-    let mut node = h1.parent();
-    for _ in 0..4 {
-        let Some(parent) = node else { break };
-        let Some(parent_el) = ElementRef::wrap(parent) else {
-            node = parent.parent();
-            continue;
-        };
-
-        // Search all <p> descendants of this container
-        for descendant in parent_el.descendants() {
-            let Some(el) = ElementRef::wrap(descendant) else {
-                continue;
-            };
-            if el.value().name() != "p" || is_inside_overlay(el) {
-                continue;
-            }
-            let text = el
-                .text()
-                .collect::<String>()
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            // Only recover substantial paragraphs (taglines, mission statements)
-            if text.len() < 40 || text.len() > 300 {
-                continue;
-            }
-            if markdown.contains(&text) {
-                continue;
-            }
-            // Insert right after the H1 heading line
-            debug!(text = text.as_str(), "recovered hero paragraph");
-            let insert = format!("\n{text}\n");
-            if let Some(pos) = markdown.find('\n') {
-                markdown.insert_str(pos + 1, &insert);
-            } else {
-                markdown.push_str(&insert);
-            }
-            return;
-        }
-        node = parent.parent();
-    }
-}
-
-/// Recover <h2> headings that were stripped because their wrapper div had a
-/// noise class like "header". If adjacent content from the same parent section
-/// IS in the markdown, the heading should be there too.
-fn recover_section_headings(doc: &Html, markdown: &mut String) {
-    for h2 in doc.select(&H2_SELECTOR).take(MAX_RECOVERY_HEADINGS) {
-        let h2_text = h2.text().collect::<String>().trim().to_string();
-        if h2_text.is_empty() || find_content_position(markdown, &h2_text).is_some() {
-            continue;
-        }
-
-        if is_inside_structural_noise(h2) {
-            continue;
-        }
-
-        let anchor = find_sibling_anchor_text(h2, markdown);
-        if let Some(anchor) = anchor {
-            debug!(
-                heading = h2_text.as_str(),
-                "recovered stripped section heading"
-            );
-            if let Some(pos) = find_content_position(markdown, &anchor) {
-                let line_start = markdown[..pos].rfind('\n').map_or(0, |p| p + 1);
-                let insert_pos = walk_back_past_orphans(markdown, line_start);
-                let heading_md = format!("## {h2_text}\n\n");
-                markdown.insert_str(insert_pos, &heading_md);
-            }
-        }
-    }
-
-    let mut plain_md = strip_md_formatting(markdown);
-    for h2 in doc.select(&H2_SELECTOR).take(MAX_RECOVERY_HEADINGS) {
-        let h2_text = h2.text().collect::<String>().trim().to_string();
-        if h2_text.is_empty() || find_content_position(markdown, &h2_text).is_none() {
-            continue;
-        }
-
-        let mut preceding: Vec<_> = h2
-            .prev_siblings()
-            .filter_map(ElementRef::wrap)
-            .take(MAX_EYEBROW_SIBLINGS)
-            .collect();
-        preceding.reverse();
-        for child_el in preceding {
-            if child_el.value().name() != "p" {
-                continue;
-            }
-            let p_text = child_el.text().collect::<String>().trim().to_string();
-            if p_text.is_empty() || p_text.len() > 80 || p_text.starts_with('/') {
-                continue;
-            }
-            if plain_md.contains(&p_text) {
-                continue;
-            }
-            if let Some(pos) = find_content_position(markdown, &h2_text) {
-                let line_start = markdown[..pos].rfind('\n').map_or(0, |p| p + 1);
-                markdown.insert_str(line_start, &format!("*{p_text}*\n\n"));
-                plain_md = strip_md_formatting(markdown);
-                debug!(eyebrow = p_text.as_str(), "recovered eyebrow text");
-            }
-        }
-    }
-}
-
-/// Find text from a sibling element (in the same section) that IS in the markdown.
-/// This confirms the heading belongs to content we already captured.
-fn find_sibling_anchor_text(heading: ElementRef<'_>, markdown: &str) -> Option<String> {
-    let heading_text = heading.text().collect::<String>();
-
-    let mut node = heading.parent();
-    while let Some(parent) = node {
-        if let Some(parent_el) = ElementRef::wrap(parent) {
-            let tag = parent_el.value().name();
-            if tag == "section" || tag == "article" || tag == "main" || tag == "body" {
-                let candidates = parent_el
-                    .descendants()
-                    .filter_map(ElementRef::wrap)
-                    .filter(|el| matches!(el.value().name(), "p" | "h3" | "h4"))
-                    .take(MAX_ANCHOR_CANDIDATES);
-                for el in candidates {
-                    {
-                        let el_text: String = el
-                            .text()
-                            .collect::<String>()
-                            .split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        if el_text.is_empty() || heading_text.contains(&el_text) {
-                            continue;
-                        }
-                        if el_text.len() > 15 && find_content_position(markdown, &el_text).is_some()
-                        {
-                            return Some(el_text);
-                        }
-                    }
-                }
-                break;
-            }
-        }
-        node = parent.parent();
-    }
-    None
-}
-
-/// Recover CTA (call-to-action) links and headings from footer sections.
-/// Many sites have a "hero" CTA block in the footer with documentation links
-/// or signup prompts. These are valuable content, not navigational noise.
-fn recover_footer_cta(
-    doc: &Html,
-    base_url: Option<&Url>,
-    markdown: &mut String,
-    links: &mut Vec<Link>,
-) {
-    for footer in doc.select(&FOOTER_SELECTOR) {
-        for h2 in footer.select(&H2_SELECTOR).take(MAX_FOOTER_HEADINGS) {
-            let h2_text = h2.text().collect::<String>().trim().to_string();
-            if h2_text.is_empty() || markdown.contains(&h2_text) {
-                continue;
-            }
-            let h2_lower = h2_text.to_lowercase();
-            if h2_lower == "footer" || h2_lower == "navigation" || h2_lower == "site map" {
-                continue;
-            }
-            if let Some(class) = h2.value().attr("class") {
-                let cl = class.to_lowercase();
-                if cl.contains("sr-only")
-                    || cl.contains("visually-hidden")
-                    || cl.contains("screen-reader")
-                {
-                    continue;
-                }
-            }
-
-            debug!(heading = h2_text.as_str(), "recovered footer CTA heading");
-            markdown.push_str(&format!("\n\n## {h2_text}\n\n"));
-        }
-
-        for a in footer.select(&A_SELECTOR).take(MAX_FOOTER_LINKS) {
-            let href = match a.value().attr("href") {
-                Some(h) => markdown::resolve_url(h, base_url),
-                None => continue,
-            };
-            let text = a.text().collect::<String>().trim().to_string();
-            if text.is_empty() || href.is_empty() {
-                continue;
-            }
-
-            let href_lower = href.to_lowercase();
-            let is_valuable_cta = href_lower.contains("docs.")
-                || href_lower.contains("/docs")
-                || href_lower.contains("app.")
-                || href_lower.contains("/app")
-                || href_lower.contains("api.");
-
-            if is_valuable_cta && !markdown.contains(&text) {
-                debug!(
-                    text = text.as_str(),
-                    href = href.as_str(),
-                    "recovered footer CTA link"
-                );
-                markdown.push_str(&format!("[{text}]({href})\n\n"));
-                links.push(Link {
-                    text: text.clone(),
-                    href: href.clone(),
-                });
-            }
-        }
-    }
-}
-
-/// Recover structured site navigation from footer when it has organized
-/// link categories (Products, Solutions, Resources, etc.). This captures
-/// the site's offering structure — useful for LLM queries like "what does
-/// this company offer?" Only fires when the footer has 3+ categories.
-fn recover_footer_sitemap(
-    doc: &Html,
-    base_url: Option<&Url>,
-    markdown: &mut String,
-    links: &mut Vec<Link>,
-) {
-    for footer in doc.select(&FOOTER_SELECTOR) {
-        let mut categories: Vec<(String, Vec<(String, String)>)> = Vec::new();
-
-        for heading in footer
-            .select(&FOOTER_HEADING_SELECTOR)
-            .take(MAX_FOOTER_HEADINGS)
-        {
-            let heading_text = heading.text().collect::<String>().trim().to_string();
-            if heading_text.is_empty() || heading_text.len() > 50 {
-                continue;
-            }
-            if heading_text.eq_ignore_ascii_case("footer") || markdown.contains(&heading_text) {
-                continue;
-            }
-
-            let cat_links = collect_sibling_links(heading, base_url);
-            if cat_links.len() >= 2 && cat_links.len() <= 20 {
-                categories.push((heading_text, cat_links));
-            }
-        }
-
-        if categories.len() < 3 {
-            continue;
-        }
-
-        let mut sitemap = String::from("\n\n---\n\n");
-        for (heading, cat_links) in &categories {
-            let names: Vec<&str> = cat_links.iter().map(|(t, _)| t.as_str()).collect();
-            sitemap.push_str(&format!("**{heading}**: {}\n", names.join(", ")));
-
-            for (text, href) in cat_links {
-                links.push(Link {
-                    text: text.clone(),
-                    href: href.clone(),
-                });
-            }
-        }
-
-        debug!(categories = categories.len(), "recovered footer sitemap");
-        markdown.push_str(&sitemap);
-    }
-}
-
-/// Collect links from the same container as a heading element.
-/// Walks up the DOM to find the nearest ancestor that contains <a> elements.
-fn collect_sibling_links(heading: ElementRef<'_>, base_url: Option<&Url>) -> Vec<(String, String)> {
-    let mut node = heading.parent();
-    // Try up to 2 levels (parent, grandparent) to find a link container
-    for _ in 0..2 {
-        let Some(parent) = node else { break };
-        let Some(parent_el) = ElementRef::wrap(parent) else {
-            node = parent.parent();
-            continue;
-        };
-        let a_elements: Vec<_> = parent_el.select(&A_SELECTOR).collect();
-        if a_elements.len() >= 2 {
-            return a_elements
-                .into_iter()
-                .filter_map(|a| {
-                    let text = a.text().collect::<String>().trim().to_string();
-                    let href = a
-                        .value()
-                        .attr("href")
-                        .map(|h| markdown::resolve_url(h, base_url));
-                    match (text.is_empty(), href) {
-                        (false, Some(h))
-                            if !h.is_empty()
-                                && text.len() > 1
-                                && text.len() < 60
-                                && !matches!(
-                                    text.to_lowercase().as_str(),
-                                    "here" | "link" | "click" | "more"
-                                ) =>
-                        {
-                            Some((text, h))
-                        }
-                        _ => None,
-                    }
-                })
-                .collect();
-        }
-        node = parent.parent();
-    }
-    Vec::new()
-}
-
-/// Walk backwards from `pos` in markdown, skipping blank lines and short
-/// orphan lines (<=25 chars, likely stat numbers or labels) that belong to
-/// the same section. Stops at headings, long content lines, or start of string.
-fn walk_back_past_orphans(markdown: &str, mut pos: usize) -> usize {
-    loop {
-        if pos == 0 {
-            break;
-        }
-        // Find the previous line
-        let prev_end = pos.saturating_sub(1); // skip the \n
-        let prev_start = markdown[..prev_end].rfind('\n').map_or(0, |p| p + 1);
-        let prev_line = markdown[prev_start..prev_end].trim();
-
-        if prev_line.is_empty() {
-            pos = prev_start;
-            continue;
-        }
-        if prev_line.starts_with('#') || prev_line.starts_with('>') || prev_line.len() > 25 {
-            break;
-        }
-        // Short non-structural line — likely a stat number, include it
-        pos = prev_start;
-    }
-    pos
-}
-
-/// Quick strip of markdown bold/italic markers for plain-text comparison.
-fn strip_md_formatting(md: &str) -> String {
-    md.replace("**", "").replace('*', "")
-}
-
-fn find_content_position(markdown: &str, needle: &str) -> Option<usize> {
-    let bytes = markdown.as_bytes();
-    let last_link_close = markdown.rfind("](");
-    let (mut scanned, mut last_bang, mut last_paren) = (0, None, None);
-    let mut search_from = 0;
-    while let Some(pos) = markdown[search_from..].find(needle) {
-        let abs_pos = search_from + pos;
-        for i in scanned..abs_pos {
-            if bytes[i] == b')' {
-                last_paren = Some(i);
-            }
-            if i > 0 && bytes[i - 1] == b'!' && bytes[i] == b'[' {
-                last_bang = Some(i);
-            }
-        }
-        scanned = abs_pos;
-        let inside_image = last_bang.is_some_and(|b| last_paren.is_none_or(|p| b > p))
-            && last_link_close.is_some_and(|c| c >= abs_pos);
-        if !inside_image {
-            return Some(abs_pos);
-        }
-        search_from = abs_pos + needle.len();
-    }
-    None
-}
-
-/// Check if an element is inside a structural noise tag (nav, aside, footer, header).
-/// Unlike class-based noise (e.g., <div class="header">), these are strong signals
-/// that the content is genuinely non-content and should NOT be recovered.
-const STRUCTURAL_NOISE_TAGS: &[&str] = &["nav", "aside", "footer", "header"];
-
-fn is_inside_structural_noise(el: ElementRef<'_>) -> bool {
-    let mut node = el.parent();
-    while let Some(parent) = node {
-        if let Some(parent_el) = ElementRef::wrap(parent) {
-            let tag = parent_el.value().name();
-            if STRUCTURAL_NOISE_TAGS.contains(&tag) && !crate::noise::holds_main_landmark(parent_el)
-            {
-                return true;
-            }
-            if crate::noise::is_consent(parent_el) {
-                return true;
-            }
-            if let Some(role) = parent_el.value().attr("role")
-                && (role == "navigation" || role == "contentinfo")
-            {
-                return true;
-            }
-        }
-        node = parent.parent();
-    }
-    false
-}
-
-/// Score each candidate node and return the best one.
-fn find_best_node(doc: &Html) -> Option<ElementRef<'_>> {
-    let stats = subtree_stats(doc);
-    let _noise = noise::cache_scope();
-    let mut best: Option<(ElementRef<'_>, f64)> = None;
-
-    for candidate in doc.select(&CANDIDATE_SELECTOR) {
-        if crate::cancel::requested() {
-            return None;
-        }
-        if noise::cached_is_noise(candidate) || noise::is_noise_descendant(candidate) {
-            continue;
-        }
-
-        let score = score_node(candidate, &stats);
-
-        if score > 0.0 && best.as_ref().is_none_or(|(_, s)| score > *s) {
-            best = Some((candidate, score));
-        }
-    }
-
-    best.map(|(el, score)| {
-        debug!(score, tag = el.value().name(), "best content candidate");
-        el
-    })
-}
-
-#[derive(Clone, Copy, Default)]
-struct SubtreeStats {
-    text_len: usize,
-    paragraphs: usize,
-    link_text_len: usize,
-}
-
-fn subtree_stats(doc: &Html) -> HashMap<NodeId, SubtreeStats> {
-    let mut stats: HashMap<NodeId, SubtreeStats> = HashMap::new();
-    for edge in doc.tree.root().traverse() {
-        let ego_tree::iter::Edge::Close(node) = edge else {
-            continue;
-        };
-        let Some(element) = node.value().as_element() else {
-            continue;
-        };
-        let mut own = SubtreeStats::default();
-        for child in node.children() {
-            if let Some(text) = child.value().as_text() {
-                own.text_len += text.len();
-            } else if let Some(c) = stats.get(&child.id()) {
-                own.text_len += c.text_len;
-                own.paragraphs += c.paragraphs;
-                own.link_text_len += c.link_text_len;
-            }
-        }
-        match element.name() {
-            "p" => own.paragraphs += 1,
-            "a" => own.link_text_len += own.text_len,
-            _ => {}
-        }
-        stats.insert(node.id(), own);
-    }
-    stats
-}
-
-fn score_node(el: ElementRef<'_>, stats: &HashMap<NodeId, SubtreeStats>) -> f64 {
-    let subtree = stats.get(&el.id()).copied().unwrap_or_default();
-    let tag = el.value().name();
-    let text_len = subtree.text_len as f64;
-
-    if text_len < 50.0 {
-        return 0.0;
-    }
-
-    let mut score = text_len.ln();
-
-    match tag {
-        "article" => score += 50.0,
-        "main" => score += 50.0,
-        _ => {}
-    }
-
-    if el.value().attr("role") == Some("main") {
-        score += 50.0;
-    }
-
-    if let Some(class) = el.value().attr("class") {
-        let cl = class.to_lowercase();
-        if cl.contains("content")
-            || cl.contains("article")
-            || cl.contains("post")
-            || cl.contains("entry")
-        {
-            score += 25.0;
-        }
-    }
-    if let Some(id) = el.value().attr("id") {
-        let id = id.to_lowercase();
-        if id.contains("content")
-            || id.contains("article")
-            || id.contains("post")
-            || id.contains("main")
-        {
-            score += 25.0;
-        }
-    }
-
-    let own_paragraph = usize::from(tag == "p");
-    score += (subtree.paragraphs - own_paragraph) as f64 * 3.0;
-
-    let own_link = if tag == "a" { subtree.text_len } else { 0 };
-    let link_text_len = (subtree.link_text_len - own_link) as f64;
-
-    let is_semantic = matches!(tag, "article" | "main") || el.value().attr("role") == Some("main");
-
-    let link_density = link_text_len / text_len;
-    if is_semantic {
-        if link_density > 0.7 {
-            score *= 0.3;
-        } else if link_density > 0.5 {
-            score *= 0.5;
-        }
-    } else if link_density > 0.5 {
-        score *= 0.1;
-    } else if link_density > 0.3 {
-        score *= 0.5;
-    }
-
-    score
 }
 
 #[inline]

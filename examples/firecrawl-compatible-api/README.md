@@ -1,23 +1,24 @@
-# Firecrawl-Compatible API
+# Migrating from Firecrawl
 
-webclaw exposes Firecrawl-compatible v2 routes for teams migrating existing scrape, crawl, map, or search calls.
+webclaw's unified `/v1` API accepts Firecrawl-style camelCase request options directly on `/v1/scrape` and `/v1/crawl`, so you only need one clean endpoint surface.
 
 ## Scrape
 
 ```bash
-curl https://api.webclaw.io/v2/scrape \
+curl -X POST https://api.webclaw.io/v1/scrape \
   -H "Authorization: Bearer $WEBCLAW_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "url": "https://example.com",
-    "formats": ["markdown"]
+    "formats": ["markdown"],
+    "onlyMainContent": true
   }'
 ```
 
 ## Crawl
 
 ```bash
-curl https://api.webclaw.io/v2/crawl \
+curl -X POST https://api.webclaw.io/v1/crawl \
   -H "Authorization: Bearer $WEBCLAW_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
@@ -27,17 +28,20 @@ curl https://api.webclaw.io/v2/crawl \
   }'
 ```
 
-Poll the returned crawl id:
+Poll or cancel the returned crawl id:
 
 ```bash
-curl https://api.webclaw.io/v2/crawl/$CRAWL_ID \
+curl https://api.webclaw.io/v1/crawl/$CRAWL_ID \
+  -H "Authorization: Bearer $WEBCLAW_API_KEY"
+
+curl -X DELETE https://api.webclaw.io/v1/crawl/$CRAWL_ID \
   -H "Authorization: Bearer $WEBCLAW_API_KEY"
 ```
 
 ## Map
 
 ```bash
-curl https://api.webclaw.io/v2/map \
+curl -X POST https://api.webclaw.io/v1/map \
   -H "Authorization: Bearer $WEBCLAW_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
@@ -48,13 +52,11 @@ curl https://api.webclaw.io/v2/map \
 ## Search
 
 ```bash
-curl https://api.webclaw.io/v2/search \
+curl -X POST https://api.webclaw.io/v1/search \
   -H "Authorization: Bearer $WEBCLAW_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "query": "site:docs.rs tokio tutorial",
-    "limit": 5
+    "num_results": 5
   }'
 ```
-
-Compatibility routes are meant to reduce migration friction. For new projects, prefer the native `/v1` API because it exposes webclaw-specific options more directly.

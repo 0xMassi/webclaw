@@ -4,14 +4,14 @@
 /// as JSON inside script tags rather than in visible DOM elements. This module
 /// walks those JSON blobs and recovers text content as a fallback when normal
 /// DOM extraction yields sparse results.
+use std::fmt::Write as _;
 use std::sync::LazyLock as Lazy;
 
 use scraper::{Html, Selector};
 use tracing::debug;
 
-static SCRIPT_JSON_SELECTOR: Lazy<Selector> =
-    Lazy::new(|| Selector::parse("script[type='application/json']").unwrap());
-static PAGE_PROPS_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("[data-page]").unwrap());
+static SCRIPT_JSON_SELECTOR: Lazy<Selector> = static_selector!("script[type='application/json']");
+static PAGE_PROPS_SELECTOR: Lazy<Selector> = static_selector!("[data-page]");
 
 /// Below this word count, try data islands for supplemental content.
 /// Set high enough to cover marketing homepages with partial SSR (e.g., Notion
@@ -119,7 +119,7 @@ pub fn try_extract(doc: &Html, dom_word_count: usize, existing_markdown: &str) -
     let mut md = String::new();
     for chunk in &all_chunks {
         if let Some(ref h) = chunk.heading {
-            md.push_str(&format!("\n## {h}\n\n"));
+            let _ = write!(md, "\n## {h}\n\n");
         }
         md.push_str(&chunk.body);
         md.push_str("\n\n");
@@ -271,10 +271,9 @@ fn extract_contentful_node(
             let content = map.get("content")?.as_array()?;
             let mut parts = Vec::new();
             for child in content {
-                if let Some(chunk) = child
-                    .as_object()
-                    .and_then(|m| m.get("nodeType").and_then(|v| v.as_str()))
-                    .and_then(|nt| extract_contentful_node(child.as_object().unwrap(), nt))
+                if let Some(obj) = child.as_object()
+                    && let Some(nt) = obj.get("nodeType").and_then(|v| v.as_str())
+                    && let Some(chunk) = extract_contentful_node(obj, nt)
                 {
                     if let Some(h) = &chunk.heading {
                         parts.push(format!("## {h}"));

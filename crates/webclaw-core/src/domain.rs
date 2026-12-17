@@ -3,6 +3,8 @@
 /// domain-specific prompts or post-processing.
 use serde::{Deserialize, Serialize};
 
+use crate::text::contains_ascii_ci;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DomainType {
@@ -97,15 +99,15 @@ fn detect_from_url(url: &str) -> Option<DomainType> {
 
 /// Fallback: check HTML for structural hints when URL isn't enough.
 fn detect_from_dom(html: &str) -> DomainType {
-    let lower = html.to_lowercase();
-
     // Article signals: <article> tag, schema.org Article type
-    if lower.contains("<article") || lower.contains("schema.org/article") {
+    if contains_ascii_ci(html, "<article") || contains_ascii_ci(html, "schema.org/article") {
         return DomainType::Article;
     }
 
     // Documentation signals
-    if lower.contains("docsearch") || lower.contains("sidebar-nav") || lower.contains("doc-content")
+    if contains_ascii_ci(html, "docsearch")
+        || contains_ascii_ci(html, "sidebar-nav")
+        || contains_ascii_ci(html, "doc-content")
     {
         return DomainType::Documentation;
     }

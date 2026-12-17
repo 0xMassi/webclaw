@@ -9,6 +9,10 @@ mod cleanup;
 mod images;
 mod links;
 mod metadata;
+mod sanitize;
+
+use std::fmt::Write as _;
+use std::io;
 
 use crate::types::ExtractionResult;
 
@@ -40,7 +44,7 @@ pub fn to_llm_text(result: &ExtractionResult, url: Option<&str>) -> String {
         for (text, href) in &processed.links {
             let label = links::clean_link_label(text);
             if !label.is_empty() {
-                out.push_str(&format!("- {label}: {href}\n"));
+                let _ = writeln!(out, "- {label}: {href}");
             }
         }
     }
@@ -81,39 +85,51 @@ pub fn to_llm_text(result: &ExtractionResult, url: Option<&str>) -> String {
 /// `ItemList` records and Next.js `pageProps`-style blobs without a useful
 /// `@type` are dropped — they're almost always navigation chrome or framework
 /// hydration state.
+/// Check if the compact JSON serialization of `v` fits within `limit` bytes
+/// without allocating a full serialized `String` (aborts as soon as `limit` is exceeded).
+fn json_size_within(v: &serde_json::Value, limit: usize) -> bool {
+    struct LimitWriter {
+        remaining: usize,
+    }
+    impl io::Write for LimitWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.len() > self.remaining {
+                return Err(io::Error::other("size limit exceeded"));
+            }
+            self.remaining -= buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(LimitWriter { remaining: limit }, v).is_ok()
+}
+
 fn is_useful_structured_data(v: &serde_json::Value) -> bool {
+    const MAX_UNTYPED_BYTES: usize = 4 * 1024;
     let Some(obj) = v.as_object() else {
         // SvelteKit can emit compact arrays of page data. Keep those if they
         // are small enough to be useful, while still dropping giant hydration
         // arrays under the same budget as untyped objects.
         if v.is_array() {
-            let serialized = serde_json::to_string(v).unwrap_or_default();
-            return serialized.len() <= 4 * 1024;
+            return json_size_within(v, MAX_UNTYPED_BYTES);
         }
         return false;
     };
     // JSON-LD: @type drives the decision.
     if let Some(t) = obj.get("@type") {
-        let types: Vec<String> = match t {
-            serde_json::Value::String(s) => vec![s.to_ascii_lowercase()],
-            serde_json::Value::Array(a) => a
-                .iter()
-                .filter_map(|x| x.as_str())
-                .map(str::to_ascii_lowercase)
-                .collect(),
-            _ => Vec::new(),
-        };
-        if types.is_empty() {
-            return false;
-        }
-        // Drop low-info chrome types.
         const DROP_TYPES: &[&str] = &["website", "webpage", "sitenavigationelement"];
-        return types.iter().any(|t| !DROP_TYPES.iter().any(|d| t == d));
+        let keep_type = |s: &str| !DROP_TYPES.iter().any(|d| s.eq_ignore_ascii_case(d));
+        return match t {
+            serde_json::Value::String(s) => keep_type(s),
+            serde_json::Value::Array(a) => a.iter().filter_map(|x| x.as_str()).any(keep_type),
+            _ => false,
+        };
     }
     // Next.js pageProps / SvelteKit data without @type: keep only if compact.
     // Anything over ~4KB is almost certainly hydration state, not content.
-    let serialized = serde_json::to_string(v).unwrap_or_default();
-    serialized.len() <= 4 * 1024
+    json_size_within(v, MAX_UNTYPED_BYTES)
 }
 
 /// Recursively remove long fields that duplicate the rendered markdown body.

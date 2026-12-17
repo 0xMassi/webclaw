@@ -8,7 +8,7 @@ exclude = ["testdata/*"]
 
 [dependencies]
 webclaw-core = { workspace = true }
-webclaw-pdf = { path = "../webclaw-pdf" }
+webclaw-pdf = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -44,3 +44,6 @@ browser = ["dep:chromey"]
 
 [dev-dependencies]
 tempfile = "3"
+
+[lints]
+workspace = true

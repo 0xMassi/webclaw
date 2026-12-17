@@ -1,13 +1,21 @@
+//! webclaw-core: Pure HTML content extraction engine for LLMs.
+//!
+//! Takes raw HTML + optional URL, returns structured content
+//! (metadata, markdown, plain text, links, images, code blocks).
+//! Zero network dependencies — WASM-compatible by design.
+#![cfg_attr(
+    not(test),
+    deny(clippy::exit, clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
+
+#[macro_use]
+mod macros;
+
 pub mod brand;
 pub mod cancel;
 pub mod chunk;
 pub mod citations;
 pub(crate) mod data_island;
-/// webclaw-core: Pure HTML content extraction engine for LLMs.
-///
-/// Takes raw HTML + optional URL, returns structured content
-/// (metadata, markdown, plain text, links, images, code blocks).
-/// Zero network dependencies — WASM-compatible by design.
 pub mod diff;
 pub mod domain;
 pub mod endpoints;
@@ -26,6 +34,7 @@ pub mod reddit;
 pub mod select;
 pub mod structured_data;
 pub mod tables;
+pub(crate) mod text;
 pub mod types;
 pub mod xpath;
 pub mod youtube;
@@ -201,12 +210,12 @@ fn extract_uncancelled(
         });
     }
 
-    let mut doc = cancel::parse_document(html);
-    noise::strip_hidden(&mut doc);
-
     let base_url = url
         .map(|u| Url::parse(u).map_err(|_| ExtractError::InvalidUrl(u.to_string())))
         .transpose()?;
+
+    let mut doc = cancel::parse_document(html);
+    noise::strip_hidden(&mut doc);
 
     let mut meta = metadata::extract(&doc, url);
 
@@ -260,9 +269,7 @@ fn extract_uncancelled(
     if !scoped && !has_selectors && !extractor::has_main_content(&doc) && meta.word_count < 20 {
         let mut recovered = Vec::new();
         static MINIMAL_FALLBACK_SEL: std::sync::LazyLock<scraper::Selector> =
-            std::sync::LazyLock::new(|| {
-                scraper::Selector::parse("header h1, header p, footer p").unwrap()
-            });
+            static_selector!("header h1, header p, footer p");
         for el in doc.select(&MINIMAL_FALLBACK_SEL) {
             if noise::is_consent(el)
                 || el
@@ -340,8 +347,7 @@ pub fn page_links(html: &str, base_url: &str) -> Vec<String> {
         .collect()
 }
 
-static ANCHORS: std::sync::LazyLock<scraper::Selector> =
-    std::sync::LazyLock::new(|| scraper::Selector::parse("a[href]").unwrap());
+static ANCHORS: std::sync::LazyLock<scraper::Selector> = static_selector!("a[href]");
 
 /// A link on a page with the words a reader sees on and around it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]

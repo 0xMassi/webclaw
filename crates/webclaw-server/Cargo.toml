@@ -32,3 +32,6 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 anyhow         = "1"
 thiserror      = { workspace = true }
 subtle         = "2.6"
+
+[lints]
+workspace = true

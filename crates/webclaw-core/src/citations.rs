@@ -1,5 +1,6 @@
 //! Markdown with numbered link citations.
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use url::Url;
 
@@ -57,11 +58,13 @@ pub fn to_citations_after(markdown: &str, page_url: Option<&str>, after: usize) 
     out.truncate(out.trim_end().len());
     if let Some((c, n)) = open_fence {
         out.push('\n');
-        out.push_str(&(c as char).to_string().repeat(n));
+        for _ in 0..n {
+            out.push(c as char);
+        }
     }
     out.push_str("\n\n## Links\n");
     for (i, url) in refs.urls.iter().enumerate() {
-        out.push_str(&format!("\n[^{}]: {url}", base + i + 1));
+        let _ = write!(out, "\n[^{}]: {url}", base + i + 1);
     }
     (out, base + refs.urls.len())
 }

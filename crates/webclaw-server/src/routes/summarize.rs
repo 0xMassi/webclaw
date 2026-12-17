@@ -25,17 +25,34 @@ pub async fn summarize_route(
     let url = webclaw_fetch::url_security::validate_public_http_url(&req.url).await?;
 
     let extraction = state.fetch().fetch_and_extract(url.as_str()).await?;
-    let content = if extraction.content.markdown.trim().is_empty() {
-        extraction.content.plain_text.clone()
-    } else {
-        extraction.content.markdown.clone()
-    };
-    if content.trim().is_empty() {
+    if extraction.content.markdown.trim().is_empty()
+        && extraction.content.plain_text.trim().is_empty()
+    {
         return Err(ApiError::Extract(
             "no extractable content on page".to_string(),
         ));
     }
 
+    let url_str = url.to_string();
+    let content =
+        tokio::task::spawn_blocking(move || webclaw_core::to_llm_text(&extraction, Some(&url_str)))
+            .await
+            .map_err(|e| ApiError::Extract(format!("llm formatting worker failed: {e}")))?;
+    let summary = summarize_content(&content, req.max_sentences, req.model.as_deref()).await?;
+
+    Ok(Json(json!({
+        "url": req.url,
+        "summary": summary,
+    })))
+}
+
+/// Summarize already-formatted page text using the configured local/provider
+/// [`ProviderChain`].
+pub(crate) async fn summarize_content(
+    content: &str,
+    max_sentences: Option<usize>,
+    model: Option<&str>,
+) -> Result<String, ApiError> {
     let chain = ProviderChain::default().await;
     if chain.is_empty() {
         return Err(ApiError::Llm(
@@ -43,12 +60,5 @@ pub async fn summarize_route(
                 .to_string(),
         ));
     }
-
-    let content = webclaw_core::to_llm_text(&extraction, Some(url.as_str()));
-    let summary = summarize(&content, req.max_sentences, &chain, req.model.as_deref()).await?;
-
-    Ok(Json(json!({
-        "url": req.url,
-        "summary": summary,
-    })))
+    Ok(summarize(content, max_sentences, &chain, model).await?)
 }

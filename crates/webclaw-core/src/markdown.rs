@@ -2,6 +2,7 @@
 /// Walks the DOM tree and emits clean markdown, resolving relative URLs
 /// against the provided base URL when available.
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::sync::LazyLock as Lazy;
 
 use ego_tree::NodeId;
@@ -9,13 +10,20 @@ use scraper::node::Node;
 use scraper::{ElementRef, Selector};
 use url::Url;
 
-use crate::citations::{LineKind, code_span_ranges, split_code};
+mod lang;
+mod strip;
+
+use lang::{extract_language_from_class, pick_best_srcset};
+pub(crate) use strip::strip_markdown;
+use strip::{collapse_whitespace, strip_classified_markdown};
+
+use crate::citations::split_code;
 use crate::noise;
 use crate::types::{CodeBlock, Image, Link};
 
-static CODE_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("code").unwrap());
-static IMG_ALT_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("img[alt]").unwrap());
-static A_HREF_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("a[href]").unwrap());
+static CODE_SELECTOR: Lazy<Selector> = static_selector!("code");
+static IMG_ALT_SELECTOR: Lazy<Selector> = static_selector!("img[alt]");
+static A_HREF_SELECTOR: Lazy<Selector> = static_selector!("a[href]");
 
 /// Maximum recursion depth for DOM traversal.
 /// Express.co.uk live blogs and similar pages can nest 1000+ levels deep,
@@ -47,16 +55,12 @@ pub fn convert(
     let md = {
         let _noise = noise::cache_scope();
         let mut buf = MdBuf::with_capacity(4096);
-        write_node_to_md(
-            element,
+        let mut ctx = MdCtx {
             base_url,
-            &mut assets,
-            0,
+            assets: &mut assets,
             exclude,
-            0,
-            false,
-            &mut buf,
-        );
+        };
+        write_node_to_md(element, &mut ctx, 0, 0, false, &mut buf);
         buf.into_string()
     };
     let (lines, _) = split_code(&md);
@@ -137,6 +141,13 @@ impl MdBuf {
 }
 
 /// Recursive descent through the DOM, emitting markdown for each node.
+/// Shared immutable + mutable conversion state threaded through recursive DOM walks.
+struct MdCtx<'a> {
+    base_url: Option<&'a Url>,
+    assets: &'a mut ConvertedAssets,
+    exclude: &'a HashSet<NodeId>,
+}
+
 fn node_to_md(
     element: ElementRef<'_>,
     base_url: Option<&Url>,
@@ -146,30 +157,30 @@ fn node_to_md(
     depth: usize,
 ) -> String {
     let mut buf = MdBuf::with_capacity(64);
-    write_node_to_md(
-        element, base_url, assets, list_depth, exclude, depth, false, &mut buf,
-    );
+    let mut ctx = MdCtx {
+        base_url,
+        assets,
+        exclude,
+    };
+    write_node_to_md(element, &mut ctx, list_depth, depth, false, &mut buf);
     buf.into_string()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn write_node_to_md(
     element: ElementRef<'_>,
-    base_url: Option<&Url>,
-    assets: &mut ConvertedAssets,
+    ctx: &mut MdCtx<'_>,
     list_depth: usize,
-    exclude: &HashSet<NodeId>,
     depth: usize,
     ancestors_checked: bool,
     out: &mut MdBuf,
 ) {
-    if crate::cancel::requested() || exclude.contains(&element.id()) {
+    if crate::cancel::requested() || ctx.exclude.contains(&element.id()) {
         return;
     }
 
     // Guard against deeply nested DOM trees (e.g., Express.co.uk live blogs).
     if depth > MAX_DOM_DEPTH {
-        out.push_str(&collect_text_excluding(element, exclude));
+        out.push_str(&collect_text_excluding(element, ctx.exclude));
         return;
     }
 
@@ -179,7 +190,7 @@ fn write_node_to_md(
         // Still collect images and links from noise elements — they're useful
         // metadata even though we don't include the noise text in markdown.
         // We strip noise text but preserve link/image references as metadata.
-        collect_assets_from_noise(element, base_url, assets);
+        collect_assets_from_noise(element, ctx.base_url, ctx.assets);
         return;
     }
 
@@ -195,7 +206,7 @@ fn write_node_to_md(
                 "h5" => "\n\n##### ",
                 _ => "\n\n###### ",
             };
-            let text = inline_text(element, base_url, assets, exclude, depth);
+            let text = inline_text(element, ctx.base_url, ctx.assets, ctx.exclude, depth);
             out.push_str(prefix);
             out.push_str(&text);
             out.push_str("\n\n");
@@ -203,7 +214,7 @@ fn write_node_to_md(
 
         // Paragraph
         "p" => {
-            let text = inline_text(element, base_url, assets, exclude, depth);
+            let text = inline_text(element, ctx.base_url, ctx.assets, ctx.exclude, depth);
             out.push_str("\n\n");
             out.push_str(&text);
             out.push_str("\n\n");
@@ -211,15 +222,15 @@ fn write_node_to_md(
 
         // Links
         "a" => {
-            let text = inline_text(element, base_url, assets, exclude, depth);
+            let text = inline_text(element, ctx.base_url, ctx.assets, ctx.exclude, depth);
             let href = element
                 .value()
                 .attr("href")
-                .map(|h| resolve_url(h, base_url))
+                .map(|h| resolve_url(h, ctx.base_url))
                 .unwrap_or_default();
 
             if !text.is_empty() && !href.is_empty() {
-                assets.links.push(Link {
+                ctx.assets.links.push(Link {
                     text: text.clone(),
                     href: href.clone(),
                 });
@@ -251,7 +262,7 @@ fn write_node_to_md(
             let src = if raw_src.starts_with("data:") || raw_src.starts_with("blob:") {
                 String::new()
             } else {
-                resolve_url(raw_src, base_url)
+                resolve_url(raw_src, ctx.base_url)
             };
 
             // Try srcset for better resolution image
@@ -261,14 +272,14 @@ fn write_node_to_md(
                     .value()
                     .attr("srcset")
                     .and_then(pick_best_srcset)
-                    .map(|s| resolve_url(&s, base_url))
+                    .map(|s| resolve_url(&s, ctx.base_url))
                     .unwrap_or_default()
             } else {
                 src
             };
 
             if !src.is_empty() {
-                assets.images.push(Image {
+                ctx.assets.images.push(Image {
                     alt: alt.clone(),
                     src: src.clone(),
                 });
@@ -284,11 +295,16 @@ fn write_node_to_md(
         // in <b>), treat as a container instead of inline bold.
         "strong" | "b" => {
             if cell_has_block_content(element) {
-                write_children_to_md(
-                    element, base_url, assets, list_depth, exclude, depth, true, out,
-                );
+                write_children_to_md(element, ctx, list_depth, depth, true, out);
             } else {
-                let inner = inline_text_checked(element, base_url, assets, exclude, depth, true);
+                let inner = inline_text_checked(
+                    element,
+                    ctx.base_url,
+                    ctx.assets,
+                    ctx.exclude,
+                    depth,
+                    true,
+                );
                 if inner.trim().is_empty() {
                     out.push_str(&inner);
                 } else {
@@ -300,11 +316,16 @@ fn write_node_to_md(
         // Italic — same block-content check as bold.
         "em" | "i" => {
             if cell_has_block_content(element) {
-                write_children_to_md(
-                    element, base_url, assets, list_depth, exclude, depth, true, out,
-                );
+                write_children_to_md(element, ctx, list_depth, depth, true, out);
             } else {
-                let inner = inline_text_checked(element, base_url, assets, exclude, depth, true);
+                let inner = inline_text_checked(
+                    element,
+                    ctx.base_url,
+                    ctx.assets,
+                    ctx.exclude,
+                    depth,
+                    true,
+                );
                 if inner.trim().is_empty() {
                     out.push_str(&inner);
                 } else {
@@ -349,7 +370,7 @@ fn write_node_to_md(
             };
 
             let code = code.trim_matches('\n').to_string();
-            assets.code_blocks.push(CodeBlock {
+            ctx.assets.code_blocks.push(CodeBlock {
                 language: lang.clone(),
                 code: code.clone(),
             });
@@ -364,7 +385,14 @@ fn write_node_to_md(
 
         // Blockquote
         "blockquote" => {
-            let inner = children_to_md(element, base_url, assets, list_depth, exclude, depth);
+            let inner = children_to_md(
+                element,
+                ctx.base_url,
+                ctx.assets,
+                list_depth,
+                ctx.exclude,
+                depth,
+            );
             out.push_str("\n\n");
             for (i, line) in inner.trim().lines().enumerate() {
                 if i > 0 {
@@ -378,7 +406,15 @@ fn write_node_to_md(
 
         // Unordered list
         "ul" => {
-            let items = list_items(element, base_url, assets, list_depth, false, exclude, depth);
+            let items = list_items(
+                element,
+                ctx.base_url,
+                ctx.assets,
+                list_depth,
+                false,
+                ctx.exclude,
+                depth,
+            );
             out.push_str("\n\n");
             out.push_str(&items);
             out.push_str("\n\n");
@@ -386,7 +422,15 @@ fn write_node_to_md(
 
         // Ordered list
         "ol" => {
-            let items = list_items(element, base_url, assets, list_depth, true, exclude, depth);
+            let items = list_items(
+                element,
+                ctx.base_url,
+                ctx.assets,
+                list_depth,
+                true,
+                ctx.exclude,
+                depth,
+            );
             out.push_str("\n\n");
             out.push_str(&items);
             out.push_str("\n\n");
@@ -394,7 +438,7 @@ fn write_node_to_md(
 
         // List item — handled by ul/ol parent, but if encountered standalone:
         "li" => {
-            let text = inline_text(element, base_url, assets, exclude, depth);
+            let text = inline_text(element, ctx.base_url, ctx.assets, ctx.exclude, depth);
             out.push_str("- ");
             out.push_str(&text);
             out.push('\n');
@@ -408,16 +452,14 @@ fn write_node_to_md(
 
         // Table
         "table" => {
-            let tbl = table_to_md(element, base_url, assets, exclude, depth);
+            let tbl = table_to_md(element, ctx.base_url, ctx.assets, ctx.exclude, depth);
             out.push_str("\n\n");
             out.push_str(&tbl);
             out.push_str("\n\n");
         }
 
         // Divs and other containers — just recurse into the same buffer
-        _ => write_children_to_md(
-            element, base_url, assets, list_depth, exclude, depth, true, out,
-        ),
+        _ => write_children_to_md(element, ctx, list_depth, depth, true, out),
     }
 }
 
@@ -431,19 +473,19 @@ fn children_to_md(
     depth: usize,
 ) -> String {
     let mut buf = MdBuf::with_capacity(64);
-    write_children_to_md(
-        element, base_url, assets, list_depth, exclude, depth, false, &mut buf,
-    );
+    let mut ctx = MdCtx {
+        base_url,
+        assets,
+        exclude,
+    };
+    write_children_to_md(element, &mut ctx, list_depth, depth, false, &mut buf);
     buf.into_string()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn write_children_to_md(
     element: ElementRef<'_>,
-    base_url: Option<&Url>,
-    assets: &mut ConvertedAssets,
+    ctx: &mut MdCtx<'_>,
     list_depth: usize,
-    exclude: &HashSet<NodeId>,
     depth: usize,
     ancestors_checked: bool,
     out: &mut MdBuf,
@@ -456,16 +498,7 @@ fn write_children_to_md(
             Node::Element(_) => {
                 if let Some(child_el) = ElementRef::wrap(child) {
                     out.mark_sibling_boundary();
-                    write_node_to_md(
-                        child_el,
-                        base_url,
-                        assets,
-                        list_depth,
-                        exclude,
-                        depth + 1,
-                        ancestors_checked,
-                        out,
-                    );
+                    write_node_to_md(child_el, ctx, list_depth, depth + 1, ancestors_checked, out);
                 }
             }
             Node::Text(text) if !text.is_empty() => {
@@ -501,6 +534,11 @@ fn inline_text_checked(
     if crate::cancel::requested() {
         return String::new();
     }
+    let mut ctx = MdCtx {
+        base_url,
+        assets,
+        exclude,
+    };
     for child in element.children() {
         match child.value() {
             Node::Element(_) => {
@@ -508,10 +546,8 @@ fn inline_text_checked(
                     raw.mark_sibling_boundary();
                     write_node_to_md(
                         child_el,
-                        base_url,
-                        assets,
+                        &mut ctx,
                         0,
-                        exclude,
                         depth + 1,
                         ancestors_checked,
                         &mut raw,
@@ -760,7 +796,7 @@ fn list_items(
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ");
-                out.push_str(&format!("{indent}{bullet} {text}\n"));
+                let _ = writeln!(out, "{indent}{bullet} {text}");
 
                 if !nested_lists.is_empty() {
                     out.push_str(&nested_lists);
@@ -930,145 +966,6 @@ fn table_to_md(
 
     out.trim_end().to_string()
 }
-
-/// Extract language hint from code element class (e.g., "language-rust", "lang-js", "highlight-python")
-/// Known language names to match as bare class values (e.g., `class="javascript"`).
-const KNOWN_LANGS: &[&str] = &[
-    "javascript",
-    "typescript",
-    "python",
-    "rust",
-    "go",
-    "java",
-    "c",
-    "cpp",
-    "csharp",
-    "ruby",
-    "php",
-    "swift",
-    "kotlin",
-    "scala",
-    "shell",
-    "bash",
-    "zsh",
-    "fish",
-    "sql",
-    "html",
-    "css",
-    "scss",
-    "sass",
-    "less",
-    "json",
-    "yaml",
-    "yml",
-    "toml",
-    "xml",
-    "markdown",
-    "md",
-    "jsx",
-    "tsx",
-    "vue",
-    "svelte",
-    "graphql",
-    "protobuf",
-    "dockerfile",
-    "makefile",
-    "lua",
-    "perl",
-    "r",
-    "matlab",
-    "haskell",
-    "elixir",
-    "erlang",
-    "clojure",
-    "dart",
-    "zig",
-    "nim",
-    "wasm",
-    "diff",
-    "text",
-    "plaintext",
-    "console",
-];
-
-fn extract_language_from_class(class: &str) -> Option<String> {
-    for cls in class.split_whitespace() {
-        // Standard prefixes: language-js, lang-python, highlight-rust
-        for prefix in &["language-", "lang-", "highlight-"] {
-            if let Some(lang) = cls.strip_prefix(prefix)
-                && !lang.is_empty()
-                && lang.len() < 20
-            {
-                return Some(normalize_lang(lang));
-            }
-        }
-        // Sandpack prefix (sp-javascript, sp-python) — validate against known langs
-        if let Some(lang) = cls.strip_prefix("sp-") {
-            let lower = lang.to_lowercase();
-            if KNOWN_LANGS.contains(&lower.as_str()) {
-                return Some(normalize_lang(&lower));
-            }
-        }
-        // Bare language name as class: class="javascript" or class="python"
-        let lower = cls.to_lowercase();
-        if KNOWN_LANGS.contains(&lower.as_str()) {
-            return Some(normalize_lang(&lower));
-        }
-    }
-    None
-}
-
-/// Normalize language identifiers to common short forms.
-fn normalize_lang(lang: &str) -> String {
-    match lang.to_lowercase().as_str() {
-        "javascript" | "js" => "js".to_string(),
-        "typescript" | "ts" => "ts".to_string(),
-        "python" | "py" => "python".to_string(),
-        "csharp" | "cs" | "c#" => "csharp".to_string(),
-        "cpp" | "c++" => "cpp".to_string(),
-        "shell" | "bash" | "zsh" | "sh" => "bash".to_string(),
-        "yaml" | "yml" => "yaml".to_string(),
-        "markdown" | "md" => "markdown".to_string(),
-        "plaintext" | "text" => "text".to_string(),
-        other => other.to_string(),
-    }
-}
-
-/// Pick the best (largest) image from an HTML srcset attribute.
-/// srcset format: "url1 300w, url2 600w, url3 1200w" or "url1 1x, url2 2x"
-fn pick_best_srcset(srcset: &str) -> Option<String> {
-    let mut best_url = None;
-    let mut best_size: u32 = 0;
-
-    for entry in srcset.split(',') {
-        let parts: Vec<&str> = entry.split_whitespace().collect();
-        if parts.is_empty() {
-            continue;
-        }
-        let url = parts[0];
-        // Skip data URIs
-        if url.starts_with("data:") || url.starts_with("blob:") {
-            continue;
-        }
-        let size = if parts.len() > 1 {
-            let descriptor = parts[1];
-            // Parse "300w" or "2x"
-            descriptor
-                .trim_end_matches(|c: char| !c.is_ascii_digit())
-                .parse::<u32>()
-                .unwrap_or(1)
-        } else {
-            1
-        };
-        if size > best_size {
-            best_size = size;
-            best_url = Some(url.to_string());
-        }
-    }
-
-    best_url
-}
-
 /// Collect images and links from a noise element without adding text to markdown.
 /// This preserves valuable metadata (links, images) from nav/header/footer
 /// that would otherwise be completely lost.
@@ -1119,149 +1016,6 @@ pub fn resolve_url(href: &str, base_url: Option<&Url>) -> String {
 
     href.to_string()
 }
-
-/// Collapses and trims prose whitespace while preserving code lines.
-fn collapse_whitespace<'a>(lines: impl IntoIterator<Item = (&'a str, LineKind)>) -> String {
-    let mut result = String::new();
-    let mut blank_lines = 0;
-    let mut content_end = 0;
-
-    for (line, kind) in lines {
-        let line = if matches!(kind, LineKind::Code) {
-            line.lines().next().unwrap_or_default()
-        } else {
-            line.trim_end()
-        };
-        if matches!(kind, LineKind::Prose) && line.is_empty() {
-            if result.is_empty() {
-                continue;
-            }
-            blank_lines += 1;
-            if blank_lines <= 2 {
-                result.push('\n');
-            }
-        } else {
-            blank_lines = 0;
-            let line = if result.is_empty() && !matches!(kind, LineKind::Code) {
-                line.trim_start()
-            } else {
-                line
-            };
-            result.push_str(line);
-            content_end = result.len();
-            result.push('\n');
-        }
-    }
-
-    result.truncate(content_end);
-    result
-}
-
-/// Strips Markdown formatting from prose while retaining fenced code as text.
-pub(crate) fn strip_markdown(md: &str) -> String {
-    strip_classified_markdown(&split_code(md).0)
-        .into_iter()
-        .map(|(line, _)| line)
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn strip_classified_markdown(lines: &[(&str, LineKind)]) -> Vec<(String, LineKind)> {
-    let mut plain = Vec::new();
-    let mut prose = String::new();
-    for (line, kind) in lines {
-        match kind {
-            LineKind::Prose => prose.push_str(line),
-            LineKind::Fence => {
-                strip_prose(&prose, &mut plain);
-                prose.clear();
-            }
-            LineKind::Code => {
-                plain.extend(line.lines().map(|line| (line.to_owned(), LineKind::Code)))
-            }
-        }
-    }
-    strip_prose(&prose, &mut plain);
-    plain
-}
-
-fn strip_prose(md: &str, lines: &mut Vec<(String, LineKind)>) {
-    use regex::Regex;
-    use std::sync::LazyLock as Lazy;
-
-    static LINK_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\[([^\]]*)\]\([^)]*\)").unwrap());
-    static IMG_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"!\[([^\]]*)\]\([^)]*\)").unwrap());
-    static BOLD_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\*\*([^*]+)\*\*").unwrap());
-    static ITALIC_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\*([^*]+)\*").unwrap());
-    static HEADING_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?m)^#{1,6}\s+").unwrap());
-    // Table separator rows: | --- | --- | (with optional colons for alignment)
-    static TABLE_SEP_RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"^\|\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|$").unwrap());
-
-    let s = IMG_RE.replace_all(md, "$1");
-    let s = LINK_RE.replace_all(&s, "$1");
-    let s = BOLD_RE.replace_all(&s, "$1");
-    let s = ITALIC_RE.replace_all(&s, "$1");
-    let s = strip_inline_code_delimiters(&s);
-    let s = HEADING_RE.replace_all(&s, "");
-
-    for line in s.lines() {
-        let trimmed = line.trim();
-
-        // Skip table separator rows (| --- | --- |)
-        if TABLE_SEP_RE.is_match(trimmed) {
-            continue;
-        }
-
-        // Convert table data rows: strip leading/trailing pipes, replace inner pipes with tabs.
-        // Require at least 2 chars so the slice `[1..len-1]` stays non-empty on single-pipe rows
-        // (which aren't real tables anyway); a lone `|` previously panicked at `begin <= end`.
-        if trimmed.len() >= 2 && trimmed.starts_with('|') && trimmed.ends_with('|') {
-            let inner = &trimmed[1..trimmed.len() - 1];
-            let cells: Vec<&str> = inner.split('|').map(|c| c.trim()).collect();
-            lines.push((cells.join("\t"), LineKind::Prose));
-            continue;
-        }
-
-        lines.push((line.to_owned(), LineKind::Prose));
-    }
-}
-
-/// Removes matched inline code delimiters and their optional padding.
-fn strip_inline_code_delimiters(markdown: &str) -> String {
-    static PARAGRAPH_BREAK_RE: Lazy<regex::Regex> =
-        Lazy::new(|| regex::Regex::new(r"\r?\n(?:[ \t]*\r?\n)+").unwrap());
-
-    let mut plain = String::with_capacity(markdown.len());
-    let mut start = 0;
-    for separator in PARAGRAPH_BREAK_RE.find_iter(markdown) {
-        strip_paragraph_code_delimiters(&markdown[start..separator.start()], &mut plain);
-        plain.push_str(separator.as_str());
-        start = separator.end();
-    }
-    strip_paragraph_code_delimiters(&markdown[start..], &mut plain);
-    plain
-}
-
-fn strip_paragraph_code_delimiters(markdown: &str, plain: &mut String) {
-    let mut copied = 0;
-    for (start, end) in code_span_ranges(markdown.as_bytes()) {
-        let width = markdown.as_bytes()[start..end]
-            .iter()
-            .take_while(|&&b| b == b'`')
-            .count();
-        let content = &markdown[start + width..end - width];
-        let unpadded = content
-            .strip_prefix(' ')
-            .and_then(|s| s.strip_suffix(' '))
-            .filter(|s| !s.trim_matches(' ').is_empty());
-        plain.push_str(&markdown[copied..start]);
-        plain.push_str(unpadded.unwrap_or(content));
-        copied = end;
-    }
-    plain.push_str(&markdown[copied..]);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

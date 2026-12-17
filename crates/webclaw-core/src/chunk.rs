@@ -33,8 +33,7 @@ pub struct Chunk {
     pub text: String,
 }
 
-static LINK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\[([^\]]*)\]\([^)]*\)").expect("valid link pattern"));
+static LINK: LazyLock<Regex> = static_regex!(r"\[([^\]]*)\]\([^)]*\)");
 
 #[derive(Clone)]
 struct Part {

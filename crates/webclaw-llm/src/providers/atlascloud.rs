@@ -24,7 +24,8 @@ impl AtlasCloudProvider {
         let model = model
             .or_else(|| std::env::var("ATLASCLOUD_MODEL").ok())
             .unwrap_or_else(|| "qwen/qwen3.5-flash".into());
-        let inner = OpenAiProvider::new(Some(key), Some(base_url), Some(model))?;
+        let inner =
+            OpenAiProvider::with_name("atlascloud", Some(key), Some(base_url), Some(model))?;
         Some(Self { inner })
     }
 

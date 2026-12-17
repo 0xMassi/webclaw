@@ -4,10 +4,8 @@ use std::sync::LazyLock;
 use scraper::{Html, Selector};
 use serde_json::{Map, Value};
 
-static PRODUCT_META: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("meta[property^='product:']").unwrap());
-static MAGENTO_INIT: LazyLock<Selector> =
-    LazyLock::new(|| Selector::parse("script[type='text/x-magento-init']").unwrap());
+static PRODUCT_META: LazyLock<Selector> = static_selector!("meta[property^='product:']");
+static MAGENTO_INIT: LazyLock<Selector> = static_selector!("script[type='text/x-magento-init']");
 
 pub fn extract_product_meta(doc: &Html) -> Option<Value> {
     let mut meta = Map::new();
@@ -33,6 +31,10 @@ pub fn extract_magento_gallery(doc: &Html) -> Option<Value> {
     })
 }
 
+use crate::text::{
+    find_ascii_ci as find_ascii_case_insensitive, rfind_ascii_ci as rfind_ascii_case_insensitive,
+};
+
 /// Extract all JSON-LD blocks from raw HTML.
 ///
 /// Returns parsed JSON values, skipping any blocks that fail to parse.
@@ -43,7 +45,7 @@ pub fn extract_json_ld(html: &str) -> Vec<Value> {
     let needle = "application/ld+json";
 
     let mut search_from = 0;
-    while let Some(tag_start) = html[search_from..].find("<script") {
+    while let Some(tag_start) = find_ascii_case_insensitive(&html[search_from..], "<script") {
         let abs_start = search_from + tag_start;
         let tag_region = &html[abs_start..];
 
@@ -53,18 +55,14 @@ pub fn extract_json_ld(html: &str) -> Vec<Value> {
 
         let opening_tag = &tag_region[..tag_end_offset];
 
-        if !opening_tag.to_lowercase().contains(needle) {
+        if find_ascii_case_insensitive(opening_tag, needle).is_none() {
             search_from = abs_start + tag_end_offset + 1;
             continue;
         }
 
         let content_start = abs_start + tag_end_offset + 1;
         let remaining = &html[content_start..];
-        let Some((close_offset, _)) = remaining.match_indices('<').find(|(offset, _)| {
-            remaining[*offset..]
-                .get(..9)
-                .is_some_and(|tag| tag.eq_ignore_ascii_case("</script>"))
-        }) else {
+        let Some(close_offset) = find_ascii_case_insensitive(remaining, "</script>") else {
             break;
         };
 
@@ -102,7 +100,7 @@ pub fn extract_next_data(html: &str) -> Vec<Value> {
     };
 
     // Find the enclosing <script> tag
-    let Some(tag_start) = html[..id_pos].rfind("<script") else {
+    let Some(tag_start) = rfind_ascii_case_insensitive(&html[..id_pos], "<script") else {
         return Vec::new();
     };
     let tag_region = &html[tag_start..];
@@ -113,7 +111,7 @@ pub fn extract_next_data(html: &str) -> Vec<Value> {
 
     let content_start = tag_start + tag_end + 1;
     let remaining = &html[content_start..];
-    let Some(close) = remaining.find("</script>") else {
+    let Some(close) = find_ascii_case_insensitive(remaining, "</script>") else {
         return Vec::new();
     };
 

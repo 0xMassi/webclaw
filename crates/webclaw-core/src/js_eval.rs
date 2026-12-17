@@ -13,8 +13,8 @@ use rquickjs::{Context, Runtime};
 use scraper::{Html, Selector};
 use tracing::debug;
 
-static SCRIPT_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("script").unwrap());
-static HTML_TAG_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"<[^>]+>").unwrap());
+static SCRIPT_SELECTOR: Lazy<Selector> = static_selector!("script");
+static HTML_TAG_RE: Lazy<Regex> = static_regex!(r"<[^>]+>");
 const JS_EVAL_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Markers that, if absent from the HTML, prove the QuickJS scan cannot find
@@ -80,13 +80,19 @@ pub fn extract_js_data_from_doc(doc: &Html) -> Vec<JsDataBlob> {
         return Vec::new();
     }
 
-    let rt = Runtime::new().expect("QuickJS runtime creation failed");
+    let Ok(rt) = Runtime::new() else {
+        tracing::warn!("QuickJS runtime creation failed; skipping inline JS extraction");
+        return Vec::new();
+    };
     rt.set_memory_limit(64 * 1024 * 1024); // 64 MB
     rt.set_max_stack_size(1024 * 1024); // 1 MB
     let deadline = Instant::now() + JS_EVAL_TIMEOUT;
     rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
 
-    let ctx = Context::full(&rt).expect("QuickJS context creation failed");
+    let Ok(ctx) = Context::full(&rt) else {
+        tracing::warn!("QuickJS context creation failed; skipping inline JS extraction");
+        return Vec::new();
+    };
 
     ctx.with(|ctx| {
         // Set up minimal browser stubs so scripts don't crash on missing globals.

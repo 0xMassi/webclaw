@@ -4,19 +4,31 @@
 /// Uses a local-first architecture: fetches pages directly, then falls back
 /// to the webclaw cloud API (api.webclaw.io) when bot protection or
 /// JS rendering is detected. Set WEBCLAW_API_KEY for automatic fallback.
+use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use serde_json::json;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use webclaw_fetch::cloud::{self, CloudClient, SmartFetchResult};
 
 use crate::tools::*;
+
+mod config;
+mod formatting;
+mod research_store;
+
+pub(crate) use config::LOCAL_FETCH_TIMEOUT;
+#[cfg(not(feature = "browser"))]
+pub(crate) use formatting::js_results;
+
+use config::*;
+use formatting::*;
+use research_store::*;
 
 #[derive(Clone)]
 pub struct WebclawMcp {
@@ -43,314 +55,9 @@ pub struct WebclawMcp {
     llm_chain: Option<Arc<webclaw_llm::ProviderChain>>,
     cloud: Option<CloudClient>,
 }
-
-fn parse_browser(browser: Option<&str>) -> Result<webclaw_fetch::BrowserProfile, String> {
-    use webclaw_fetch::BrowserProfile;
-    Ok(match browser {
-        None | Some("chrome") => BrowserProfile::Chrome,
-        Some("chrome-macos") => BrowserProfile::ChromeMacos,
-        Some("firefox") => BrowserProfile::Firefox,
-        Some("safari") => BrowserProfile::Safari,
-        Some("safari-ios") => BrowserProfile::SafariIos,
-        Some("edge") => BrowserProfile::Edge,
-        Some("random") => BrowserProfile::Random,
-        Some(other) => {
-            return Err(format!(
-                "unknown browser \"{other}\": use chrome, chrome-macos, firefox, safari, safari-ios, edge or random"
-            ));
-        }
-    })
-}
-
-#[cfg(feature = "browser")]
-fn render_from_env(
-    config: &webclaw_fetch::FetchConfig,
-) -> Option<webclaw_fetch::render::RenderConfig> {
-    use webclaw_fetch::render::{BrowserSource, RenderConfig, RenderPool};
-    let mode = std::env::var("WEBCLAW_RENDER").unwrap_or_default();
-    if mode == "never" {
-        return None;
-    }
-    let source = match std::env::var("WEBCLAW_CDP_URL") {
-        Ok(endpoint) if !endpoint.is_empty() => BrowserSource::Connect(endpoint),
-        _ => BrowserSource::launch_for(config).with_profile(
-            std::env::var_os("WEBCLAW_BROWSER_PROFILE")
-                .filter(|dir| !dir.is_empty())
-                .map(Into::into),
-        ),
-    };
-    Some(RenderConfig {
-        pool: Arc::new(RenderPool::new(source, LOCAL_FETCH_TIMEOUT)),
-        always: mode == "always",
-        wait_for: None,
-        block: webclaw_fetch::Block::default(),
-        solve: false,
-    })
-}
-
-#[cfg(feature = "browser")]
-fn apply_render(
-    config: &mut webclaw_fetch::FetchConfig,
-    mode: Option<&str>,
-    wait_for: Option<String>,
-    block: Option<&str>,
-    solve: Option<bool>,
-) -> Result<(), String> {
-    if !matches!(mode, None | Some("auto" | "always" | "never")) {
-        return Err("render must be \"auto\", \"always\" or \"never\"".into());
-    }
-    let block = block.map(str::parse::<webclaw_fetch::Block>).transpose()?;
-    if mode == Some("never") {
-        if solve == Some(true) {
-            return Err("solve needs rendering, so it cannot run with render \"never\"".into());
-        }
-        config.render = None;
-        return Ok(());
-    }
-    let Some(render) = config.render.as_mut() else {
-        return match (mode, &wait_for, solve) {
-            (None | Some("auto"), None, None | Some(false)) => Ok(()),
-            _ => Err("rendering is turned off for this server (WEBCLAW_RENDER=never)".into()),
-        };
-    };
-    if let Some(mode) = mode {
-        render.always = mode == "always";
-    }
-    if wait_for.is_some() {
-        render.wait_for = wait_for;
-    }
-    if let Some(block) = block {
-        render.block = block;
-    }
-    if let Some(solve) = solve {
-        render.solve = solve;
-    }
-    Ok(())
-}
-
-#[cfg(not(feature = "browser"))]
-fn apply_render(
-    _config: &mut webclaw_fetch::FetchConfig,
-    _mode: Option<&str>,
-    _wait_for: Option<String>,
-    block: Option<&str>,
-    _solve: Option<bool>,
-) -> Result<(), String> {
-    block
-        .map(str::parse::<webclaw_fetch::Block>)
-        .transpose()
-        .map(drop)
-}
-
-#[cfg(not(feature = "browser"))]
-fn unrendered_notice(result: &SmartFetchResult) -> Option<&'static str> {
-    matches!(result, SmartFetchResult::Unrendered(_)).then_some(crate::hosted::UNRENDERED_NOTICE)
-}
-
-#[cfg(feature = "browser")]
-fn unrendered_notice(_result: &SmartFetchResult) -> Option<&'static str> {
-    None
-}
-
-const SESSION_ACCESS_ENV: &str = "WEBCLAW_ALLOW_SESSION_ACCESS";
-
-fn session_access_allowed() -> bool {
-    std::env::var_os(SESSION_ACCESS_ENV).is_some_and(|v| v == "1")
-}
-
-#[cfg(feature = "browser")]
-fn parse_actions(
-    actions: Option<&[serde_json::Value]>,
-    persistent: bool,
-    allowed: bool,
-) -> Result<Vec<webclaw_fetch::render::Action>, String> {
-    let actions = match actions {
-        None | Some([]) => Vec::new(),
-        Some(actions) => webclaw_fetch::render::parse_actions(
-            &serde_json::to_string(actions).map_err(|e| e.to_string())?,
-        )?,
-    };
-    if persistent
-        && !allowed
-        && actions
-            .iter()
-            .any(|a| matches!(a, webclaw_fetch::render::Action::ExecuteJavascript { .. }))
-    {
-        return Err(format!(
-            "executeJavascript would run in the persistent browser profile's logged-in sessions; the operator must set {SESSION_ACCESS_ENV}=1 to allow it"
-        ));
-    }
-    Ok(actions)
-}
-
-fn citations(on: Option<bool>, format: &str, chunk: bool, tool: &str) -> Result<bool, String> {
-    let on = on.unwrap_or(false);
-    if on && (chunk || matches!(format, "llm" | "text" | "raw_html")) {
-        let takes = match tool {
-            "scrape" => "the markdown or json format, without chunk",
-            "crawl" => "the markdown format, without chunk",
-            _ => "the markdown format",
-        };
-        return Err(format!(
-            "citations rewrites the markdown, so {tool} takes it with {takes}"
-        ));
-    }
-    Ok(on)
-}
-
-async fn cited<T>(mut extraction: T) -> Result<T, String>
-where
-    T: std::borrow::BorrowMut<webclaw_core::ExtractionResult> + Send + 'static,
-{
-    tokio::task::spawn_blocking(move || {
-        let page = extraction.borrow_mut();
-        page.content.markdown =
-            webclaw_core::to_citations(&page.content.markdown, page.metadata.url.as_deref());
-        extraction
-    })
-    .await
-    .map_err(|e| e.to_string())
-}
-
-fn fetched_key(format: &str) -> &str {
-    if format == "raw_html" {
-        "rawHtml"
-    } else {
-        format
-    }
-}
-
-fn format_page(extraction: webclaw_core::ExtractionResult, format: &str, url: &str) -> String {
-    match format {
-        "llm" => webclaw_core::to_llm_text(&extraction, Some(url)),
-        "text" => extraction.content.plain_text,
-        "json" => serde_json::to_string_pretty(&extraction).unwrap_or_default(),
-        "raw_html" => extraction.content.raw_html.unwrap_or_default(),
-        _ => extraction.content.markdown,
-    }
-}
-
-/// Validate that a URL is public HTTP(S), matching the fetch-layer SSRF guard.
-async fn validate_url(url: &str) -> Result<(), String> {
-    webclaw_fetch::url_security::validate_public_http_url(url)
-        .await
-        .map(|_| ())
-        .map_err(|e| format!("Invalid URL: {e}"))
-}
-
-/// Timeout for local fetch calls (prevents hanging on tarpitting servers).
-pub(crate) const LOCAL_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_CRAWL_QUERY_CHARS: usize = 1000;
-const CLOUD_NOTICE: &str = "Fetched through the webclaw cloud API, which spends credits of the WEBCLAW_API_KEY account. The usage tool shows the balance.";
-const INDEX_BUDGET: Duration = Duration::from_secs(60);
-const MAP_CRAWL_BUDGET: Duration = Duration::from_secs(45);
-#[cfg(feature = "browser")]
-const MCP_BODY_BYTES: usize = 100_000;
-#[cfg(feature = "browser")]
-const MCP_CAPTURE_BYTES: usize = 1_000_000;
-
-#[cfg(feature = "browser")]
-const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
-
-#[cfg(feature = "browser")]
-struct Capped(Vec<u8>, &'static str);
-
-#[cfg(feature = "browser")]
-impl std::io::Write for Capped {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.0.len() + buf.len() > MAX_FILE_BYTES {
-            return Err(std::io::Error::other(format!(
-                "the {} is over the {} MiB this tool returns; save it with the webclaw CLI's --save-{} instead",
-                self.1,
-                MAX_FILE_BYTES >> 20,
-                self.1.to_lowercase()
-            )));
-        }
-        self.0.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-#[cfg(feature = "browser")]
-fn file_result(
-    data: Vec<u8>,
-    mime: &str,
-    url: String,
-    js_results: &[serde_json::Value],
-) -> CallToolResult {
-    let mut content = vec![
-        rmcp::model::ContentBlock::resource(
-            rmcp::model::ResourceContents::blob(webclaw_fetch::render::base64(&data), url.clone())
-                .with_mime_type(mime),
-        ),
-        rmcp::model::ContentBlock::text(url),
-    ];
-    if !js_results.is_empty() {
-        content.push(rmcp::model::ContentBlock::text(
-            serde_json::to_string_pretty(js_results).unwrap_or_default(),
-        ));
-    }
-    CallToolResult::success(content)
-}
-
-#[derive(Debug, PartialEq)]
-enum Capture {
-    Image { full_page: bool, jpeg: bool },
-    Pdf { a4: bool, print_background: bool },
-    Mhtml,
-}
-
-fn capture(params: &ScreenshotParams) -> Result<Capture, String> {
-    let full_page = params.full_page.unwrap_or(false);
-    let jpeg = match params.format.as_deref() {
-        None | Some("png") => false,
-        Some("jpeg" | "jpg") => true,
-        Some("pdf") => {
-            if full_page {
-                return Err("full_page is for images: a PDF always holds the whole page".into());
-            }
-            let a4 = match params.paper.as_deref() {
-                None | Some("letter") => false,
-                Some("a4") => true,
-                Some(other) => {
-                    return Err(format!(
-                        "paper must be \"letter\" or \"a4\", got \"{other}\""
-                    ));
-                }
-            };
-            return Ok(Capture::Pdf {
-                a4,
-                print_background: params.print_background.unwrap_or(false),
-            });
-        }
-        Some("mhtml") => {
-            if full_page {
-                return Err("full_page is for images: MHTML always holds the whole page".into());
-            }
-            if params.paper.is_some() || params.print_background.is_some() {
-                return Err("paper and print_background are for format \"pdf\"".into());
-            }
-            return Ok(Capture::Mhtml);
-        }
-        Some(other) => {
-            return Err(format!(
-                "format must be \"png\", \"jpeg\", \"pdf\" or \"mhtml\", got \"{other}\""
-            ));
-        }
-    };
-    if params.paper.is_some() || params.print_background.is_some() {
-        return Err("paper and print_background are for format \"pdf\"".into());
-    }
-    Ok(Capture::Image { full_page, jpeg })
-}
-
 #[tool_router]
 impl WebclawMcp {
-    pub async fn new() -> Self {
+    pub async fn new() -> Result<Self, String> {
         let mut config = webclaw_fetch::FetchConfig::default();
 
         if let Ok(proxy) = std::env::var("WEBCLAW_PROXY") {
@@ -371,13 +78,8 @@ impl WebclawMcp {
         }
 
         let cloud = CloudClient::from_env();
-        let mut fetch_client = match webclaw_fetch::FetchClient::new(config.clone()) {
-            Ok(client) => client,
-            Err(e) => {
-                error!("failed to build FetchClient: {e}");
-                std::process::exit(1);
-            }
-        };
+        let mut fetch_client = webclaw_fetch::FetchClient::new(config.clone())
+            .map_err(|e| format!("failed to build FetchClient: {e}"))?;
         if let Some(c) = &cloud {
             fetch_client = fetch_client.with_cloud(c.clone());
         }
@@ -400,14 +102,14 @@ impl WebclawMcp {
             );
         }
 
-        Self {
+        Ok(Self {
             tool_router: Self::tool_router(),
             fetch_config: config,
             fetch_client: Arc::new(fetch_client),
             firefox_client: Arc::new(OnceLock::new()),
             llm_chain,
             cloud,
-        }
+        })
     }
 
     /// Shuts down the browser this server launched for rendering, once awaited.
@@ -561,7 +263,7 @@ impl WebclawMcp {
             headers.push(("Cookie".into(), cookies.join("; ")));
         }
         let webclaw_fetch::render::Captured {
-            mut page,
+            page,
             js_results: results,
             network,
         } = match &capture {
@@ -606,15 +308,22 @@ impl WebclawMcp {
             include_raw_html: false,
             cancel: None,
         };
-        let mut extraction =
-            webclaw_core::extract_with_options(&page.html, Some(&page.url), &options)
-                .map_err(|e| format!("Extraction failed: {e}"))?;
-        if params.format.as_deref() == Some("raw_html") {
-            extraction.content.raw_html = Some(std::mem::take(&mut page.html));
-        }
-        if let Some(ref query) = params.query {
-            webclaw_core::focus_extraction(&mut extraction, query);
-        }
+        let raw_html_mode = params.format.as_deref() == Some("raw_html");
+        let query = params.query.clone();
+        let mut extraction = tokio::task::spawn_blocking(move || {
+            let mut extracted =
+                webclaw_core::extract_with_options(&page.html, Some(&page.url), &options)
+                    .map_err(|e| format!("Extraction failed: {e}"))?;
+            if raw_html_mode {
+                extracted.content.raw_html = Some(page.html);
+            }
+            if let Some(ref q) = query {
+                webclaw_core::focus_extraction(&mut extracted, q);
+            }
+            Ok::<_, String>(extracted)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         if params.citations == Some(true) {
             extraction = cited(extraction).await?;
         }
@@ -711,7 +420,7 @@ impl WebclawMcp {
         .await
     }
 
-    /// Scrape a single URL and extract its content as markdown, LLM-optimized text, plain text, or full JSON, or return its raw HTML.
+    /// Scrape a single URL and extract its content as markdown, LLM-optimized text, plain text, full JSON, brand identity, LLM summary, discovered API endpoints, or raw HTML.
     /// Pages whose content needs JavaScript are rendered in a local Chrome when this server has browser support; otherwise, and on bot protection, it falls back to the webclaw cloud API when WEBCLAW_API_KEY is set.
     /// A server without browser support sends `render` "always", `wait_for`, `solve` and `actions` to the hosted API when WEBCLAW_API_KEY is set, and without a key returns a page that needs JavaScript with a notice saying so.
     /// With `actions`, in the hosted API's format, the page is rendered and the steps (click, type, press, scroll, wait, waitForSelector, executeJavascript) run before it is read, for infinite scroll, "load more" buttons, tabs and forms.
@@ -724,6 +433,42 @@ impl WebclawMcp {
         validate_url(&params.url).await?;
         let sizes = chunk_sizes(params.chunk, params.chunk_overlap)?;
         let format = params.format.as_deref().unwrap_or("markdown");
+        if params.max_sentences.is_some() && format != "summary" {
+            return Err("max_sentences requires format \"summary\"".into());
+        }
+        if params.include_third_party.is_some() && format != "endpoints" {
+            return Err("include_third_party requires format \"endpoints\"".into());
+        }
+        if matches!(format, "brand" | "summary" | "endpoints") {
+            if sizes.is_some() {
+                return Err(format!(
+                    "chunk splits the markdown, so scrape takes it without the {format} format"
+                ));
+            }
+            if params.citations == Some(true) {
+                return Err(format!(
+                    "citations cannot be combined with format \"{format}\""
+                ));
+            }
+            let text = match format {
+                "brand" => self.extract_brand_url(&params.url).await?,
+                "summary" => {
+                    self.summarize_url(&params.url, params.max_sentences)
+                        .await?
+                }
+                "endpoints" => {
+                    self.extract_endpoints_url(
+                        &params.url,
+                        params.include_third_party.unwrap_or(false),
+                    )
+                    .await?
+                }
+                _ => unreachable!(),
+            };
+            return Ok(CallToolResult::success(vec![
+                rmcp::model::ContentBlock::text(text),
+            ]));
+        }
         if format == "raw_html" && sizes.is_some() {
             return Err(
                 "chunk splits the markdown, so scrape takes it without the raw_html format".into(),
@@ -953,21 +698,27 @@ impl WebclawMcp {
 
         for page in &result.pages {
             match page.relevance {
-                Some(r) => output.push_str(&format!(
-                    "--- {} (depth {}, relevance {r:.2}) ---\n",
-                    page.url, page.depth
-                )),
-                None => output.push_str(&format!("--- {} (depth {}) ---\n", page.url, page.depth)),
+                Some(r) => {
+                    let _ = writeln!(
+                        output,
+                        "--- {} (depth {}, relevance {r:.2}) ---",
+                        page.url, page.depth
+                    );
+                }
+                None => {
+                    let _ = writeln!(output, "--- {} (depth {}) ---", page.url, page.depth);
+                }
             }
             if let Some(ref extraction) = page.extraction {
-                let content = match format {
-                    "llm" => webclaw_core::to_llm_text(extraction, Some(&page.url)),
-                    "text" => extraction.content.plain_text.clone(),
-                    _ => extraction.content.markdown.clone(),
-                };
-                output.push_str(&content);
+                match format {
+                    "llm" => {
+                        output.push_str(&webclaw_core::to_llm_text(extraction, Some(&page.url)))
+                    }
+                    "text" => output.push_str(&extraction.content.plain_text),
+                    _ => output.push_str(&extraction.content.markdown),
+                }
             } else if let Some(ref err) = page.error {
-                output.push_str(&format!("Error: {err}"));
+                let _ = write!(output, "Error: {err}");
             }
             output.push_str("\n\n");
         }
@@ -1136,18 +887,15 @@ impl WebclawMcp {
         let mut output = format!("Extracted {} URLs:\n\n", results.len());
 
         for r in &results {
-            output.push_str(&format!("--- {} ---\n", r.url));
+            let _ = writeln!(output, "--- {} ---", r.url);
             match &r.result {
-                Ok(extraction) => {
-                    let content = match format {
-                        "llm" => webclaw_core::to_llm_text(extraction, Some(&r.url)),
-                        "text" => extraction.content.plain_text.clone(),
-                        _ => extraction.content.markdown.clone(),
-                    };
-                    output.push_str(&content);
-                }
+                Ok(extraction) => match format {
+                    "llm" => output.push_str(&webclaw_core::to_llm_text(extraction, Some(&r.url))),
+                    "text" => output.push_str(&extraction.content.plain_text),
+                    _ => output.push_str(&extraction.content.markdown),
+                },
                 Err(e) => {
-                    output.push_str(&format!("Error: {e}"));
+                    let _ = write!(output, "Error: {e}");
                 }
             }
             output.push_str("\n\n");
@@ -1170,7 +918,7 @@ impl WebclawMcp {
         }
 
         // No local LLM — fall back to cloud API directly
-        if self.llm_chain.is_none() {
+        let Some(chain) = self.llm_chain.as_deref() else {
             let cloud = self.cloud.as_ref().ok_or(
                 "No LLM providers available. Set OPENAI_API_KEY, ANTHROPIC_API_KEY, or WEBCLAW_API_KEY for cloud fallback.",
             )?;
@@ -1183,9 +931,7 @@ impl WebclawMcp {
             }
             let resp = cloud.post("extract", body).await?;
             return Ok(serde_json::to_string_pretty(&resp).unwrap_or_default());
-        }
-
-        let chain = self.llm_chain.as_deref().unwrap();
+        };
 
         let llm_content = match self.smart_fetch_llm(&params.url).await? {
             SmartFetchResult::Local(extraction) | SmartFetchResult::Unrendered(extraction) => {
@@ -1203,11 +949,12 @@ impl WebclawMcp {
             webclaw_llm::extract::extract_json(&llm_content, schema, chain, None)
                 .await
                 .map_err(|e| format!("LLM extraction failed: {e}"))?
-        } else {
-            let prompt = params.prompt.as_deref().unwrap();
+        } else if let Some(prompt) = params.prompt.as_deref() {
             webclaw_llm::extract::extract_with_prompt(&llm_content, prompt, chain, None)
                 .await
                 .map_err(|e| format!("LLM extraction failed: {e}"))?
+        } else {
+            return Err("Provide either `schema` or `prompt` for extraction.".into());
         };
 
         Ok(serde_json::to_string_pretty(&data).unwrap_or_default())
@@ -1221,33 +968,37 @@ impl WebclawMcp {
         Parameters(params): Parameters<SummarizeParams>,
     ) -> Result<String, String> {
         validate_url(&params.url).await?;
+        self.summarize_url(&params.url, params.max_sentences).await
+    }
 
+    async fn summarize_url(
+        &self,
+        url: &str,
+        max_sentences: Option<usize>,
+    ) -> Result<String, String> {
         // No local LLM — fall back to cloud API directly
-        if self.llm_chain.is_none() {
+        let Some(chain) = self.llm_chain.as_deref() else {
             let cloud = self.cloud.as_ref().ok_or(
                 "No LLM providers available. Set OPENAI_API_KEY, ANTHROPIC_API_KEY, or WEBCLAW_API_KEY for cloud fallback.",
             )?;
-            let mut body = json!({"url": params.url});
-            if let Some(sentences) = params.max_sentences {
+            let mut body = json!({"url": url, "formats": ["summary"]});
+            if let Some(sentences) = max_sentences {
                 body["max_sentences"] = json!(sentences);
             }
-            let resp = cloud.post("summarize", body).await?;
+            let resp = cloud.post("scrape", body).await?;
             let summary = resp.get("summary").and_then(|v| v.as_str()).unwrap_or("");
             if summary.is_empty() {
                 return Ok(serde_json::to_string_pretty(&resp).unwrap_or_default());
             }
             return Ok(summary.to_string());
-        }
+        };
 
-        let chain = self.llm_chain.as_deref().unwrap();
-
-        let llm_content = match self.smart_fetch_llm(&params.url).await? {
+        let llm_content = match self.smart_fetch_llm(url).await? {
             SmartFetchResult::Local(extraction) | SmartFetchResult::Unrendered(extraction) => {
-                webclaw_core::to_llm_text(&extraction, Some(&params.url))
+                webclaw_core::to_llm_text(&extraction, Some(url))
             }
             SmartFetchResult::Cloud(resp) => format!(
-                "Source URL: {}\n\n{}",
-                params.url,
+                "Source URL: {url}\n\n{}",
                 resp.get("llm")
                     .or_else(|| resp.get("markdown"))
                     .and_then(|v| v.as_str())
@@ -1255,7 +1006,7 @@ impl WebclawMcp {
             ),
         };
 
-        webclaw_llm::summarize::summarize(&llm_content, params.max_sentences, chain, None)
+        webclaw_llm::summarize::summarize(&llm_content, max_sentences, chain, None)
             .await
             .map_err(|e| format!("Summarization failed: {e}"))
     }
@@ -1333,32 +1084,139 @@ impl WebclawMcp {
     #[tool]
     async fn brand(&self, Parameters(params): Parameters<BrandParams>) -> Result<String, String> {
         validate_url(&params.url).await?;
-        let fetch_result =
-            tokio::time::timeout(LOCAL_FETCH_TIMEOUT, self.fetch_client.fetch(&params.url))
-                .await
-                .map_err(|_| format!("Fetch timed out after 30s for {}", params.url))?
-                .map_err(|e| format!("Fetch failed: {e}"))?;
+        self.extract_brand_url(&params.url).await
+    }
+
+    async fn extract_brand_url(&self, url: &str) -> Result<String, String> {
+        let fetch_result = tokio::time::timeout(LOCAL_FETCH_TIMEOUT, self.fetch_client.fetch(url))
+            .await
+            .map_err(|_| format!("Fetch timed out after 30s for {url}"))?
+            .map_err(|e| format!("Fetch failed: {e}"))?;
 
         // Check for bot protection before extracting brand
         if cloud::is_bot_protected(&fetch_result.html, &fetch_result.headers) {
             if let Some(ref c) = self.cloud {
                 let resp = c
-                    .post("brand", serde_json::json!({"url": params.url}))
+                    .post(
+                        "scrape",
+                        serde_json::json!({"url": url, "formats": ["brand"]}),
+                    )
                     .await?;
-                return Ok(serde_json::to_string_pretty(&resp).unwrap_or_default());
+                let payload = resp.get("brand").unwrap_or(&resp);
+                return Ok(serde_json::to_string_pretty(payload).unwrap_or_default());
             } else {
                 return Err(format!(
-                    "Bot protection detected on {}. Set WEBCLAW_API_KEY for automatic cloud bypass. \
-                     Get a key at https://webclaw.io",
-                    params.url
+                    "Bot protection detected on {url}. Set WEBCLAW_API_KEY for automatic cloud bypass. \
+                     Get a key at https://webclaw.io"
                 ));
             }
         }
 
-        let identity =
-            webclaw_core::brand::extract_brand(&fetch_result.html, Some(&fetch_result.url));
+        let enriched = webclaw_fetch::enrich_html_with_stylesheets(
+            &self.fetch_client,
+            &fetch_result.html,
+            &fetch_result.url,
+        )
+        .await;
+        let final_url = fetch_result.url;
+        let identity = tokio::task::spawn_blocking(move || {
+            webclaw_core::brand::extract_brand(&enriched, Some(&final_url))
+        })
+        .await
+        .map_err(|e| format!("Brand extraction worker failed: {e}"))?;
 
         Ok(serde_json::to_string_pretty(&identity).unwrap_or_default())
+    }
+
+    async fn extract_endpoints_url(
+        &self,
+        url: &str,
+        include_third_party: bool,
+    ) -> Result<String, String> {
+        let fetch_result = tokio::time::timeout(LOCAL_FETCH_TIMEOUT, self.fetch_client.fetch(url))
+            .await
+            .map_err(|_| format!("Fetch timed out after 30s for {url}"))?
+            .map_err(|e| format!("Fetch failed: {e}"))?;
+
+        if cloud::is_bot_protected(&fetch_result.html, &fetch_result.headers) {
+            if let Some(ref c) = self.cloud {
+                let resp = c
+                    .post(
+                        "scrape",
+                        serde_json::json!({
+                            "url": url,
+                            "formats": ["endpoints"],
+                            "include_third_party": include_third_party,
+                        }),
+                    )
+                    .await?;
+                let payload = resp.get("endpoints").unwrap_or(&resp);
+                return Ok(serde_json::to_string_pretty(payload).unwrap_or_default());
+            }
+            return Err(format!(
+                "Bot protection detected on {url}. Set WEBCLAW_API_KEY for automatic cloud bypass. \
+                 Get a key at https://webclaw.io"
+            ));
+        }
+
+        let html = fetch_result.html;
+        let final_url = fetch_result.url;
+        let script_urls: Vec<String> = {
+            let html_for_scripts = html.clone();
+            let url_for_scripts = final_url.clone();
+            tokio::task::spawn_blocking(move || {
+                webclaw_core::endpoints::script_srcs(&html_for_scripts, &url_for_scripts)
+            })
+            .await
+            .unwrap_or_default()
+        };
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for script_url in script_urls.into_iter().take(5) {
+            let client = Arc::clone(&self.fetch_client);
+            join_set.spawn(async move {
+                if validate_url(&script_url).await.is_err() {
+                    return None;
+                }
+                let res = tokio::time::timeout(
+                    std::time::Duration::from_secs(6),
+                    client.fetch(&script_url),
+                )
+                .await;
+                match res {
+                    Ok(Ok(fetched)) if fetched.html.len() <= 2_000_000 => {
+                        Some((script_url, fetched.html))
+                    }
+                    _ => None,
+                }
+            });
+        }
+        let mut bundles = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(Some(bundle)) = res {
+                bundles.push(bundle);
+            }
+        }
+
+        let report = tokio::task::spawn_blocking(move || {
+            webclaw_core::endpoints::extract_endpoints(&html, &final_url, &bundles)
+        })
+        .await
+        .map_err(|e| format!("Endpoint extraction worker failed: {e}"))?;
+
+        let endpoints: Vec<&webclaw_core::endpoints::DiscoveredEndpoint> = report
+            .endpoints
+            .iter()
+            .filter(|e| include_third_party || e.first_party)
+            .collect();
+        let output = json!({
+            "bundles_scanned": report.bundles_scanned,
+            "endpoint_count": endpoints.len(),
+            "endpoints": endpoints,
+            "hosts": report.hosts,
+            "truncated": report.truncated,
+        });
+        Ok(serde_json::to_string_pretty(&output).unwrap_or_default())
     }
 
     /// Start a deep research investigation on a topic or question (the local twin of the hosted webclaw_research). Requires WEBCLAW_API_KEY.
@@ -1374,7 +1232,12 @@ impl WebclawMcp {
             .as_ref()
             .ok_or("Research requires WEBCLAW_API_KEY. Get a key at https://webclaw.io")?;
 
-        if let Some(cached) = load_cached_research(&research_dir(), &slugify(&params.query)) {
+        let slug = slugify(&params.query);
+        if let Some(cached) =
+            tokio::task::spawn_blocking(move || load_cached_research(&research_dir(), &slug))
+                .await
+                .map_err(|e| e.to_string())?
+        {
             info!(query = %params.query, "returning cached research");
             return Ok(cached);
         }
@@ -1422,7 +1285,10 @@ impl WebclawMcp {
             return Err(format!("invalid research job id: {job_id}"));
         }
         let status_resp = cloud.get(&format!("research/{job_id}")).await?;
-        research_reply(&research_dir(), job_id, &status_resp)
+        let job_id = params.job_id;
+        tokio::task::spawn_blocking(move || research_reply(&research_dir(), &job_id, &status_resp))
+            .await
+            .map_err(|e| e.to_string())?
     }
 
     /// Show the webclaw cloud account behind WEBCLAW_API_KEY: plan, credits used, limit and remaining this billing period, bonus and purchased credits, research runs used and allowed, and the period dates. Calls that run locally spend no credits; scrape says when a call went through the cloud API.
@@ -1468,12 +1334,12 @@ impl WebclawMcp {
 
             let mut output = format!("Found {} results:\n\n", results.len());
             for r in &results {
-                output.push_str(&format!("{}. {}\n   {}\n", r.position, r.title, r.link));
+                let _ = writeln!(output, "{}. {}\n   {}", r.position, r.title, r.link);
                 if !r.snippet.is_empty() {
-                    output.push_str(&format!("   {}\n", r.snippet));
+                    let _ = writeln!(output, "   {}", r.snippet);
                 }
                 if let Some(ref content) = r.content {
-                    output.push_str(&format!("\n{content}\n"));
+                    let _ = writeln!(output, "\n{content}");
                 }
                 output.push('\n');
             }
@@ -1505,13 +1371,14 @@ impl WebclawMcp {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
 
-                output.push_str(&format!(
+                let _ = write!(
+                    output,
                     "{}. {}\n   {}\n   {}\n\n",
                     i + 1,
                     title,
                     url,
                     snippet
-                ));
+                );
             }
             Ok(output)
         } else {
@@ -1519,193 +1386,7 @@ impl WebclawMcp {
             Ok(serde_json::to_string_pretty(&resp).unwrap_or_default())
         }
     }
-
-    /// List every vertical extractor the server knows about. Returns a
-    /// JSON array of `{name, label, description, url_patterns}` entries.
-    /// Call this to discover what verticals are available before using
-    /// `vertical_scrape`.
-    #[tool]
-    async fn list_extractors(
-        &self,
-        Parameters(_params): Parameters<ListExtractorsParams>,
-    ) -> Result<String, String> {
-        let catalog = webclaw_fetch::extractors::list();
-        serde_json::to_string_pretty(&catalog)
-            .map_err(|e| format!("failed to serialise extractor catalog: {e}"))
-    }
-
-    /// Run a vertical extractor by name and return typed JSON specific
-    /// to the target site (title, price, rating, author, etc.), not
-    /// generic markdown. Use `list_extractors` to discover available
-    /// names. Example names: `reddit`, `github_repo`, `trustpilot_reviews`,
-    /// `youtube_video`, `shopify_product`, `pypi`, `npm`, `arxiv`.
-    ///
-    /// Antibot-gated verticals (amazon_product, ebay_listing,
-    /// etsy_listing, trustpilot_reviews) will automatically escalate to
-    /// the webclaw cloud API when local fetch hits bot protection,
-    /// provided `WEBCLAW_API_KEY` is set.
-    #[tool]
-    async fn vertical_scrape(
-        &self,
-        Parameters(params): Parameters<VerticalParams>,
-    ) -> Result<String, String> {
-        validate_url(&params.url).await?;
-        // Use the cached Firefox client, not the default Chrome one.
-        // Reddit's `.json` endpoint rejects the wreq-Chrome TLS
-        // fingerprint with a 403 even from residential IPs (they
-        // ship a fingerprint blocklist that includes common
-        // browser-emulation libraries). The wreq-Firefox fingerprint
-        // still passes, and Firefox is equally fine for every other
-        // vertical in the catalog, so it's a strictly-safer default
-        // for `vertical_scrape` than the generic `scrape` tool's
-        // Chrome default. Matches the CLI `webclaw vertical`
-        // subcommand which already uses Firefox.
-        let client = self.firefox_or_build()?;
-        let data =
-            webclaw_fetch::extractors::dispatch_by_name(client.as_ref(), &params.name, &params.url)
-                .await
-                .map_err(|e| e.to_string())?;
-        serde_json::to_string_pretty(&data)
-            .map_err(|e| format!("failed to serialise extractor output: {e}"))
-    }
 }
-
-async fn scraped(
-    result: SmartFetchResult,
-    url: &str,
-    query: Option<&str>,
-    format: &str,
-    sizes: Option<(usize, usize)>,
-    cite_links: bool,
-) -> Result<String, String> {
-    match result {
-        SmartFetchResult::Local(mut extraction) | SmartFetchResult::Unrendered(mut extraction) => {
-            if let Some(query) = query {
-                webclaw_core::focus_extraction(&mut extraction, query);
-            }
-            if cite_links {
-                extraction = cited(extraction).await?;
-            }
-            if let Some((size, overlap)) = sizes {
-                let (url, markdown) = (url.to_string(), extraction.content.markdown);
-                return tokio::task::spawn_blocking(move || {
-                    chunks_json(&[(&url, &markdown)], size, overlap)
-                })
-                .await
-                .map_err(|e| e.to_string())?;
-            }
-            Ok(format_page(*extraction, format, url))
-        }
-        SmartFetchResult::Cloud(mut resp) => {
-            if let Some(query) = query {
-                webclaw_fetch::cloud::focus_cloud_response(&mut resp, query);
-            }
-            if cite_links {
-                let url = url.to_string();
-                resp = tokio::task::spawn_blocking(move || {
-                    webclaw_fetch::cloud::cite_cloud_response(&mut resp, Some(&url));
-                    resp
-                })
-                .await
-                .map_err(|e| e.to_string())?;
-            }
-            if let Some((size, overlap)) = sizes {
-                let markdown = resp
-                    .get("markdown")
-                    .or_else(|| resp.get("content")?.get("markdown"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let url = url.to_string();
-                return tokio::task::spawn_blocking(move || {
-                    chunks_json(&[(&url, &markdown)], size, overlap)
-                })
-                .await
-                .map_err(|e| e.to_string())?;
-            }
-            let content = resp
-                .get(fetched_key(format))
-                .or_else(|| resp.get("markdown"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if content.is_empty() {
-                return Ok(serde_json::to_string_pretty(&resp).unwrap_or_default());
-            }
-            Ok(match js_results(&resp) {
-                Some(results) => format!("{content}\n\njs_results:\n```json\n{results}\n```"),
-                None => content.to_string(),
-            })
-        }
-    }
-}
-
-pub(crate) fn js_results(resp: &serde_json::Value) -> Option<String> {
-    resp.get("js_results")
-        .and_then(|v| v.as_array())
-        .filter(|r| !r.is_empty())
-        .map(|r| serde_json::to_string_pretty(r).unwrap_or_default())
-}
-
-fn chunk_sizes(
-    chunk: Option<usize>,
-    overlap: Option<usize>,
-) -> Result<Option<(usize, usize)>, String> {
-    match (chunk, overlap) {
-        (None, Some(_)) => Err("chunk_overlap works with chunk".into()),
-        (Some(0), _) => Err("chunk must be at least 1 token".into()),
-        (size, overlap) => Ok(size.map(|s| (s, overlap.unwrap_or(0)))),
-    }
-}
-
-fn page_chunks(pages: &[(&str, &str)], size: usize, overlap: usize) -> Vec<webclaw_core::Chunk> {
-    pages
-        .iter()
-        .flat_map(|(url, markdown)| {
-            webclaw_core::chunk(markdown, size, overlap)
-                .into_iter()
-                .map(|mut c| {
-                    c.url = Some(url.to_string());
-                    c
-                })
-        })
-        .collect()
-}
-
-fn chunks_json(pages: &[(&str, &str)], size: usize, overlap: usize) -> Result<String, String> {
-    serde_json::to_string_pretty(&page_chunks(pages, size, overlap)).map_err(|e| e.to_string())
-}
-
-fn crawl_chunks_json(
-    result: &webclaw_fetch::CrawlResult,
-    size: usize,
-    overlap: usize,
-) -> Result<String, String> {
-    let pages: Vec<(&str, &str)> = result
-        .pages
-        .iter()
-        .filter_map(|p| {
-            Some((
-                p.url.as_str(),
-                p.extraction.as_ref()?.content.markdown.as_str(),
-            ))
-        })
-        .collect();
-    let failed: Vec<serde_json::Value> = result
-        .pages
-        .iter()
-        .filter_map(|p| Some(json!({ "url": p.url, "error": p.error.as_ref()? })))
-        .collect();
-    serde_json::to_string_pretty(&json!({
-        "total": result.total,
-        "ok": result.ok,
-        "errors": result.errors,
-        "skipped_by_robots": result.skipped_by_robots,
-        "failed": failed,
-        "chunks": page_chunks(&pages, size, overlap),
-    }))
-    .map_err(|e| e.to_string())
-}
-
 #[tool_handler]
 impl ServerHandler for WebclawMcp {
     fn get_info(&self) -> ServerConfig {
@@ -1714,7 +1395,7 @@ impl ServerHandler for WebclawMcp {
             .with_instructions(String::from(
                 "Webclaw MCP server -- web content extraction for AI agents. \
                  Tools: scrape, select, screenshot, crawl, map, batch, extract, summarize, diff, brand, \
-                 research, research_status, search, list_extractors, vertical_scrape, usage.",
+                 research, research_status, search, usage.",
             ))
     }
 }
@@ -1722,231 +1403,6 @@ impl ServerHandler for WebclawMcp {
 // ---------------------------------------------------------------------------
 // Research file helpers
 // ---------------------------------------------------------------------------
-
-fn research_dir() -> std::path::PathBuf {
-    let dir = dirs::home_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join(".webclaw")
-        .join("research");
-    std::fs::create_dir_all(&dir).ok();
-    dir
-}
-
-fn slugify(query: &str) -> String {
-    let s: String = query
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == ' ' {
-                c
-            } else {
-                ' '
-            }
-        })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join("-")
-        .to_lowercase();
-    // char-safe truncation: byte slicing panics if char 60 lands
-    // mid-codepoint (multibyte queries, e.g. CJK / accented input).
-    s.chars().take(60).collect()
-}
-
-fn research_reply(
-    dir: &std::path::Path,
-    job_id: &str,
-    status_resp: &serde_json::Value,
-) -> Result<String, String> {
-    let status = status_resp
-        .get("status")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
-    match status {
-        "completed" => {
-            let query = status_resp.get("query").and_then(|v| v.as_str());
-            let slug = query.map_or_else(|| job_id.to_string(), slugify);
-            let (report_path, json_path) = save_research(dir, &slug, status_resp);
-            let mut response = json!({
-                "status": "completed",
-                "job_id": job_id,
-                "query": query,
-                "report_file": report_path,
-                "json_file": json_path,
-                "sources_count": status_resp.get("sources_count").and_then(|v| v.as_i64()).unwrap_or(0),
-                "findings_count": status_resp.get("findings_count").and_then(|v| v.as_i64()).unwrap_or(0),
-            });
-            if let Some(findings) = status_resp.get("findings") {
-                response["findings"] = findings.clone();
-            }
-            if let Some(sources) = status_resp.get("sources") {
-                response["sources"] = sources.clone();
-            }
-            Ok(serde_json::to_string_pretty(&response).unwrap_or_default())
-        }
-        "failed" => {
-            let error = status_resp
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown error");
-            Err(format!("Research job failed: {error}"))
-        }
-        _ => Ok(serde_json::to_string_pretty(&json!({
-            "job_id": job_id,
-            "status": status,
-            "next": "still running: call research_status again in 10-20 seconds",
-        }))
-        .unwrap_or_default()),
-    }
-}
-
-/// Check for a cached research result. Returns the compact response if found.
-fn load_cached_research(dir: &std::path::Path, slug: &str) -> Option<String> {
-    let json_path = dir.join(format!("{slug}.json"));
-    let report_path = dir.join(format!("{slug}.md"));
-
-    if !json_path.exists() || !report_path.exists() {
-        return None;
-    }
-
-    let json_str = std::fs::read_to_string(&json_path).ok()?;
-    let data: serde_json::Value = serde_json::from_str(&json_str).ok()?;
-
-    // Build compact response from cache
-    let mut response = json!({
-        "status": "completed",
-        "cached": true,
-        "query": data.get("query").cloned().unwrap_or(json!("")),
-        "report_file": report_path.to_string_lossy(),
-        "json_file": json_path.to_string_lossy(),
-        "sources_count": data.get("sources_count").cloned().unwrap_or(json!(0)),
-        "findings_count": data.get("findings_count").cloned().unwrap_or(json!(0)),
-    });
-
-    if let Some(findings) = data.get("findings") {
-        response["findings"] = findings.clone();
-    }
-    if let Some(sources) = data.get("sources") {
-        response["sources"] = sources.clone();
-    }
-
-    Some(serde_json::to_string_pretty(&response).unwrap_or_default())
-}
-
-/// Save research result to disk. Returns (report_path, json_path) as strings.
-fn save_research(dir: &std::path::Path, slug: &str, data: &serde_json::Value) -> (String, String) {
-    let json_path = dir.join(format!("{slug}.json"));
-    let report_path = dir.join(format!("{slug}.md"));
-
-    // Save full JSON
-    if let Ok(json_str) = serde_json::to_string_pretty(data) {
-        std::fs::write(&json_path, json_str).ok();
-    }
-
-    // Save report as markdown
-    if let Some(report) = data.get("report").and_then(|v| v.as_str()) {
-        std::fs::write(&report_path, report).ok();
-    }
-
-    (
-        report_path.to_string_lossy().to_string(),
-        json_path.to_string_lossy().to_string(),
-    )
-}
-
-fn check_select(params: &SelectParams) -> Result<Option<webclaw_core::TextMatch>, String> {
-    let tables = params.tables.unwrap_or(false);
-    let given = [
-        params.selector.is_some(),
-        params.xpath.is_some(),
-        tables,
-        params.text.is_some(),
-        params.regex.is_some(),
-    ];
-    if given.iter().filter(|g| **g).count() != 1 {
-        return Err("give exactly one of `selector`, `xpath`, `tables`, `text` and `regex`".into());
-    }
-    if tables && params.similar.unwrap_or(false) {
-        return Err(
-            "`similar` works with `selector`, `xpath`, `text` or `regex`, not `tables`".into(),
-        );
-    }
-    if tables && params.fields.as_ref().is_some_and(|f| !f.is_empty()) {
-        return Err("`fields` works with `selector`, `xpath` or `similar`, not `tables`".into());
-    }
-    if params.exact.is_some() && params.text.is_none() {
-        return Err("`exact` works with `text`".into());
-    }
-    if params.case_sensitive.is_some() && params.text.is_none() && params.regex.is_none() {
-        return Err("`case_sensitive` works with `text` or `regex`".into());
-    }
-    let has_fields = params.fields.as_ref().is_some_and(|f| !f.is_empty());
-    if (params.text.is_some() || params.regex.is_some())
-        && !params.similar.unwrap_or(false)
-        && has_fields
-    {
-        return Err("`fields` works with `selector`, `xpath` or `similar`".into());
-    }
-    let case_sensitive = params.case_sensitive.unwrap_or(false);
-    match (&params.text, &params.regex) {
-        (Some(text), _) => {
-            webclaw_core::TextMatch::text(text, params.exact.unwrap_or(false), case_sensitive)
-                .map(Some)
-        }
-        (None, Some(regex)) => webclaw_core::TextMatch::regex(regex, case_sensitive).map(Some),
-        (None, None) => Ok(None),
-    }
-    .map_err(|e| e.to_string())
-}
-
-fn pick(
-    params: &SelectParams,
-    text: Option<&webclaw_core::TextMatch>,
-    similar: bool,
-    fields: &[(String, String)],
-    html: &str,
-    url: &str,
-) -> Result<String, String> {
-    let url = Some(url);
-    let json = match (&params.selector, &params.xpath, text) {
-        _ if similar => {
-            let example = match (&params.selector, &params.xpath, text) {
-                (Some(css), _, _) => webclaw_core::FindExample::Css(css),
-                (_, Some(xpath), _) => webclaw_core::FindExample::XPath(xpath),
-                (_, _, Some(text)) => webclaw_core::FindExample::Text(text),
-                _ => return Err("`similar` needs an example".into()),
-            };
-            let similar = webclaw_core::find_similar(html, example)
-                .map_err(|e| e.to_string())?
-                .ok_or("nothing on the page matches the example")?;
-            if fields.is_empty() {
-                serde_json::to_string_pretty(&similar)
-            } else {
-                let records = webclaw_core::select_records(html, url, &similar.selector, fields)
-                    .map_err(|e| format!("with `similar`, fields are CSS selectors: {e}"))?;
-                serde_json::to_string_pretty(
-                    &serde_json::json!({"selector": similar.selector, "records": records}),
-                )
-            }
-        }
-        (_, _, Some(text)) => serde_json::to_string_pretty(&webclaw_core::find_text(html, text)),
-        (Some(css), _, _) if fields.is_empty() => serde_json::to_string_pretty(
-            &webclaw_core::select(html, url, css).map_err(|e| e.to_string())?,
-        ),
-        (Some(css), _, _) => serde_json::to_string_pretty(
-            &webclaw_core::select_records(html, url, css, fields).map_err(|e| e.to_string())?,
-        ),
-        (_, Some(xpath), _) if fields.is_empty() => serde_json::to_string_pretty(
-            &webclaw_core::select_xpath(html, url, xpath).map_err(|e| e.to_string())?,
-        ),
-        (_, Some(xpath), _) => serde_json::to_string_pretty(
-            &webclaw_core::select_xpath_records(html, url, xpath, fields)
-                .map_err(|e| e.to_string())?,
-        ),
-        (None, None, None) => return Err("nothing to pick".into()),
-    };
-    json.map_err(|e| e.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{check_select, citations, slugify};
@@ -2064,7 +1520,7 @@ mod tests {
 
     #[cfg(not(feature = "browser"))]
     #[test]
-    fn vertical_scrape_client_carries_the_cloud_client() {
+    fn firefox_client_carries_the_cloud_client() {
         let cloud =
             webclaw_fetch::cloud::CloudClient::with_key_and_base("k", "http://127.0.0.1:9/v1");
         assert!(
@@ -2554,7 +2010,6 @@ mod tests {
                 "crawl",
                 "diff",
                 "extract",
-                "list_extractors",
                 "map",
                 "research",
                 "research_status",
@@ -2564,7 +2019,6 @@ mod tests {
                 "select",
                 "summarize",
                 "usage",
-                "vertical_scrape",
             ]
         );
     }
@@ -2591,7 +2045,6 @@ mod tests {
             ("crawl", &["url"]),
             ("diff", &["url", "previous_snapshot"]),
             ("extract", &["url"]),
-            ("list_extractors", &[]),
             ("map", &["url"]),
             ("research", &["query"]),
             ("research_status", &["job_id"]),
@@ -2601,7 +2054,6 @@ mod tests {
             ("select", &["url"]),
             ("summarize", &["url"]),
             ("usage", &[]),
-            ("vertical_scrape", &["name", "url"]),
         ]
         .iter()
         .map(|(name, fields)| {
@@ -2690,5 +2142,73 @@ mod tests {
             let err = check(args).unwrap_err();
             assert!(err.contains(word), "{extra} -> {err}");
         }
+    }
+
+    #[cfg(not(feature = "browser"))]
+    #[tokio::test]
+    async fn scrape_format_options_validate_and_summary_uses_unified_cloud_scrape() {
+        use rmcp::handler::server::wrapper::Parameters;
+
+        let err = mcp(None)
+            .scrape(Parameters(
+                serde_json::from_value(json!({
+                    "url": PAGE,
+                    "format": "markdown",
+                    "max_sentences": 2
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap_err();
+        assert!(err.contains("max_sentences"), "{err}");
+
+        let err = mcp(None)
+            .scrape(Parameters(
+                serde_json::from_value(json!({
+                    "url": PAGE,
+                    "format": "markdown",
+                    "include_third_party": true
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap_err();
+        assert!(err.contains("include_third_party"), "{err}");
+
+        let err = mcp(None)
+            .scrape(Parameters(
+                serde_json::from_value(json!({
+                    "url": PAGE,
+                    "format": "brand",
+                    "chunk": 100
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap_err();
+        assert!(err.contains("brand"), "{err}");
+
+        let (cloud, served) = hosted_stub(json!({
+            "url": PAGE,
+            "summary": "Concise summary."
+        }))
+        .await;
+        let out = mcp(Some(cloud))
+            .scrape(Parameters(
+                serde_json::from_value(json!({
+                    "url": PAGE,
+                    "format": "summary",
+                    "max_sentences": 2
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let (req_line, body) = served.await.unwrap();
+        assert!(req_line.starts_with("POST /v1/scrape "), "{req_line}");
+        assert_eq!(body["formats"], json!(["summary"]));
+        assert_eq!(body["max_sentences"], 2);
+        let out = serde_json::to_value(&out).unwrap();
+        assert_eq!(out["content"][0]["text"], "Concise summary.");
     }
 }

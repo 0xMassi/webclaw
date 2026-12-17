@@ -18,13 +18,19 @@ use crate::{error::ApiError, state::AppState};
 #[serde(default)]
 pub struct CrawlRequest {
     pub url: String,
+    #[serde(alias = "maxDiscoveryDepth", alias = "maxDepth")]
     pub max_depth: Option<usize>,
+    #[serde(alias = "limit", alias = "maxPages")]
     pub max_pages: Option<usize>,
     pub use_sitemap: bool,
     pub concurrency: Option<usize>,
+    #[serde(alias = "allowSubdomains")]
     pub allow_subdomains: bool,
+    #[serde(alias = "allowExternalLinks")]
     pub allow_external_links: bool,
+    #[serde(alias = "includePaths", alias = "includePatterns")]
     pub include_patterns: Vec<String>,
+    #[serde(alias = "excludePaths", alias = "excludePatterns")]
     pub exclude_patterns: Vec<String>,
     pub ignore_robots: bool,
 }
@@ -124,5 +130,25 @@ mod tests {
             crawl_limits(Some(1_000_000), Some(1_000), Some(1_000)),
             (500, 10, 20)
         );
+    }
+
+    #[test]
+    fn crawl_request_accepts_camelcase_aliases() {
+        let req: CrawlRequest = serde_json::from_value(json!({
+            "url": "https://example.com",
+            "maxDiscoveryDepth": 3,
+            "limit": 25,
+            "allowSubdomains": true,
+            "allowExternalLinks": false,
+            "includePaths": ["/docs/**"],
+            "excludePaths": ["/blog/**"],
+        }))
+        .expect("camelCase CrawlRequest should deserialize");
+        assert_eq!(req.max_depth, Some(3));
+        assert_eq!(req.max_pages, Some(25));
+        assert!(req.allow_subdomains);
+        assert!(!req.allow_external_links);
+        assert_eq!(req.include_patterns, vec!["/docs/**"]);
+        assert_eq!(req.exclude_patterns, vec!["/blog/**"]);
     }
 }

@@ -96,15 +96,12 @@ fn convert_selected(
     element: ElementRef<'_>,
     base_url: Option<&Url>,
     exclude: &HashSet<NodeId>,
-    options: &ExtractionOptions,
+    parsed_excludes: &[Selector],
 ) -> (String, String, markdown::ConvertedAssets) {
     let mut result = markdown::convert(element, base_url, exclude);
     if word_count(&result.0) >= 30 || exclude.contains(&element.id()) {
         return result;
     }
-    let parsed_excludes = parse_selectors(
-        &options.exclude_selectors[..options.exclude_selectors.len().min(MAX_SELECTORS)],
-    );
     for fallback in element
         .select(&NOSCRIPT_SELECTOR)
         .take(MAX_NOSCRIPT_FALLBACKS)
@@ -112,7 +109,7 @@ fn convert_selected(
         if exclude.contains(&fallback.id()) || noise::is_noise_descendant(fallback) {
             continue;
         }
-        let Some(candidate) = decode_noscript_fallback(doc, fallback, base_url, &parsed_excludes)
+        let Some(candidate) = decode_noscript_fallback(doc, fallback, base_url, parsed_excludes)
         else {
             continue;
         };
@@ -166,9 +163,8 @@ fn decode_noscript_fallback(
 
 const MAX_SELECTORS: usize = 100;
 
-/// Build a HashSet of NodeIds to exclude based on CSS selector strings.
-/// Invalid selectors are skipped with a warning.
-fn build_exclude_set(doc: &Html, selectors: &[String]) -> HashSet<NodeId> {
+/// Parse exclude CSS selectors up to `MAX_SELECTORS`, logging once if truncated.
+fn parse_exclude_selectors(selectors: &[String]) -> Vec<Selector> {
     if selectors.len() > MAX_SELECTORS {
         warn!(
             "too many CSS selectors ({}, max {}), truncating",
@@ -176,8 +172,7 @@ fn build_exclude_set(doc: &Html, selectors: &[String]) -> HashSet<NodeId> {
             MAX_SELECTORS
         );
     }
-    let parsed = parse_selectors(&selectors[..selectors.len().min(MAX_SELECTORS)]);
-    build_exclude_set_from_selectors(doc, &parsed)
+    parse_selectors(&selectors[..selectors.len().min(MAX_SELECTORS)])
 }
 
 fn build_exclude_set_from_selectors(doc: &Html, selectors: &[Selector]) -> HashSet<NodeId> {
@@ -210,11 +205,19 @@ fn parse_selectors(strings: &[String]) -> Vec<Selector> {
 
 /// Extract the main content from a parsed HTML document with options.
 pub fn extract_content(doc: &Html, base_url: Option<&Url>, options: &ExtractionOptions) -> Content {
-    let exclude = build_exclude_set(doc, &options.exclude_selectors);
+    let parsed_excludes = parse_exclude_selectors(&options.exclude_selectors);
+    let exclude = build_exclude_set_from_selectors(doc, &parsed_excludes);
 
     // Path 1: Include selectors — skip scoring, extract only matching elements
     if !options.include_selectors.is_empty() {
-        return extract_with_include(doc, base_url, &options.include_selectors, &exclude, options);
+        return extract_with_include(
+            doc,
+            base_url,
+            &options.include_selectors,
+            &exclude,
+            &parsed_excludes,
+            options,
+        );
     }
 
     let best = options
@@ -225,16 +228,16 @@ pub fn extract_content(doc: &Html, base_url: Option<&Url>, options: &ExtractionO
 
     let (content_element, mut markdown, _plain_text, mut assets) = if let Some(node) = best {
         debug!(tag = node.value().name(), "selected content node");
-        let (md, pt, a) = convert_selected(doc, node, base_url, &exclude, options);
+        let (md, pt, a) = convert_selected(doc, node, base_url, &exclude, &parsed_excludes);
         (Some(node), md, pt, a)
     } else {
         debug!("no strong candidate, falling back to body");
         if let Some(body) = doc.select(&BODY_SELECTOR).next() {
-            let (md, pt, a) = convert_selected(doc, body, base_url, &exclude, options);
+            let (md, pt, a) = convert_selected(doc, body, base_url, &exclude, &parsed_excludes);
             (Some(body), md, pt, a)
         } else {
             let root = doc.root_element();
-            let (md, pt, a) = convert_selected(doc, root, base_url, &exclude, options);
+            let (md, pt, a) = convert_selected(doc, root, base_url, &exclude, &parsed_excludes);
             (Some(root), md, pt, a)
         }
     };
@@ -331,6 +334,7 @@ fn extract_with_include(
     base_url: Option<&Url>,
     include_selectors: &[String],
     exclude: &HashSet<NodeId>,
+    parsed_excludes: &[Selector],
     options: &ExtractionOptions,
 ) -> Content {
     let selectors = parse_selectors(include_selectors);
@@ -352,7 +356,7 @@ fn extract_with_include(
                 continue;
             }
 
-            let (md, plain, assets) = convert_selected(doc, el, base_url, exclude, options);
+            let (md, plain, assets) = convert_selected(doc, el, base_url, exclude, parsed_excludes);
 
             if !md.is_empty() {
                 if !all_md.is_empty() {

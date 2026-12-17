@@ -83,9 +83,6 @@ impl AnthropicProvider {
         if let Some(system) = system_content {
             body["system"] = json!(system);
         }
-        if let Some(temp) = request.temperature {
-            body["temperature"] = json!(temp);
-        }
 
         body
     }
@@ -246,7 +243,7 @@ mod tests {
         };
         let body = provider.request_body(&req, provider.default_model());
         assert_eq!(body["system"], "Be brief.");
-        assert_eq!(body["temperature"], 0.0);
+        assert!(body.get("temperature").is_none());
         assert_eq!(body["max_tokens"], 128);
         assert_eq!(body["messages"].as_array().unwrap().len(), 1);
     }

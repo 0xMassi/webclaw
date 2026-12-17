@@ -29,8 +29,9 @@ pub fn extract_stylesheet_urls(html: &str, base_url: &str) -> Vec<String> {
     STYLESHEET_LINK_RE
         .captures_iter(html)
         .filter_map(|cap| {
-            let href = cap.get(1).or_else(|| cap.get(2))?.as_str();
-            let resolved = base.join(href).ok()?;
+            let raw_href = cap.get(1).or_else(|| cap.get(2))?.as_str();
+            let decoded_href = crate::extractors::common::html_decode(raw_href);
+            let resolved = base.join(&decoded_href).ok()?;
             matches!(resolved.scheme(), "http" | "https").then(|| resolved.to_string())
         })
         .take(MAX_STYLESHEETS)
@@ -128,7 +129,7 @@ mod tests {
     fn extract_stylesheet_urls_resolves_and_filters_schemes() {
         let html = r#"
             <link rel="stylesheet" href="/a.css">
-            <link href="https://cdn.example.com/b.css" rel="stylesheet">
+            <link href="https://cdn.example.com/b.css?v=1&amp;theme=dark" rel="stylesheet">
             <link rel="stylesheet" href="javascript:alert(1)">
             <link rel="icon" href="/favicon.ico">
         "#;
@@ -137,7 +138,7 @@ mod tests {
             urls,
             vec![
                 "https://example.com/a.css".to_string(),
-                "https://cdn.example.com/b.css".to_string(),
+                "https://cdn.example.com/b.css?v=1&theme=dark".to_string(),
             ]
         );
     }

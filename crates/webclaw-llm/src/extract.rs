@@ -74,13 +74,19 @@ fn parse_json_response(response: &str) -> Result<serde_json::Value, LlmError> {
     let cleaned = strip_thinking_tags(response);
     let trimmed = cleaned.trim();
 
-    // Strip markdown code fences (with any language tag like `json` or `JSON`) if present
+    // Strip markdown code fences (```json\n...\n```, ```json {...}```, ```{...}```) if present.
     let json_str = if let Some(after_ticks) = trimmed.strip_prefix("```") {
-        let body = match after_ticks.find('\n') {
-            Some(nl) => &after_ticks[nl + 1..],
-            None => after_ticks,
+        let body = if let Some(tag_end) = after_ticks.find(|c: char| !c.is_ascii_alphanumeric()) {
+            let tag = &after_ticks[..tag_end];
+            if !tag.is_empty() && after_ticks.as_bytes()[tag_end].is_ascii_whitespace() {
+                &after_ticks[tag_end..]
+            } else {
+                after_ticks
+            }
+        } else {
+            after_ticks
         };
-        body.strip_suffix("```").unwrap_or(body).trim()
+        body.trim().strip_suffix("```").unwrap_or(body).trim()
     } else {
         trimmed
     };
@@ -108,6 +114,18 @@ mod tests {
         let response = "```json\n{\"key\": \"value\"}\n```";
         let result = parse_json_response(response).unwrap();
         assert_eq!(result["key"], "value");
+    }
+
+    #[test]
+    fn parse_json_with_inline_and_untagged_code_fences() {
+        let untagged = "```{\"a\":1,\n\"b\":2}\n```";
+        let r1 = parse_json_response(untagged).unwrap();
+        assert_eq!(r1["a"], 1);
+        assert_eq!(r1["b"], 2);
+
+        let inline = "```json {\"a\":1}```";
+        let r2 = parse_json_response(inline).unwrap();
+        assert_eq!(r2["a"], 1);
     }
 
     #[test]

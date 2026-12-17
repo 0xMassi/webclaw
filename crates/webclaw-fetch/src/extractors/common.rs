@@ -34,23 +34,17 @@ pub(crate) async fn fetch_json_api<T: DeserializeOwned>(
         .map_err(|e| FetchError::BodyDecode(format!("{api_name} parse: {e}")))
 }
 
-/// Extract the lowercase-ready authority/host segment from a URL string without
-/// full URL parsing (fast path for vertical `matches()` predicates).
+/// Extract the authority host from a URL string without heap allocation,
+/// stripping optional `userinfo@` and `:port` while preserving IPv6 brackets.
 pub(crate) fn host_of(url: &str) -> &str {
     let after_scheme = url.split("://").nth(1).unwrap_or(url);
-    after_scheme
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .split('?')
-        .next()
-        .unwrap_or("")
-        .split('#')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if let Some(end) = hostport.strip_prefix('[').and_then(|rest| rest.find(']')) {
+        &hostport[..end + 2]
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    }
 }
 
 /// Decode common HTML entities found inside attribute values and OG meta tags
@@ -85,6 +79,11 @@ mod tests {
         );
         assert_eq!(host_of("http://example.com:8080/path"), "example.com");
         assert_eq!(host_of("https://sub.domain.co.uk#frag"), "sub.domain.co.uk");
+        assert_eq!(
+            host_of("https://github.com:pw@example.org/rust-lang/rust/issues/100"),
+            "example.org"
+        );
+        assert_eq!(host_of("http://[::1]:8080/product/widget"), "[::1]");
     }
 
     #[test]

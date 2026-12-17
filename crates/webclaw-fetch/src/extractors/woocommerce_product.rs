@@ -49,18 +49,16 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
             "woocommerce_product: cannot parse slug from '{url}'"
         ))
     })?;
-    let host = host_of(url);
-    if host.is_empty() {
-        return Err(FetchError::Build(format!(
-            "woocommerce_product: empty host in '{url}'"
-        )));
-    }
-    let scheme = if url.starts_with("http://") {
-        "http"
-    } else {
-        "https"
-    };
-    let api_url = format!("{scheme}://{host}/wp-json/wc/store/v1/products?slug={slug}&per_page=1");
+    let mut parsed = url::Url::parse(url)
+        .map_err(|e| FetchError::Build(format!("woocommerce_product: invalid url '{url}': {e}")))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| FetchError::Build(format!("woocommerce_product: empty host in '{url}'")))?
+        .to_string();
+    parsed.set_path("/wp-json/wc/store/v1/products");
+    parsed.set_query(Some(&format!("slug={slug}&per_page=1")));
+    parsed.set_fragment(None);
+    let api_url = parsed.to_string();
     let resp = client.fetch(&api_url).await?;
     if resp.status == 404 {
         return Err(FetchError::Build(format!(

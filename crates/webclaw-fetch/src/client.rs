@@ -822,6 +822,41 @@ impl FetchClient {
             .await
     }
 
+    /// POST a JSON payload and return only the HTTP status code without reading
+    /// or decoding the response body.
+    ///
+    /// Intended for fire-and-forget notification receivers (webhooks) that may
+    /// return 204 No Content, non-HTML receipts (e.g. a small PNG on 202), or a
+    /// slow body. Requires `follow_redirects: false` and validates the target as
+    /// a public HTTP(S) URL.
+    pub async fn post_json_status(
+        &self,
+        url: &str,
+        body: &str,
+        extra: &[(&str, &str)],
+    ) -> Result<u16, FetchError> {
+        if self.follow_redirects {
+            return Err(FetchError::Build(
+                "webhook submission requires redirects disabled".into(),
+            ));
+        }
+        self.within_budget(Instant::now(), url, async {
+            let parsed_url = crate::url_security::validate_public_http_url(url).await?;
+            let url = parsed_url.as_str();
+            let client = self.pick_client(url);
+            let mut req = client
+                .post(url)
+                .header("content-type", "application/json")
+                .body(body.to_string());
+            for (name, value) in extra {
+                req = req.header(*name, *value);
+            }
+            let resp = req.send().await?;
+            Ok(resp.status().as_u16())
+        })
+        .await
+    }
+
     async fn post_encoded(
         &self,
         url: &str,

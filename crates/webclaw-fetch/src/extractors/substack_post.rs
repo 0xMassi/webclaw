@@ -25,7 +25,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ExtractorInfo;
-use super::common::host_of;
 use super::jsonld_product::{find_by_type_in, get_first_image, get_text};
 use super::og::parse_og;
 use crate::cloud;
@@ -53,18 +52,16 @@ pub async fn extract(client: &dyn Fetcher, url: &str) -> Result<Value, FetchErro
     let slug = parse_slug(url).ok_or_else(|| {
         FetchError::Build(format!("substack_post: cannot parse slug from '{url}'"))
     })?;
-    let host = host_of(url);
-    if host.is_empty() {
-        return Err(FetchError::Build(format!(
-            "substack_post: empty host in '{url}'"
-        )));
-    }
-    let scheme = if url.starts_with("http://") {
-        "http"
-    } else {
-        "https"
-    };
-    let api_url = format!("{scheme}://{host}/api/v1/posts/{slug}");
+    let mut parsed = url::Url::parse(url)
+        .map_err(|e| FetchError::Build(format!("substack_post: invalid url '{url}': {e}")))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| FetchError::Build(format!("substack_post: empty host in '{url}'")))?
+        .to_string();
+    parsed.set_path(&format!("/api/v1/posts/{slug}"));
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let api_url = parsed.to_string();
 
     // 1. Try the public API. 200 = full payload; 404 = real miss; any
     //    other status hands off to the HTML fallback so a transient rate
@@ -341,7 +338,11 @@ fn find_article_jsonld(html: &str) -> Option<Value> {
         if let Some(found) = find_by_type_in(&b, |s| {
             matches!(
                 s,
-                "Article" | "NewsArticle" | "BlogPosting" | "ScholarlyArticle"
+                "Article"
+                    | "NewsArticle"
+                    | "BlogPosting"
+                    | "ScholarlyArticle"
+                    | "SocialMediaPosting"
             )
         }) {
             return Some(found);

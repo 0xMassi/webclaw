@@ -124,18 +124,25 @@ pub(crate) fn fire_webhook(url: &str, payload: &serde_json::Value) -> tokio::tas
                 return;
             }
         };
-        match client.post_json(&url, &body, &[]).await {
-            Ok(resp) => {
-                eprintln!(
-                    "[webhook] POST {} -> {}",
-                    url.chars().take(60).collect::<String>(),
-                    resp.status
-                );
+        let redacted_target = url::Url::parse(&url)
+            .ok()
+            .and_then(|u| {
+                u.host_str().map(|host| match u.port() {
+                    Some(port) => format!("{}://{host}:{port}/...", u.scheme()),
+                    None => format!("{}://{host}/...", u.scheme()),
+                })
+            })
+            .unwrap_or_else(|| "<invalid-url>".to_string());
+        match client.post_json_status(&url, &body, &[]).await {
+            Ok(status) => {
+                eprintln!("[webhook] POST {redacted_target} -> {status}");
             }
-            Err(webclaw_fetch::FetchError::InvalidUrl(e)) => {
-                eprintln!("[webhook] refusing unsafe URL: {e}");
+            Err(webclaw_fetch::FetchError::InvalidUrl(_)) => {
+                eprintln!("[webhook] refusing unsafe URL ({redacted_target})");
             }
-            Err(e) => eprintln!("[webhook] POST failed: {e}"),
+            Err(_) => {
+                eprintln!("[webhook] POST failed ({redacted_target})");
+            }
         }
     })
 }

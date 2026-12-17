@@ -1004,6 +1004,12 @@ async fn run_brand(cli: &Cli) -> Result<(), String> {
     let mut css_config = build_fetch_config(cli);
     css_config.timeout = std::time::Duration::from_secs(5);
     css_config.follow_redirects = false;
+    // Never forward page credentials (Cookie / Authorization) to third-party stylesheet CDNs.
+    css_config.headers.retain(|k, _| {
+        !k.eq_ignore_ascii_case("cookie")
+            && !k.eq_ignore_ascii_case("authorization")
+            && !k.eq_ignore_ascii_case("proxy-authorization")
+    });
     let enriched = match FetchClient::new(css_config) {
         Ok(client) => {
             webclaw_fetch::enrich_html_with_stylesheets(&client, &result.html, &result.url).await

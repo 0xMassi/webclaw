@@ -2,11 +2,12 @@
 //! formats. JSON shape mirrors the hosted-API response where possible so
 //! migrating from self-hosted → cloud is a config change, not a code one.
 
+use axum::response::{IntoResponse, Response};
 use axum::{Json, extract::State};
 use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use webclaw_core::{ExtractionOptions, llm::to_llm_text};
+use webclaw_core::{ExtractionOptions, diff::diff, llm::to_llm_text};
 
 use crate::{error::ApiError, state::AppState};
 
@@ -18,22 +19,38 @@ const BUNDLE_FETCH_CONCURRENCY: usize = 6;
 #[serde(default)]
 pub struct ScrapeRequest {
     pub url: String,
+    /// Multi-URL batch mode (1-100 URLs). Mutually exclusive with `url`.
+    pub urls: Option<Vec<String>>,
+    /// Max concurrent URLs in multi-URL (`urls`) mode (default 5, max 20).
+    pub concurrency: Option<usize>,
+    /// Stream NDJSON lines in multi-URL (`urls`) mode.
+    pub stream: bool,
     /// Output formats. Allowed: "markdown", "text", "llm", "json", "html",
-    /// "rawHtml", "links", "brand", "summary", "endpoints".
-    /// Defaults to ["markdown"]. Accepts a single string ("format")
+    /// "rawHtml", "links", "brand", "summary", "endpoints", "extract", "diff".
+    /// Defaults to ["markdown"] (or ["extract"] when `extract`/`schema`/`prompt`
+    /// is provided without explicit formats). Accepts a single string ("format")
     /// or an array ("formats") for hosted-API compatibility.
     #[serde(alias = "format")]
-    pub formats: ScrapeFormats,
+    pub formats: Option<ScrapeFormats>,
     #[serde(alias = "includeTags", alias = "includeSelectors")]
     pub include_selectors: Vec<String>,
     #[serde(alias = "excludeTags", alias = "excludeSelectors")]
     pub exclude_selectors: Vec<String>,
     #[serde(alias = "onlyMainContent")]
     pub only_main_content: bool,
+    /// Structured extraction options (`schema` and/or `prompt`).
+    #[serde(alias = "jsonOptions")]
+    pub extract: Option<super::extract::ExtractOptions>,
+    /// Top-level shorthand for `extract.schema` (drop-in migration from `/v1/extract`).
+    pub schema: Option<Value>,
+    /// Top-level shorthand for `extract.prompt` (drop-in migration from `/v1/extract`).
+    pub prompt: Option<String>,
+    /// Previous extraction snapshot for the "diff" format.
+    pub previous: Option<super::diff::PreviousSnapshot>,
     /// Maximum sentences for the "summary" format (1-50, default 3).
     #[serde(alias = "maxSentences")]
     pub max_sentences: Option<usize>,
-    /// Optional LLM model override for the "summary" format.
+    /// Optional LLM model override for the "summary" / "extract" formats.
     pub model: Option<String>,
     /// Include third-party API hosts in the "endpoints" format (default: false).
     #[serde(alias = "includeThirdParty")]
@@ -41,6 +58,45 @@ pub struct ScrapeRequest {
     /// Maximum `<script src>` bundles to scan for "endpoints" (1-20, default 20).
     #[serde(alias = "maxBundles")]
     pub max_bundles: Option<usize>,
+}
+
+impl ScrapeRequest {
+    fn effective_extract(&self) -> Result<Option<super::extract::ExtractOptions>, ApiError> {
+        let has_top_level = self.schema.is_some() || self.prompt.is_some();
+        if self.extract.is_some() && has_top_level {
+            return Err(ApiError::bad_request(
+                "Use either \"extract\" or top-level \"schema\"/\"prompt\", not both",
+            ));
+        }
+        if let Some(ref opts) = self.extract {
+            return Ok(Some(opts.clone()));
+        }
+        if has_top_level {
+            return Ok(Some(super::extract::ExtractOptions {
+                schema: self.schema.clone(),
+                prompt: self.prompt.clone(),
+            }));
+        }
+        Ok(None)
+    }
+
+    fn resolve_formats(&self) -> Vec<String> {
+        let explicit = self
+            .formats
+            .as_ref()
+            .map(ScrapeFormats::as_vec)
+            .unwrap_or_default();
+        if !explicit.is_empty() {
+            return explicit;
+        }
+        if self.extract.is_some() || self.schema.is_some() || self.prompt.is_some() {
+            vec!["extract".into()]
+        } else if self.previous.is_some() {
+            vec!["diff".into()]
+        } else {
+            vec!["markdown".into()]
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -65,7 +121,20 @@ impl ScrapeFormats {
     }
 }
 
-fn validate_formats(req: &ScrapeRequest, formats: &[String]) -> Result<(), ApiError> {
+fn validate_formats(
+    req: &ScrapeRequest,
+    formats: &[String],
+) -> Result<Option<super::extract::ExtractOptions>, ApiError> {
+    if !req.url.trim().is_empty() && req.urls.is_some() {
+        return Err(ApiError::bad_request(
+            "Use either `url` or `urls`, not both",
+        ));
+    }
+    if req.urls.is_none() && (req.concurrency.is_some() || req.stream) {
+        return Err(ApiError::bad_request(
+            "`concurrency` and `stream` require `urls`",
+        ));
+    }
     for f in formats {
         if !matches!(
             f.as_str(),
@@ -79,10 +148,35 @@ fn validate_formats(req: &ScrapeRequest, formats: &[String]) -> Result<(), ApiEr
                 | "brand"
                 | "summary"
                 | "endpoints"
+                | "extract"
+                | "diff"
         ) {
             return Err(ApiError::bad_request(format!(
-                "unknown format: '{f}' (allowed: markdown, text, llm, html, rawHtml, json, links, brand, summary, endpoints)"
+                "unknown format: '{f}' (allowed: markdown, text, llm, html, rawHtml, json, links, brand, summary, endpoints, extract, diff)"
             )));
+        }
+    }
+    let effective_extract = req.effective_extract()?;
+    let wants_extract = formats.iter().any(|f| f == "extract");
+    match (&effective_extract, wants_extract) {
+        (Some(opts), true) => opts.validate()?,
+        (None, false) => {}
+        _ => {
+            return Err(ApiError::bad_request(
+                "extract format and extract options (schema/prompt) must be provided together",
+            ));
+        }
+    }
+    let wants_diff = formats.iter().any(|f| f == "diff");
+    match (&req.previous, wants_diff) {
+        (Some(_), true) | (None, false) => {}
+        (None, true) => {
+            return Err(ApiError::bad_request(
+                "the diff format requires a `previous` snapshot",
+            ));
+        }
+        (Some(_), false) => {
+            return Err(ApiError::bad_request("`previous` requires the diff format"));
         }
     }
     let wants_summary = formats.iter().any(|f| f == "summary");
@@ -114,7 +208,7 @@ fn validate_formats(req: &ScrapeRequest, formats: &[String]) -> Result<(), ApiEr
             return Err(ApiError::bad_request("max_bundles must be at least 1"));
         }
     }
-    Ok(())
+    Ok(effective_extract)
 }
 
 async fn extract_endpoints_from_html(
@@ -178,17 +272,34 @@ async fn extract_endpoints_from_html(
 pub async fn scrape(
     State(state): State<AppState>,
     Json(req): Json<ScrapeRequest>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
+    if let Some(urls) = req.urls {
+        if !req.url.trim().is_empty() {
+            return Err(ApiError::bad_request(
+                "Use either `url` or `urls`, not both",
+            ));
+        }
+        let batch_req = super::batch::BatchRequest {
+            urls,
+            concurrency: req.concurrency,
+            stream: req.stream,
+            include_selectors: req.include_selectors,
+            exclude_selectors: req.exclude_selectors,
+            only_main_content: req.only_main_content,
+        };
+        return super::batch::batch(State(state), Json(batch_req)).await;
+    }
     if req.url.trim().is_empty() {
         return Err(ApiError::bad_request("`url` is required"));
     }
-    let formats = req.formats.as_vec();
-    validate_formats(&req, &formats)?;
+    let formats = req.resolve_formats();
+    let extract_opts = validate_formats(&req, &formats)?;
     let url = webclaw_fetch::url_security::validate_public_http_url(&req.url).await?;
 
     let wants_brand = formats.iter().any(|f| f == "brand");
     let wants_summary = formats.iter().any(|f| f == "summary");
     let wants_endpoints = formats.iter().any(|f| f == "endpoints");
+    let wants_diff = formats.iter().any(|f| f == "diff");
     let needs_raw_html = formats
         .iter()
         .any(|f| matches!(f.as_str(), "html" | "rawHtml"))
@@ -265,7 +376,51 @@ pub async fn scrape(
         ))
     };
 
-    let (brand, summary, endpoints) = tokio::try_join!(brand_fut, summary_fut, endpoints_fut)?;
+    let extract_content = if extract_opts.is_some() {
+        if extraction.content.markdown.trim().is_empty() {
+            extraction.content.plain_text.as_str()
+        } else {
+            extraction.content.markdown.as_str()
+        }
+    } else {
+        ""
+    };
+    let extract_fut = async {
+        match extract_opts.as_ref() {
+            Some(opts) => {
+                super::extract::extract_from_content(extract_content, opts, req.model.as_deref())
+                    .await
+                    .map(Some)
+            }
+            None => Ok::<Option<Value>, ApiError>(None),
+        }
+    };
+    let diff_fut = async {
+        if !wants_diff {
+            return Ok::<Option<Value>, ApiError>(None);
+        }
+        let Some(prev) = req.previous else {
+            return Err(ApiError::bad_request(
+                "the diff format requires a `previous` snapshot",
+            ));
+        };
+        let previous = prev.into_extraction();
+        let current = extraction.clone();
+        let result = tokio::task::spawn_blocking(move || diff(&previous, &current))
+            .await
+            .map_err(|e| ApiError::Extract(format!("diff worker failed: {e}")))?;
+        Ok(Some(json!({
+            "status": result.status,
+            "diff": result.text_diff,
+            "metadata_changes": result.metadata_changes,
+            "links_added": result.links_added,
+            "links_removed": result.links_removed,
+            "word_count_delta": result.word_count_delta,
+        })))
+    };
+
+    let (brand, summary, endpoints, extracted, diff_val) =
+        tokio::try_join!(brand_fut, summary_fut, endpoints_fut, extract_fut, diff_fut)?;
 
     let mut obj = serde_json::Map::new();
     obj.insert("url".into(), json!(final_url));
@@ -315,6 +470,16 @@ pub async fn scrape(
                     obj.insert("endpoints".into(), val.clone());
                 }
             }
+            "extract" => {
+                if let Some(ref val) = extracted {
+                    obj.insert("extract".into(), val.clone());
+                }
+            }
+            "diff" => {
+                if let Some(ref val) = diff_val {
+                    obj.insert("diff".into(), val.clone());
+                }
+            }
             _ => {}
         }
     }
@@ -323,7 +488,7 @@ pub async fn scrape(
         obj.insert("structured_data".into(), json!(extraction.structured_data));
     }
 
-    Ok(Json(Value::Object(obj)))
+    Ok(Json(Value::Object(obj)).into_response())
 }
 
 #[cfg(test)]
@@ -396,5 +561,54 @@ mod tests {
         assert_eq!(req.max_sentences, Some(4));
         assert!(req.include_third_party);
         assert_eq!(req.max_bundles, Some(8));
+    }
+
+    #[test]
+    fn scrape_request_unifies_extract_diff_and_batch() {
+        // Top-level prompt auto-selects "extract" format (drop-in from /v1/extract)
+        let prompt_req: ScrapeRequest = serde_json::from_value(json!({
+            "url": "https://example.com",
+            "prompt": "Extract title and price",
+        }))
+        .expect("top-level prompt should deserialize");
+        let formats = prompt_req.resolve_formats();
+        assert_eq!(formats, vec!["extract"]);
+        assert!(validate_formats(&prompt_req, &formats).is_ok());
+
+        // Top-level schema + explicit formats works
+        let schema_req: ScrapeRequest = serde_json::from_value(json!({
+            "url": "https://example.com",
+            "formats": ["markdown", "extract"],
+            "schema": {"type": "object"},
+        }))
+        .expect("schema + formats should deserialize");
+        assert!(validate_formats(&schema_req, &schema_req.resolve_formats()).is_ok());
+
+        // Passing both extract and top-level prompt fails cleanly
+        let both_req: ScrapeRequest = serde_json::from_value(json!({
+            "url": "https://example.com",
+            "extract": {"prompt": "a"},
+            "prompt": "b",
+        }))
+        .expect("should deserialize");
+        assert!(validate_formats(&both_req, &both_req.resolve_formats()).is_err());
+
+        // Previous snapshot auto-selects "diff" format
+        let diff_req: ScrapeRequest = serde_json::from_value(json!({
+            "url": "https://example.com",
+            "previous": {"markdown": "old content"},
+        }))
+        .expect("diff snapshot should deserialize");
+        let diff_formats = diff_req.resolve_formats();
+        assert_eq!(diff_formats, vec!["diff"]);
+        assert!(validate_formats(&diff_req, &diff_formats).is_ok());
+
+        // Batch urls + url mutually exclusive
+        let bad_batch: ScrapeRequest = serde_json::from_value(json!({
+            "url": "https://example.com",
+            "urls": ["https://example.org"],
+        }))
+        .expect("should deserialize");
+        assert!(validate_formats(&bad_batch, &bad_batch.resolve_formats()).is_err());
     }
 }

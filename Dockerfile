@@ -49,15 +49,16 @@ RUN mkdir -p crates/webclaw-core/src && echo "" > crates/webclaw-core/src/lib.rs
 # Pre-build dependencies (this layer is cached until Cargo.toml/lock changes)
 RUN cargo build --release 2>/dev/null || true
 
-# Now copy real source and rebuild. Only the final binaries recompile.
+# Now copy real source and rebuild. Touch all nested .rs files too so Cargo
+# always detects changes in submodules (e.g. data_island/records.rs).
 COPY crates crates
-RUN touch crates/*/src/*.rs \
+RUN find crates -name '*.rs' -exec touch {} + \
     && cargo build --release
 
 # ---------------------------------------------------------------------------
 # Stage 2: Minimal runtime image
 # ---------------------------------------------------------------------------
-FROM ubuntu:24.04
+FROM debian:bookworm-slim
 
 # CA bundle from distroless (ships it, multi-arch, gcr.io) instead of
 # apt-installing from ports.ubuntu.com (unreachable for arm64 on CI runners).

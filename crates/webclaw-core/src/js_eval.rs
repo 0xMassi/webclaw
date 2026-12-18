@@ -18,26 +18,27 @@ static HTML_TAG_RE: Lazy<Regex> = static_regex!(r"<[^>]+>");
 const JS_EVAL_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Markers that, if absent from the HTML, prove the QuickJS scan cannot find
-/// any data blob. The scan only ever surfaces `globalThis.__*` object/array
-/// properties, and the seeded `__next_f` only emits when non-empty. Every
-/// realistic way an inline script populates such a global goes through one of
-/// these substrings (`window.`/`self.__next` assignments, or the
-/// `__NEXT_DATA__`/`__NUXT__`/`application/json` payload conventions). If none
-/// are present, running the VM is guaranteed to return zero blobs, so skipping
-/// it is output-neutral. Conservative by design: any of these may appear in
-/// non-script HTML too, which only makes us skip *less* often, never more.
-const JS_CANDIDATE_MARKERS: [&str; 5] = [
-    "window.",
-    "__NEXT_DATA__",
-    "__NUXT__",
-    "application/json",
-    "self.__next",
-];
+/// any JS-assigned data blob. JSON data islands (`application/json`,
+/// `__NEXT_DATA__`, `__NUXT_DATA__`, and Next.js `self.__next_f`) are already
+/// parsed statically in pure Rust without launching QuickJS.
+const JS_CANDIDATE_MARKERS: [&str; 3] = ["window.__", "self.__", "globalThis.__"];
 
-/// Returns true if the HTML plausibly contains JS-assigned data the QuickJS
-/// scan could surface. When false, the VM is provably a no-op and is skipped.
+/// Returns true if the HTML plausibly contains JS-assigned `window.__*` data
+/// that QuickJS could surface (and that pure-Rust static parsing did not
+/// already handle).
 pub fn has_js_candidate_data(html: &str) -> bool {
-    JS_CANDIDATE_MARKERS.iter().any(|m| html.contains(m))
+    if JS_CANDIDATE_MARKERS.iter().any(|m| {
+        if *m == "self.__" {
+            // Skip if the only `self.__` occurrences are `self.__next_f` (already parsed in Rust).
+            html.match_indices("self.__")
+                .any(|(idx, _)| !html[idx..].starts_with("self.__next_f"))
+        } else {
+            html.contains(m)
+        }
+    }) {
+        return true;
+    }
+    html.contains("__NUXT__")
 }
 
 /// A blob of data extracted from JS execution.
@@ -63,17 +64,28 @@ pub fn extract_js_data_from_doc(doc: &Html) -> Vec<JsDataBlob> {
         .select(&SCRIPT_SELECTOR)
         .filter(|el| {
             let v = el.value();
-            // Skip external scripts and ES modules
+            // Skip external scripts and non-classic-JS script types (JSON, JSON-LD, ES modules, importmaps).
             if v.attr("src").is_some() {
                 return false;
             }
-            if v.attr("type").is_some_and(|t| t == "module") {
-                return false;
+            if let Some(t) = v.attr("type") {
+                let t = t.trim();
+                if !t.is_empty()
+                    && !t.eq_ignore_ascii_case("text/javascript")
+                    && !t.eq_ignore_ascii_case("application/javascript")
+                    && !t.eq_ignore_ascii_case("text/ecmascript")
+                    && !t.eq_ignore_ascii_case("application/ecmascript")
+                {
+                    return false;
+                }
             }
             true
         })
         .map(|el| el.text().collect::<String>())
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| {
+            let t = s.trim();
+            !t.is_empty() && t.contains("__") && !t.starts_with("(self.__next_f")
+        })
         .collect();
 
     if scripts.is_empty() {

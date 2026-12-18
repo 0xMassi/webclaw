@@ -16,6 +16,7 @@ use std::sync::LazyLock as Lazy;
 use scraper::{Html, Selector};
 use tracing::debug;
 
+#[cfg(test)]
 use crate::structured_data;
 use crate::text::find_ascii_ci;
 
@@ -61,41 +62,57 @@ struct TextChunk {
     body: String,
 }
 
-/// Try to extract missing content from embedded data islands.
-///
-/// - When `dom_word_count < SPARSE_THRESHOLD`: recovers prose, quotes, Schema.org
-///   JSON-LD, Nuxt `devalue`, Remix/Apollo/initial state, Next.js App Router RSC
-///   payloads, and homogeneous entity record tables (all deduplicated against
-///   `existing_markdown`).
-/// - When `dom_word_count >= SPARSE_THRESHOLD`: only recovers anchored missing
-///   rows from virtualized entity tables (e.g. Chrome viewport virtualization)
-///   where `>= 2` items already appear in DOM and `>= 5` are missing.
-pub fn try_extract(
+/// Try to extract missing content from embedded data islands, reusing
+/// already-parsed `structured_data` items (JSON-LD, `__NEXT_DATA__`,
+/// `__NUXT_DATA__`, Remix, Apollo/initial state, Inertia `[data-page]`) so
+/// large JSON blobs are never parsed twice in a single extraction pass.
+pub fn try_extract_with_structured(
     doc: &Html,
     html: &str,
     dom_word_count: usize,
     existing_markdown: &str,
+    structured_data: &[serde_json::Value],
 ) -> Option<String> {
     if !has_embedded_data_island(html) {
         return None;
     }
 
-    let existing_lower = existing_markdown.to_lowercase();
+    let mut existing_lower = existing_markdown.to_lowercase();
     let sparse = dom_word_count < SPARSE_THRESHOLD;
 
     if !sparse {
-        return try_extract_virtualized_tables(doc, &existing_lower);
+        return try_extract_virtualized_tables(doc, &existing_lower, structured_data);
     }
 
     let mut all_chunks: Vec<TextChunk> = Vec::new();
     let mut table_sections: Vec<String> = Vec::new();
-
-    // 1. Standard JSON data islands (<script type="application/json">),
-    //    resolving Nuxt 3 `devalue` flat arrays when id="__NUXT_DATA__".
     const MAX_SPARSE_TABLES: usize = 6;
+
+    // 1. Walk already-parsed structured data islands (Next.js __NEXT_DATA__,
+    //    Nuxt 3 resolved __NUXT_DATA__, Remix, Apollo/Initial state, Inertia)
+    //    without re-parsing them.
+    for val in structured_data {
+        // Schema.org JSON-LD blocks are rendered with dedicated typed formatting below.
+        if val.get("@context").is_some() || val.get("@type").is_some() {
+            continue;
+        }
+        if table_sections.len() < MAX_SPARSE_TABLES {
+            table_sections.extend(records::extract_record_tables(val, &existing_lower, false));
+            table_sections.truncate(MAX_SPARSE_TABLES);
+        }
+        if all_chunks.len() < MAX_CHUNKS {
+            walk_json(val, &mut all_chunks, 0);
+        }
+    }
+
+    // 2. Remaining <script type="application/json"> islands not already in
+    //    structured_data (e.g. Airbnb data-deferred-state-*, Contentful embeds).
     for script in doc.select(&SCRIPT_JSON_SELECTOR) {
         let script_id = script.value().attr("id").unwrap_or("");
-        if is_configuration_key(script_id) {
+        if script_id == "__NEXT_DATA__"
+            || script_id == "__NUXT_DATA__"
+            || is_configuration_key(script_id)
+        {
             continue;
         }
         if all_chunks.len() >= MAX_CHUNKS && table_sections.len() >= MAX_SPARSE_TABLES {
@@ -107,20 +124,8 @@ pub fn try_extract(
             continue;
         }
 
-        let Ok(raw_value) = serde_json::from_str::<serde_json::Value>(&json_text) else {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&json_text) else {
             continue;
-        };
-
-        let value = if script_id == "__NUXT_DATA__" {
-            match raw_value
-                .as_array()
-                .and_then(|a| structured_data::resolve_devalue(a))
-            {
-                Some(resolved) => resolved,
-                None => raw_value,
-            }
-        } else {
-            raw_value
         };
 
         if table_sections.len() < MAX_SPARSE_TABLES {
@@ -148,7 +153,7 @@ pub fn try_extract(
         }
     }
 
-    // 2. Inertia.js [data-page] props
+    // 3. Inertia.js [data-page] props (walk_props strips embedded HTML fragments)
     for root in doc.select(&PAGE_PROPS_SELECTOR) {
         let Some(props) = root
             .value()
@@ -158,32 +163,15 @@ pub fn try_extract(
         else {
             continue;
         };
-        if table_sections.len() < 2 {
+        if table_sections.len() < MAX_SPARSE_TABLES {
             table_sections.extend(records::extract_record_tables(
                 &props,
                 &existing_lower,
                 false,
             ));
-            table_sections.truncate(2);
+            table_sections.truncate(MAX_SPARSE_TABLES);
         }
         walk_props(&props, &mut all_chunks, 0);
-    }
-
-    // 3. Inline JS state blobs (Remix, Apollo, Initial/Preloaded State, Nuxt 2)
-    let mut inline_states = structured_data::extract_remix_context(html);
-    inline_states.extend(structured_data::extract_inline_state(html));
-    for state in &inline_states {
-        if table_sections.len() < 2 {
-            table_sections.extend(records::extract_record_tables(
-                state,
-                &existing_lower,
-                false,
-            ));
-            table_sections.truncate(2);
-        }
-        if all_chunks.len() < MAX_CHUNKS {
-            walk_json(state, &mut all_chunks, 0);
-        }
     }
 
     // Enforce limit after collecting from all JSON sources
@@ -193,13 +181,13 @@ pub fn try_extract(
     let mut seen = std::collections::HashSet::new();
     all_chunks.retain(|c| {
         let key = if !c.body.is_empty() {
-            c.body.clone()
+            c.body.as_str()
         } else if let Some(ref h) = c.heading {
-            h.clone()
+            h.as_str()
         } else {
             return false;
         };
-        if !seen.insert(key.clone()) {
+        if !seen.insert(key.to_string()) {
             return false;
         }
         !existing_lower.contains(&key.to_lowercase())
@@ -222,27 +210,25 @@ pub fn try_extract(
         }
     }
 
-    // 4. Schema.org JSON-LD fallback (Product, Article, FAQPage, ItemList, etc.)
-    let combined_lower = if md.is_empty() {
-        existing_lower
-    } else {
-        format!("{existing_lower}\n{}", md.to_lowercase())
-    };
-    if let Some(ld_md) = records::extract_json_ld_markdown(html, &combined_lower) {
+    // 4. Schema.org JSON-LD fallback (reusing already-parsed structured_data!)
+    if !md.is_empty() {
+        existing_lower.push('\n');
+        existing_lower.push_str(&md.to_lowercase());
+    }
+    if let Some(ld_md) =
+        records::extract_json_ld_markdown_from_items(structured_data, &existing_lower)
+    {
         if !md.is_empty() {
             md.push('\n');
         }
+        existing_lower.push('\n');
+        existing_lower.push_str(&ld_md.to_lowercase());
         md.push_str(&ld_md);
         md.push('\n');
     }
 
     // 5. Next.js App Router RSC flight payloads (pure Rust, no QuickJS)
-    let rsc_dedup_lower = if md.is_empty() {
-        combined_lower
-    } else {
-        format!("{combined_lower}\n{}", md.to_lowercase())
-    };
-    if let Some(rsc_md) = records::extract_rsc_markdown(html, &rsc_dedup_lower) {
+    if let Some(rsc_md) = records::extract_rsc_markdown(html, &existing_lower) {
         if !md.is_empty() {
             md.push('\n');
         }
@@ -259,37 +245,58 @@ pub fn try_extract(
     }
 }
 
+/// Convenience wrapper for callers/tests that don't pass pre-parsed `structured_data`.
+#[cfg(test)]
+pub fn try_extract(
+    doc: &Html,
+    html: &str,
+    dom_word_count: usize,
+    existing_markdown: &str,
+) -> Option<String> {
+    let mut sd = structured_data::extract_json_ld(html);
+    sd.extend(structured_data::extract_next_data(html));
+    sd.extend(structured_data::extract_nuxt_data(html));
+    sd.extend(structured_data::extract_remix_context(html));
+    sd.extend(structured_data::extract_inline_state(html));
+    try_extract_with_structured(doc, html, dom_word_count, existing_markdown, &sd)
+}
+
 /// Recover missing rows from large entity record tables when the rendered DOM
 /// already has >= `SPARSE_THRESHOLD` words (e.g. virtualized tables in Chrome
 /// where only ~15 viewport rows are mounted in DOM while `__NEXT_DATA__` holds
 /// the full 50-row dataset).
-fn try_extract_virtualized_tables(doc: &Html, existing_lower: &str) -> Option<String> {
+fn try_extract_virtualized_tables(
+    doc: &Html,
+    existing_lower: &str,
+    structured_data: &[serde_json::Value],
+) -> Option<String> {
     let mut tables = Vec::new();
+    for val in structured_data {
+        if tables.len() >= 2 {
+            break;
+        }
+        if val.get("@context").is_some() || val.get("@type").is_some() {
+            continue;
+        }
+        tables.extend(records::extract_record_tables(val, existing_lower, true));
+    }
     for script in doc.select(&SCRIPT_JSON_SELECTOR) {
         if tables.len() >= 2 {
             break;
         }
         let script_id = script.value().attr("id").unwrap_or("");
-        if is_configuration_key(script_id) {
+        if script_id == "__NEXT_DATA__"
+            || script_id == "__NUXT_DATA__"
+            || is_configuration_key(script_id)
+        {
             continue;
         }
         let json_text = script.text().collect::<String>();
         if json_text.len() < 500 {
             continue;
         }
-        let Ok(raw_value) = serde_json::from_str::<serde_json::Value>(&json_text) else {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&json_text) else {
             continue;
-        };
-        let value = if script_id == "__NUXT_DATA__" {
-            match raw_value
-                .as_array()
-                .and_then(|a| structured_data::resolve_devalue(a))
-            {
-                Some(resolved) => resolved,
-                None => raw_value,
-            }
-        } else {
-            raw_value
         };
         tables.extend(records::extract_record_tables(&value, existing_lower, true));
     }
@@ -305,34 +312,35 @@ fn try_extract_virtualized_tables(doc: &Html, existing_lower: &str) -> Option<St
 }
 
 /// Application dictionaries and instrumentation are not page content.
+/// Zero-allocation ASCII check (called on every JSON key in large data islands).
 pub(crate) fn is_configuration_key(key: &str) -> bool {
-    let key = key.trim_matches('_').to_ascii_lowercase();
-    // Exact application dictionaries, bootstrap manifests, and telemetry blobs —
-    // not arbitrary product fields containing words like "configuration".
-    matches!(
-        key.as_str(),
-        "i18n"
-            | "translations"
-            | "dictionary"
-            | "telemetry"
-            | "initiali18nstore"
-            | "delayinitiali18nstore"
-            | "nexti18next"
-            | "privacy_config"
-            | "npm_package_config"
-            | "region_config"
-            | "metricscontext"
-            | "gapageviewprops"
-            | "namespacesrequired"
-            | "featureflags"
-            | "experimentcode"
-            | "data-linaria-css"
-            | "data-web-worker-manifest"
-            | "data-initializer-bootstrap"
-            | "data-injector-instances"
-            | "data-is-async-scripts"
-            | "data-flagger_cdn_experiments"
-    ) || key.starts_with("data-flagger")
+    let key = key.trim_matches('_');
+    const CONFIG_KEYS: [&str; 22] = [
+        "i18n",
+        "translations",
+        "dictionary",
+        "telemetry",
+        "initiali18nstore",
+        "delayinitiali18nstore",
+        "nexti18next",
+        "privacy_config",
+        "npm_package_config",
+        "region_config",
+        "metricscontext",
+        "gapageviewprops",
+        "namespacesrequired",
+        "featureflags",
+        "experimentcode",
+        "data-linaria-css",
+        "data-web-worker-manifest",
+        "data-initializer-bootstrap",
+        "data-injector-instances",
+        "data-is-async-scripts",
+        "data-flagger_cdn_experiments",
+        "webpack",
+    ];
+    CONFIG_KEYS.iter().any(|k| key.eq_ignore_ascii_case(k))
+        || (key.len() >= 12 && key.as_bytes()[..12].eq_ignore_ascii_case(b"data-flagger"))
 }
 
 /// Recursively walk a JSON value and extract text content.
@@ -655,19 +663,18 @@ fn extract_text_field(
 }
 
 /// JSON keys that hold image/media/asset data — skip recursing into these
-/// to avoid extracting CMS alt text as content.
+/// to avoid extracting CMS alt text as content. Zero-allocation ASCII check.
 pub(crate) fn is_media_key(key: &str) -> bool {
-    let k = key.to_lowercase();
-    k == "alt"
-        || k.contains("image")
-        || k.contains("poster")
-        || k.contains("video")
-        || k.contains("thumbnail")
-        || k.contains("icon")
-        || k.contains("logo")
-        || k == "src"
-        || k == "url"
-        || k == "href"
+    key.eq_ignore_ascii_case("alt")
+        || key.eq_ignore_ascii_case("src")
+        || key.eq_ignore_ascii_case("url")
+        || key.eq_ignore_ascii_case("href")
+        || find_ascii_ci(key, "image").is_some()
+        || find_ascii_ci(key, "poster").is_some()
+        || find_ascii_ci(key, "video").is_some()
+        || find_ascii_ci(key, "thumbnail").is_some()
+        || find_ascii_ci(key, "icon").is_some()
+        || find_ascii_ci(key, "logo").is_some()
 }
 
 /// CMS internal titles like "/home Customer Stories: Logo" or

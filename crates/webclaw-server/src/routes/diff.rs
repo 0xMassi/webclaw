@@ -33,7 +33,7 @@ pub enum PreviousSnapshot {
 }
 
 impl PreviousSnapshot {
-    fn into_extraction(self) -> ExtractionResult {
+    pub(crate) fn into_extraction(self) -> ExtractionResult {
         match self {
             Self::Full(r) => r,
             Self::Minimal { markdown, metadata } => ExtractionResult {

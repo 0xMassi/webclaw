@@ -28,7 +28,8 @@ use axum::{
     Router,
     body::{Body, HttpBody},
     extract::{Request, State},
-    middleware::{Next, from_fn_with_state},
+    http::{HeaderName, HeaderValue, header},
+    middleware::{Next, from_fn, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -114,11 +115,26 @@ async fn main() -> anyhow::Result<()> {
         .route("/crawl", post(routes::crawl::crawl))
         .route("/map", post(routes::map::map))
         .route("/search", post(routes::search::search))
-        .route("/batch", post(routes::batch::batch))
-        .route("/extract", post(routes::extract::extract))
-        .route("/summarize", post(routes::summarize::summarize_route))
-        .route("/diff", post(routes::diff::diff_route))
-        .route("/brand", post(routes::brand::brand))
+        .route(
+            "/batch",
+            post(routes::batch::batch).layer(from_fn(deprecated_scrape_alias)),
+        )
+        .route(
+            "/extract",
+            post(routes::extract::extract).layer(from_fn(deprecated_scrape_alias)),
+        )
+        .route(
+            "/summarize",
+            post(routes::summarize::summarize_route).layer(from_fn(deprecated_scrape_alias)),
+        )
+        .route(
+            "/diff",
+            post(routes::diff::diff_route).layer(from_fn(deprecated_scrape_alias)),
+        )
+        .route(
+            "/brand",
+            post(routes::brand::brand).layer(from_fn(deprecated_scrape_alias)),
+        )
         .layer(from_fn_with_state(
             Arc::new(tokio::sync::Semaphore::new(args.max_concurrency.max(1))),
             limit_work,
@@ -163,6 +179,21 @@ async fn main() -> anyhow::Result<()> {
 
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// RFC 8594 soft-deprecation headers for legacy endpoints superseded by `POST /v1/scrape`.
+async fn deprecated_scrape_alias(req: Request, next: Next) -> Response {
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        HeaderName::from_static("deprecation"),
+        HeaderValue::from_static("true"),
+    );
+    headers.insert(
+        header::LINK,
+        HeaderValue::from_static("</v1/scrape>; rel=\"successor-version\""),
+    );
+    response
 }
 
 fn configure_inline_js(allow: bool) -> anyhow::Result<()> {

@@ -57,6 +57,6 @@ curl -X POST https://api.webclaw.io/v1/search \
   -H "Content-Type: application/json" \
   -d '{
     "query": "site:docs.rs tokio tutorial",
-    "limit": 5
+    "num_results": 5
   }'
 ```

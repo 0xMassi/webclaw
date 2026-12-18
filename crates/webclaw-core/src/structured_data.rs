@@ -6,6 +6,12 @@ use serde_json::{Map, Value};
 
 static PRODUCT_META: LazyLock<Selector> = static_selector!("meta[property^='product:']");
 static MAGENTO_INIT: LazyLock<Selector> = static_selector!("script[type='text/x-magento-init']");
+static DATA_PAGE_SELECTOR: LazyLock<Selector> = static_selector!("[data-page]");
+
+const MAX_INLINE_STATE_BYTES: usize = 1_500_000;
+const MAX_RSC_WIRE_BYTES: usize = 2_000_000;
+const MAX_DEVALUE_DEPTH: usize = 16;
+const MAX_DEVALUE_NODES: usize = 4_096;
 
 pub fn extract_product_meta(doc: &Html) -> Option<Value> {
     let mut meta = Map::new();
@@ -190,6 +196,373 @@ pub fn extract_sveltekit(html: &str) -> Vec<Value> {
     results
 }
 
+/// Extract Nuxt 3 `__NUXT_DATA__` (resolving `devalue` flat-array index references)
+/// or Nuxt 2 `window.__NUXT__ = {...}` JSON payloads.
+pub fn extract_nuxt_data(html: &str) -> Vec<Value> {
+    if let Some(json_str) = extract_script_by_id(html, "__NUXT_DATA__")
+        && json_str.len() <= MAX_INLINE_STATE_BYTES
+        && let Ok(Value::Array(table)) = serde_json::from_str::<Value>(json_str)
+        && let Some(resolved) = resolve_devalue(&table)
+    {
+        return unwrap_nuxt_root(resolved);
+    }
+
+    if let Some(val) = extract_window_object(html, "window.__NUXT__") {
+        return unwrap_nuxt_root(val);
+    }
+
+    Vec::new()
+}
+
+/// Resolve a Nuxt 3 `devalue` flat-array payload into a standard JSON value.
+///
+/// In `devalue`, element `0` is the root value and non-negative integer values
+/// inside objects and arrays are indices into `table`, while negative integers
+/// encode special JS primitives (`undefined`, `NaN`, `Infinity`, `-0`, holes).
+pub(crate) fn resolve_devalue(table: &[Value]) -> Option<Value> {
+    if table.is_empty() {
+        return None;
+    }
+    let mut budget = MAX_DEVALUE_NODES;
+    let mut visiting = Vec::with_capacity(MAX_DEVALUE_DEPTH);
+    Some(resolve_devalue_idx(table, 0, 0, &mut budget, &mut visiting))
+}
+
+fn resolve_devalue_idx(
+    table: &[Value],
+    idx: usize,
+    depth: usize,
+    budget: &mut usize,
+    visiting: &mut Vec<usize>,
+) -> Value {
+    if depth >= MAX_DEVALUE_DEPTH || *budget == 0 || visiting.contains(&idx) {
+        return Value::Null;
+    }
+    let Some(raw) = table.get(idx) else {
+        return Value::Null;
+    };
+    *budget = budget.saturating_sub(1);
+    visiting.push(idx);
+    let out = resolve_devalue_node(table, raw, depth + 1, budget, visiting);
+    visiting.pop();
+    out
+}
+
+fn resolve_devalue_ref(
+    table: &[Value],
+    entry: &Value,
+    depth: usize,
+    budget: &mut usize,
+    visiting: &mut Vec<usize>,
+) -> Value {
+    match entry.as_i64() {
+        Some(n) if n >= 0 => resolve_devalue_idx(table, n as usize, depth, budget, visiting),
+        Some(_) => Value::Null,
+        None => entry.clone(),
+    }
+}
+
+fn resolve_devalue_node(
+    table: &[Value],
+    raw: &Value,
+    depth: usize,
+    budget: &mut usize,
+    visiting: &mut Vec<usize>,
+) -> Value {
+    match raw {
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                if *budget == 0 {
+                    break;
+                }
+                let resolved = resolve_devalue_ref(table, v, depth, budget, visiting);
+                if !resolved.is_null() {
+                    out.insert(k.clone(), resolved);
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => {
+            if let Some(tag) = arr.first().and_then(Value::as_str) {
+                match tag {
+                    "ShallowReactive" | "Reactive" | "Ref" | "ShallowRef" => {
+                        return arr
+                            .get(1)
+                            .map(|v| resolve_devalue_ref(table, v, depth, budget, visiting))
+                            .unwrap_or(Value::Null);
+                    }
+                    "EmptyRef" | "EmptyShallowRef" | "Undefined" | "Null" => {
+                        return Value::Null;
+                    }
+                    "Date" | "URL" | "BigInt" => {
+                        return arr.get(1).cloned().unwrap_or(Value::Null);
+                    }
+                    "Set" => {
+                        let mut items = Vec::with_capacity(arr.len().saturating_sub(1));
+                        for v in arr.iter().skip(1) {
+                            if *budget == 0 {
+                                break;
+                            }
+                            items.push(resolve_devalue_ref(table, v, depth, budget, visiting));
+                        }
+                        return Value::Array(items);
+                    }
+                    "Map" => {
+                        let mut out = Map::new();
+                        let mut iter = arr.iter().skip(1);
+                        while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
+                            if *budget == 0 {
+                                break;
+                            }
+                            let rk = resolve_devalue_ref(table, k, depth, budget, visiting);
+                            let rv = resolve_devalue_ref(table, v, depth, budget, visiting);
+                            if let Some(ks) = rk.as_str() {
+                                out.insert(ks.to_string(), rv);
+                            }
+                        }
+                        return Value::Object(out);
+                    }
+                    _ => {}
+                }
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                if *budget == 0 {
+                    break;
+                }
+                out.push(resolve_devalue_ref(table, item, depth, budget, visiting));
+            }
+            Value::Array(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn unwrap_nuxt_root(resolved: Value) -> Vec<Value> {
+    if let Some(data) = resolved.get("data")
+        && is_non_empty_container(data)
+    {
+        return vec![data.clone()];
+    }
+    if let Some(state) = resolved.get("state")
+        && is_non_empty_container(state)
+    {
+        return vec![state.clone()];
+    }
+    if is_non_empty_container(&resolved) {
+        vec![resolved]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Extract Remix / React Router v7 loader data from `window.__remixContext`
+/// or `window.__reactRouterContext`.
+pub fn extract_remix_context(html: &str) -> Vec<Value> {
+    for marker in ["window.__remixContext", "window.__reactRouterContext"] {
+        if let Some(val) = extract_window_object(html, marker) {
+            if let Some(loader_data) = val.get("state").and_then(|s| s.get("loaderData"))
+                && is_non_empty_container(loader_data)
+            {
+                return vec![loader_data.clone()];
+            }
+            if is_non_empty_container(&val) {
+                return vec![val];
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Extract common client-hydration state blobs embedded as inline JS assignments
+/// (`window.__APOLLO_STATE__`, `window.__INITIAL_STATE__`, `window.__PRELOADED_STATE__`).
+pub fn extract_inline_state(html: &str) -> Vec<Value> {
+    const MARKERS: [&str; 3] = [
+        "window.__APOLLO_STATE__",
+        "window.__INITIAL_STATE__",
+        "window.__PRELOADED_STATE__",
+    ];
+    let mut out = Vec::new();
+    for marker in MARKERS {
+        if let Some(val) = extract_window_object(html, marker)
+            && is_non_empty_container(&val)
+        {
+            out.push(val);
+        }
+    }
+    out
+}
+
+/// Extract Inertia.js `[data-page]` props as structured data.
+pub fn extract_data_page(doc: &Html) -> Vec<Value> {
+    let mut out = Vec::new();
+    for el in doc.select(&DATA_PAGE_SELECTOR) {
+        if let Some(props) = el
+            .value()
+            .attr("data-page")
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|mut page| page.get_mut("props").map(Value::take))
+            && is_non_empty_container(&props)
+        {
+            out.push(props);
+        }
+    }
+    out
+}
+
+/// Pure-Rust static extractor for Next.js App Router RSC flight payloads
+/// (`self.__next_f.push([1, "..."])`). Works without QuickJS and in WASM.
+pub(crate) fn extract_next_rsc_payloads(html: &str) -> Vec<Value> {
+    const NEEDLE: &str = "__next_f.push(";
+    let mut wire = String::new();
+    let mut search_from = 0;
+
+    while let Some(rel) = html[search_from..].find(NEEDLE) {
+        let start = search_from + rel + NEEDLE.len();
+        search_from = start;
+        let rest = html[start..].trim_start();
+        let Some(after_bracket) = rest.strip_prefix('[') else {
+            continue;
+        };
+        let after_bracket = after_bracket.trim_start();
+        let Some(after_type) = after_bracket.strip_prefix('1') else {
+            continue;
+        };
+        let after_type = after_type.trim_start();
+        let Some(after_comma) = after_type.strip_prefix(',') else {
+            continue;
+        };
+        let after_comma = after_comma.trim_start();
+        if !after_comma.starts_with('"') {
+            continue;
+        }
+        let Some(str_end) = find_json_string_end(after_comma) else {
+            continue;
+        };
+        let literal = &after_comma[..=str_end];
+        if let Ok(decoded) = serde_json::from_str::<String>(literal) {
+            if wire.len() + decoded.len() > MAX_RSC_WIRE_BYTES {
+                break;
+            }
+            wire.push_str(&decoded);
+        }
+    }
+
+    if wire.is_empty() {
+        return Vec::new();
+    }
+
+    parse_rsc_flight_lines(&wire)
+}
+
+/// Parse newline-delimited Next.js RSC flight records into JSON values.
+///
+/// Supports both modern Next.js 14/15/16 format (`<hex_id>:<json_array_or_obj>`)
+/// and legacy `id:TYPE|payload` lines.
+pub(crate) fn parse_rsc_flight_lines(wire: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for line in wire.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(colon) = line.find(':') else {
+            continue;
+        };
+        let id_part = &line[..colon];
+        if id_part.is_empty()
+            || id_part.len() > 16
+            || !id_part.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        let after_colon = &line[colon + 1..];
+        let payload = if let Some(first) = after_colon.as_bytes().first() {
+            match first {
+                b'[' | b'{' => after_colon,
+                _ => match after_colon.find('|') {
+                    Some(pipe) => &after_colon[pipe + 1..],
+                    None => continue,
+                },
+            }
+        } else {
+            continue;
+        };
+        let trimmed = payload.trim_start();
+        if !(trimmed.starts_with('[') || trimmed.starts_with('{')) {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            out.push(val);
+        }
+    }
+    out
+}
+
+fn find_json_string_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn is_non_empty_container(val: &Value) -> bool {
+    match val {
+        Value::Object(m) => !m.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        _ => false,
+    }
+}
+
+fn extract_script_by_id<'a>(html: &'a str, script_id: &str) -> Option<&'a str> {
+    let id_pos = html.find(script_id)?;
+    let tag_start = rfind_ascii_case_insensitive(&html[..id_pos], "<script")?;
+    let tag_region = &html[tag_start..];
+    let tag_end = tag_region.find('>')?;
+    let content_start = tag_start + tag_end + 1;
+    let remaining = &html[content_start..];
+    let close = find_ascii_case_insensitive(remaining, "</script>")?;
+    let body = remaining[..close].trim();
+    if body.len() < 2 { None } else { Some(body) }
+}
+
+fn extract_window_object(html: &str, marker: &str) -> Option<Value> {
+    let mut search_from = 0;
+    while let Some(rel) = html[search_from..].find(marker) {
+        let after_marker = search_from + rel + marker.len();
+        search_from = after_marker;
+        let rest = html[after_marker..].trim_start();
+        let Some(after_eq) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let after_eq = after_eq.trim_start();
+        if !after_eq.starts_with('{') {
+            continue;
+        }
+        let Some(balanced) = extract_balanced_capped(after_eq, b'{', b'}', MAX_INLINE_STATE_BYTES)
+        else {
+            continue;
+        };
+        if balanced.len() < 20 {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(&balanced) {
+            return Some(val);
+        }
+    }
+    None
+}
+
 /// Convert a JS object literal to valid JSON by quoting unquoted keys.
 ///
 /// Handles: `{foo:"bar", baz:123}` → `{"foo":"bar", "baz":123}`
@@ -308,6 +681,12 @@ fn sanitize_json_newlines(input: &str) -> String {
 
 /// Extract content between balanced brackets, handling string escaping.
 fn extract_balanced(text: &str, open: u8, close: u8) -> Option<String> {
+    extract_balanced_capped(text, open, close, usize::MAX)
+}
+
+/// Extract content between balanced brackets up to `max_bytes`, handling
+/// double-quoted string escaping.
+fn extract_balanced_capped(text: &str, open: u8, close: u8, max_bytes: usize) -> Option<String> {
     if text.as_bytes().first()? != &open {
         return None;
     }
@@ -316,6 +695,9 @@ fn extract_balanced(text: &str, open: u8, close: u8) -> Option<String> {
     let mut escape_next = false;
 
     for (i, &b) in text.as_bytes().iter().enumerate() {
+        if i >= max_bytes {
+            return None;
+        }
         if escape_next {
             escape_next = false;
             continue;
@@ -545,5 +927,54 @@ newline"}"#;
         let html = r#"<html><head><meta property="og:title" content="Hi"/></head><body><p>Hello world</p></body></html>"#;
         let result = crate::extract(html, None).unwrap();
         assert!(result.structured_data.is_empty());
+    }
+
+    #[test]
+    fn extracts_nuxt3_devalue_data_and_prevents_cycles() {
+        let html = r#"<html><body>
+        <script type="application/json" id="__NUXT_DATA__">[{"data":1,"path":5},["ShallowReactive",2],{"article":3},{"title":4,"publishedAt":6,"tags":7},"Nuxt 3 SSR Guide","/guide",["Date","2026-12-01"],[8,9],"rust","wasm"]</script>
+        </body></html>"#;
+        let out = extract_nuxt_data(html);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["article"]["title"], "Nuxt 3 SSR Guide");
+        assert_eq!(out[0]["article"]["publishedAt"], "2026-12-01");
+        assert_eq!(
+            out[0]["article"]["tags"],
+            serde_json::json!(["rust", "wasm"])
+        );
+
+        // Self-referential cycle must terminate safely without stack overflow.
+        let cyclic = r#"<script id="__NUXT_DATA__" type="application/json">[{"data":1},{"self":1,"title":2},"Safe"]</script>"#;
+        let cyclic_out = extract_nuxt_data(cyclic);
+        assert_eq!(cyclic_out.len(), 1);
+        assert_eq!(cyclic_out[0]["title"], "Safe");
+    }
+
+    #[test]
+    fn extracts_remix_context_and_apollo_state() {
+        let html = r#"<html><body>
+        <script>window.__remixContext = {"state":{"loaderData":{"routes/product":{"name":"Widget Pro","price":49}}}};</script>
+        <script>window.__APOLLO_STATE__ = {"Product:1":{"__typename":"Product","name":"Apollo Widget","description":"Fast GraphQL hydration payload."}};</script>
+        </body></html>"#;
+        let remix = extract_remix_context(html);
+        assert_eq!(remix.len(), 1);
+        assert_eq!(remix[0]["routes/product"]["name"], "Widget Pro");
+
+        let state = extract_inline_state(html);
+        assert_eq!(state.len(), 1);
+        assert_eq!(state[0]["Product:1"]["name"], "Apollo Widget");
+    }
+
+    #[test]
+    fn extracts_modern_nextjs_rsc_flight_payloads_without_quickjs() {
+        let html = r#"<html><body>
+        <script>self.__next_f.push([1,"1a:[\"$\",\"article\",null,{\"children\":\"Server component content recovered statically.\"}]\n"])</script>
+        <script>self.__next_f.push([1,"2b:T123|{\"children\":\"Legacy pipe-delimited payload still parses.\"}\n"])</script>
+        </body></html>"#;
+        let payloads = extract_next_rsc_payloads(html);
+        assert_eq!(payloads.len(), 2);
+        let serialized = serde_json::to_string(&payloads).unwrap();
+        assert!(serialized.contains("Server component content recovered statically."));
+        assert!(serialized.contains("Legacy pipe-delimited payload still parses."));
     }
 }

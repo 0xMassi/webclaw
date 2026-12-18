@@ -43,6 +43,7 @@ pub use brand::BrandIdentity;
 pub use cancel::CancelToken;
 pub use chunk::{Chunk, chunk};
 pub use citations::{to_citations, to_citations_after};
+pub use data_island::has_embedded_data_island;
 pub use diff::{ChangeStatus, ContentDiff, MetadataChange};
 pub use domain::DomainType;
 pub use error::ExtractError;
@@ -246,22 +247,45 @@ fn extract_uncancelled(
 
     if !scoped
         && !has_selectors
-        && let Some(island_md) = data_island::try_extract(&doc, meta.word_count, &content.markdown)
+        && let Some(island_md) =
+            data_island::try_extract(&doc, html, meta.word_count, &content.markdown)
     {
-        content.markdown.push_str("\n\n");
+        if !content.markdown.is_empty() {
+            content.markdown.push_str("\n\n");
+        }
         content.markdown.push_str(&island_md);
         meta.word_count = extractor::word_count(&content.markdown);
     }
 
     #[cfg(all(feature = "quickjs", not(target_arch = "wasm32")))]
-    if !scoped && !has_selectors && inline_js_enabled() && js_eval::has_js_candidate_data(html) {
+    if !scoped
+        && !has_selectors
+        && meta.word_count < data_island::SPARSE_THRESHOLD
+        && inline_js_enabled()
+        && js_eval::has_js_candidate_data(html)
+    {
         let blobs = js_eval::extract_js_data_from_doc(&doc);
         if !blobs.is_empty() {
             let js_text = js_eval::extract_readable_text(&blobs);
             if !js_text.is_empty() {
-                content.markdown.push_str("\n\n");
-                content.markdown.push_str(&js_text);
-                meta.word_count = extractor::word_count(&content.markdown);
+                let existing_lower = content.markdown.to_lowercase();
+                let fresh: Vec<&str> = js_text
+                    .split("\n\n")
+                    .filter(|p| {
+                        let t = p.trim();
+                        !t.is_empty()
+                            && t != "## Additional Content"
+                            && !existing_lower.contains(&t.to_lowercase())
+                    })
+                    .collect();
+                if !fresh.is_empty() {
+                    if !content.markdown.is_empty() {
+                        content.markdown.push_str("\n\n");
+                    }
+                    content.markdown.push_str("## Additional Content\n\n");
+                    content.markdown.push_str(&fresh.join("\n\n"));
+                    meta.word_count = extractor::word_count(&content.markdown);
+                }
             }
         }
     }
@@ -312,7 +336,11 @@ fn extract_uncancelled(
 
     let mut structured_data = structured_data::extract_json_ld(html);
     structured_data.extend(structured_data::extract_next_data(html));
+    structured_data.extend(structured_data::extract_nuxt_data(html));
+    structured_data.extend(structured_data::extract_remix_context(html));
+    structured_data.extend(structured_data::extract_inline_state(html));
     structured_data.extend(structured_data::extract_sveltekit(html));
+    structured_data.extend(structured_data::extract_data_page(&doc));
     structured_data.extend(structured_data::extract_product_meta(&doc));
     structured_data.extend(structured_data::extract_magento_gallery(&doc));
 

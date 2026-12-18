@@ -457,26 +457,15 @@ fn extract_next_f_text(raw_json: &str) -> Vec<String> {
     }
 
     let mut texts = Vec::new();
-
-    // Each line is `id:TYPE|payload` — parse the JSON payloads
-    for line in wire.lines() {
-        // Find the payload after the first `|` or `:` marker
-        let payload = if let Some(pos) = line.find('|') {
-            &line[pos + 1..]
-        } else {
-            continue;
-        };
-
-        // Try to parse as JSON array (RSC element representation)
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) {
-            walk_rsc_tree(&value, &mut texts, 0);
-        }
+    for value in crate::structured_data::parse_rsc_flight_lines(&wire) {
+        walk_rsc_tree(&value, &mut texts, 0);
     }
 
     texts
 }
 
-/// Walk an RSC tree element extracting children text content.
+/// Walk an RSC tree element extracting children text content while skipping
+/// non-content elements (`script`, `style`, `link`, `meta`, `svg`) and CSS props.
 fn walk_rsc_tree(value: &serde_json::Value, out: &mut Vec<String>, depth: usize) {
     if depth > 20 {
         return;
@@ -484,23 +473,57 @@ fn walk_rsc_tree(value: &serde_json::Value, out: &mut Vec<String>, depth: usize)
 
     match value {
         serde_json::Value::String(s) => {
-            if let Some(clean) = filter_readable(s) {
+            if crate::data_island::is_rsc_readable_text(s)
+                && let Some(clean) = filter_readable(s)
+            {
                 out.push(clean);
             }
         }
         serde_json::Value::Array(arr) => {
+            if arr.len() >= 4 && arr[0].as_str() == Some("$") {
+                if let Some(tag) = arr[1].as_str()
+                    && matches!(
+                        tag,
+                        "script"
+                            | "style"
+                            | "link"
+                            | "meta"
+                            | "noscript"
+                            | "svg"
+                            | "path"
+                            | "template"
+                            | "iframe"
+                            | "head"
+                    )
+                {
+                    return;
+                }
+                walk_rsc_tree(&arr[3], out, depth + 1);
+                return;
+            }
             for item in arr {
                 walk_rsc_tree(item, out, depth + 1);
             }
         }
         serde_json::Value::Object(map) => {
-            // RSC elements have "children" that contain text
             if let Some(children) = map.get("children") {
                 walk_rsc_tree(children, out, depth + 1);
             }
-            // Also check other fields
             for (key, v) in map {
-                if key == "children" {
+                if key == "children"
+                    || crate::data_island::is_media_key(key)
+                    || crate::data_island::is_configuration_key(key)
+                    || matches!(
+                        key.as_str(),
+                        "className"
+                            | "style"
+                            | "dangerouslySetInnerHTML"
+                            | "rel"
+                            | "as"
+                            | "crossOrigin"
+                            | "nonce"
+                    )
+                {
                     continue;
                 }
                 walk_rsc_tree(v, out, depth + 1);

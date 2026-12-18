@@ -75,7 +75,17 @@ fn parse_json_response(response: &str) -> Result<serde_json::Value, LlmError> {
     let trimmed = cleaned.trim();
 
     // Strip markdown code fences (```json\n...\n```, ```json {...}```, ```{...}```) if present.
+    // Try parsing the raw fenced body first so untagged JSON scalars like ```true\n```
+    // aren't misread as a language tag.
     let json_str = if let Some(after_ticks) = trimmed.strip_prefix("```") {
+        let raw_body = after_ticks
+            .trim()
+            .strip_suffix("```")
+            .unwrap_or(after_ticks)
+            .trim();
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw_body) {
+            return Ok(parsed);
+        }
         let body = if let Some(tag_end) = after_ticks.find(|c: char| !c.is_ascii_alphanumeric()) {
             let tag = &after_ticks[..tag_end];
             if !tag.is_empty() && after_ticks.as_bytes()[tag_end].is_ascii_whitespace() {
@@ -126,6 +136,23 @@ mod tests {
         let inline = "```json {\"a\":1}```";
         let r2 = parse_json_response(inline).unwrap();
         assert_eq!(r2["a"], 1);
+
+        assert_eq!(
+            parse_json_response("```true\n```").unwrap(),
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            parse_json_response("```false\n```").unwrap(),
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            parse_json_response("```null\n```").unwrap(),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            parse_json_response("```42\n```").unwrap(),
+            serde_json::json!(42)
+        );
     }
 
     #[test]

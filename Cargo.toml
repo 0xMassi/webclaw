@@ -28,3 +28,9 @@ await_holding_lock = "deny"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
+
+[profile.release]
+# Thin LTO + symbol stripping improves hot extraction CPU throughput (~10-20%)
+# and shrinks release/Docker binaries (~35-50%) with minimal compile-time cost.
+lto = "thin"
+strip = "symbols"

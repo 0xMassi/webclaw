@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 
 use crate::data_island::{is_configuration_key, is_content_text, is_media_key};
 use crate::structured_data;
+use crate::text::find_ascii_ci;
 
 const MAX_TABLE_DEPTH: usize = 12;
 const MAX_TABLES_SPARSE: usize = 6;
@@ -362,43 +363,49 @@ fn select_attribute_columns(sample: &[&Map<String, Value>], primary_key: &str) -
     selected
 }
 
+fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
 fn is_skipped_column_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
     if is_media_key(key) || is_configuration_key(key) {
         return true;
     }
-    matches!(
-        lower.as_str(),
-        "id" | "_id"
-            | "uid"
-            | "uuid"
-            | "slug"
-            | "key"
-            | "type"
-            | "__typename"
-            | "to"
-            | "path"
-            | "link"
-            | "propertyid"
-            | "platformid"
-            | "platformcryptoid"
-            | "tokenaddress"
-            | "striketvl"
-            | "isfeatured"
-            | "enabled"
-            | "active"
-            | "hidden"
-            | "relatedtagslug"
-    ) || lower.ends_with("id")
-        || lower.ends_with("url")
-        || lower.ends_with("slug")
-        || lower.ends_with("params")
-        || lower.ends_with("overrides")
-        || lower.ends_with("pictures")
-        || lower.ends_with("change")
-        || lower.ends_with("a11ylabel")
-        || lower.ends_with("accessibilitylabel")
-        || lower.ends_with("arialabel")
+    const EXACT: [&str; 20] = [
+        "id",
+        "_id",
+        "uid",
+        "uuid",
+        "slug",
+        "key",
+        "type",
+        "__typename",
+        "to",
+        "path",
+        "link",
+        "propertyid",
+        "platformid",
+        "platformcryptoid",
+        "tokenaddress",
+        "striketvl",
+        "isfeatured",
+        "enabled",
+        "active",
+        "hidden",
+    ];
+    EXACT.iter().any(|k| key.eq_ignore_ascii_case(k))
+        || key.eq_ignore_ascii_case("relatedtagslug")
+        || ends_with_ascii_ci(key, "id")
+        || ends_with_ascii_ci(key, "url")
+        || ends_with_ascii_ci(key, "slug")
+        || ends_with_ascii_ci(key, "params")
+        || ends_with_ascii_ci(key, "overrides")
+        || ends_with_ascii_ci(key, "pictures")
+        || ends_with_ascii_ci(key, "change")
+        || ends_with_ascii_ci(key, "a11ylabel")
+        || ends_with_ascii_ci(key, "accessibilitylabel")
+        || ends_with_ascii_ci(key, "arialabel")
 }
 
 fn extract_scalar_cell_only(map: &Map<String, Value>, key: &str) -> Option<String> {
@@ -414,10 +421,9 @@ fn extract_cell_value(map: &Map<String, Value>, key: &str) -> Option<String> {
 }
 
 fn format_value_for_key(key: &str, val: &Value) -> Option<String> {
-    let lower = key.to_ascii_lowercase();
     match val {
         Value::String(s) => clean_cell_string(s),
-        Value::Number(n) => format_number_for_key(&lower, n),
+        Value::Number(n) => format_number_for_key(key, n),
         Value::Array(arr) => {
             let items: Vec<String> = arr
                 .iter()
@@ -480,24 +486,27 @@ fn format_value_for_key(key: &str, val: &Value) -> Option<String> {
     }
 }
 
-fn format_number_for_key(key_lower: &str, n: &serde_json::Number) -> Option<String> {
-    if key_lower == "rank" {
+fn format_number_for_key(key: &str, n: &serde_json::Number) -> Option<String> {
+    if key.eq_ignore_ascii_case("rank") {
         return n.as_i64().map(|v| v.to_string());
     }
     let f = n.as_f64()?;
     if !f.is_finite() {
         return None;
     }
-    if key_lower.contains("change") || key_lower.contains("pct") || key_lower.contains("percent") {
+    if find_ascii_ci(key, "change").is_some()
+        || find_ascii_ci(key, "pct").is_some()
+        || find_ascii_ci(key, "percent").is_some()
+    {
         return Some(format!("{f:+.2}%"));
     }
-    let is_currency = key_lower.contains("tvl")
-        || key_lower.contains("mcap")
-        || key_lower.contains("volume")
-        || key_lower.contains("revenue")
-        || key_lower.contains("fees")
-        || key_lower.contains("price")
-        || key_lower.contains("salary");
+    let is_currency = find_ascii_ci(key, "tvl").is_some()
+        || find_ascii_ci(key, "mcap").is_some()
+        || find_ascii_ci(key, "volume").is_some()
+        || find_ascii_ci(key, "revenue").is_some()
+        || find_ascii_ci(key, "fees").is_some()
+        || find_ascii_ci(key, "price").is_some()
+        || find_ascii_ci(key, "salary").is_some();
     let abs = f.abs();
     if is_currency {
         if abs >= 1_000_000_000.0 {
@@ -596,16 +605,18 @@ fn escape_table_cell(s: &str) -> String {
     s.replace('|', "\\|").replace(['\n', '\r'], " ")
 }
 
-/// Recover readable Markdown from Schema.org JSON-LD blocks when DOM extraction
-/// is sparse. Deduplicates against `existing_lower`.
-pub(crate) fn extract_json_ld_markdown(html: &str, existing_lower: &str) -> Option<String> {
-    let items = structured_data::extract_json_ld(html);
+/// Recover readable Markdown from already-parsed Schema.org JSON-LD blocks when
+/// DOM extraction is sparse. Deduplicates against `existing_lower`.
+pub(crate) fn extract_json_ld_markdown_from_items(
+    items: &[Value],
+    existing_lower: &str,
+) -> Option<String> {
     if items.is_empty() {
         return None;
     }
 
     let mut nodes: Vec<&Map<String, Value>> = Vec::new();
-    for item in &items {
+    for item in items {
         collect_schema_nodes(item, &mut nodes);
     }
 

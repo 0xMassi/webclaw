@@ -245,10 +245,27 @@ fn extract_uncancelled(
         }
     }
 
+    // Parse embedded structured data once and share it with `data_island` so
+    // large __NEXT_DATA__ / __NUXT_DATA__ / JSON-LD blobs are never parsed twice.
+    let mut structured_data = structured_data::extract_json_ld(html);
+    structured_data.extend(structured_data::extract_next_data(html));
+    structured_data.extend(structured_data::extract_nuxt_data(html));
+    structured_data.extend(structured_data::extract_remix_context(html));
+    structured_data.extend(structured_data::extract_inline_state(html));
+    structured_data.extend(structured_data::extract_sveltekit(html));
+    structured_data.extend(structured_data::extract_data_page(&doc));
+    structured_data.extend(structured_data::extract_product_meta(&doc));
+    structured_data.extend(structured_data::extract_magento_gallery(&doc));
+
     if !scoped
         && !has_selectors
-        && let Some(island_md) =
-            data_island::try_extract(&doc, html, meta.word_count, &content.markdown)
+        && let Some(island_md) = data_island::try_extract_with_structured(
+            &doc,
+            html,
+            meta.word_count,
+            &content.markdown,
+            &structured_data,
+        )
     {
         if !content.markdown.is_empty() {
             content.markdown.push_str("\n\n");
@@ -333,16 +350,6 @@ fn extract_uncancelled(
 
     let domain_type = domain::detect(url, html);
     let domain_data = Some(DomainData { domain_type });
-
-    let mut structured_data = structured_data::extract_json_ld(html);
-    structured_data.extend(structured_data::extract_next_data(html));
-    structured_data.extend(structured_data::extract_nuxt_data(html));
-    structured_data.extend(structured_data::extract_remix_context(html));
-    structured_data.extend(structured_data::extract_inline_state(html));
-    structured_data.extend(structured_data::extract_sveltekit(html));
-    structured_data.extend(structured_data::extract_data_page(&doc));
-    structured_data.extend(structured_data::extract_product_meta(&doc));
-    structured_data.extend(structured_data::extract_magento_gallery(&doc));
 
     Ok(ExtractionResult {
         metadata: meta,

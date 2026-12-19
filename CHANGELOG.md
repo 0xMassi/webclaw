@@ -8,6 +8,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 ### Fixed
 - **Brand extraction no longer returns escaped or partial font names.** Font names written with CSS escapes come back as plain text (`Source Sans 3`, `Söhne`), names inside entity-escaped styles are read correctly, and leftover fragments such as stray quotes, entities or font-service URL parameters are no longer listed as fonts.
 - **Reddit pages load again in the MCP `scrape`, `extract` and `summarize` tools, `--raw-html` and `search --scrape`.** They now read Reddit the same way as a normal CLI scrape. With a proxy pool, one attempt at a Reddit page uses one proxy from start to finish. When Reddit answers with its verification page, the result is an HTTP 403 error instead of a successful scrape of that page, and the page is not stored in the response cache.
+- **Company pages under `/cmp/` are no longer reported as cookie-consent walls.** Any URL with `/cmp/` in its path, such as an Indeed company profile, was treated as a consent wall whatever the page held. `/cmp/` is no longer a signal, and a `/consent/` path now counts only when the page has under 200 words. Known consent hosts are unchanged.
 
 ## [0.7.11] - 2026-12-16
 

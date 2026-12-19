@@ -346,6 +346,17 @@ fn extract_uncancelled(
         }
     }
 
+    if !scoped
+        && !has_selectors
+        && !content.markdown.is_empty()
+        && let Some(ref title) = meta.title
+        && should_prepend_title_heading(title, &content.markdown)
+    {
+        let clean_title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        content.markdown = format!("# {clean_title}\n\n{}", content.markdown);
+        meta.word_count = extractor::word_count(&content.markdown);
+    }
+
     content.plain_text = markdown::strip_markdown(&content.markdown);
 
     let domain_type = domain::detect(url, html);
@@ -524,6 +535,42 @@ fn push_words(out: &mut String, text: &str) {
     if text.ends_with(char::is_whitespace) && !out.is_empty() && !out.ends_with(' ') {
         out.push(' ');
     }
+}
+
+/// Decide whether `<title>` should be prepended as `# Title` when the extracted
+/// body has no top-level H1 heading (e.g. table-based sites like Hacker News or
+/// pages whose only title lives in `<title>` / a stripped top bar).
+fn should_prepend_title_heading(title: &str, markdown: &str) -> bool {
+    let clean: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.len() < 2 || clean.len() > 160 {
+        return false;
+    }
+    let lower = clean.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "untitled"
+            | "loading"
+            | "loading..."
+            | "just a moment..."
+            | "attention required!"
+            | "access denied"
+            | "404"
+            | "404 not found"
+            | "not found"
+            | "error"
+            | "home"
+            | "index"
+    ) {
+        return false;
+    }
+    if markdown.lines().any(|line| line.starts_with("# ")) {
+        return false;
+    }
+    let lead_end = markdown
+        .char_indices()
+        .nth(300)
+        .map_or(markdown.len(), |(idx, _)| idx);
+    !markdown[..lead_end].to_lowercase().contains(&lower)
 }
 
 #[cfg(test)]

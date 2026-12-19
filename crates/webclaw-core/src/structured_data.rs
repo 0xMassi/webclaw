@@ -376,12 +376,19 @@ pub fn extract_remix_context(html: &str) -> Vec<Value> {
 }
 
 /// Extract common client-hydration state blobs embedded as inline JS assignments
-/// (`window.__APOLLO_STATE__`, `window.__INITIAL_STATE__`, `window.__PRELOADED_STATE__`).
+/// (`window.__APOLLO_STATE__`, `window.__INITIAL_STATE__`,
+/// `window.__PRELOADED_STATE__`, `window.__REACT_QUERY_STATE__`,
+/// `window.__TANSTACK_QUERY_STATE__`, `window.__RELAY_STORE__`,
+/// `window.__PREACT_DATA__`).
 pub fn extract_inline_state(html: &str) -> Vec<Value> {
-    const MARKERS: [&str; 3] = [
+    const MARKERS: [&str; 7] = [
         "window.__APOLLO_STATE__",
         "window.__INITIAL_STATE__",
         "window.__PRELOADED_STATE__",
+        "window.__REACT_QUERY_STATE__",
+        "window.__TANSTACK_QUERY_STATE__",
+        "window.__RELAY_STORE__",
+        "window.__PREACT_DATA__",
     ];
     let mut out = Vec::new();
     for marker in MARKERS {

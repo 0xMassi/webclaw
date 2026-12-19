@@ -527,6 +527,27 @@ fn format_number_for_key(key: &str, n: &serde_json::Number) -> Option<String> {
     }
 }
 
+fn clean_rich_text(raw: &str, max_chars: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let plain = if trimmed.contains('<') && trimmed.contains('>') {
+        Html::parse_fragment(trimmed)
+            .root_element()
+            .text()
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        trimmed.to_string()
+    };
+    let collapsed = collapse_ws(&plain);
+    if collapsed.is_empty() {
+        return None;
+    }
+    Some(truncate_chars(&collapsed, max_chars))
+}
+
 fn clean_cell_string(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -638,18 +659,36 @@ pub(crate) fn extract_json_ld_markdown_from_items(
             if let Some(sec) = render_schema_product(node, existing_lower, &mut seen) {
                 sections.push(sec);
             }
+        } else if types.iter().any(|t| t == "JobPosting") {
+            if let Some(sec) = render_schema_job_posting(node, existing_lower, &mut seen) {
+                sections.push(sec);
+            }
         } else if types.iter().any(|t| t == "FAQPage") {
             if let Some(sec) = render_schema_faq(node, existing_lower, &mut seen) {
+                sections.push(sec);
+            }
+        } else if types.iter().any(|t| t == "QAPage") {
+            if let Some(sec) = render_schema_qa_page(node, existing_lower, &mut seen) {
+                sections.push(sec);
+            }
+        } else if types.iter().any(|t| t == "DiscussionForumPosting") {
+            if let Some(sec) = render_schema_discussion(node, existing_lower, &mut seen) {
+                sections.push(sec);
+            }
+        } else if types.iter().any(|t| t == "HowTo") {
+            if let Some(sec) = render_schema_howto(node, existing_lower, &mut seen) {
                 sections.push(sec);
             }
         } else if types.iter().any(|t| t == "ItemList") {
             if let Some(sec) = render_schema_item_list(node, existing_lower, &mut seen) {
                 sections.push(sec);
             }
-        } else if types
-            .iter()
-            .any(|t| matches!(t.as_str(), "Recipe" | "Event" | "SoftwareApplication"))
-            && let Some(sec) = render_schema_generic(node, existing_lower, &mut seen)
+        } else if types.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "Recipe" | "Event" | "SoftwareApplication" | "Course"
+            )
+        }) && let Some(sec) = render_schema_generic(node, existing_lower, &mut seen)
         {
             sections.push(sec);
         }
@@ -756,10 +795,26 @@ fn render_schema_product(
             parts.push(format!("## {clean}"));
         }
     }
-    if let Some(desc) = node.get("description").and_then(Value::as_str)
-        && is_content_text(desc)
+    if let Some(brand) = schema_entity_name(node.get("brand")) {
+        push_unique_line(&mut parts, &format!("Brand: {brand}"), existing_lower, seen);
+    }
+    if let Some(sku) = node.get("sku").and_then(Value::as_str)
+        && !sku.trim().is_empty()
     {
-        push_unique_line(&mut parts, desc, existing_lower, seen);
+        push_unique_line(
+            &mut parts,
+            &format!("SKU: {}", sku.trim()),
+            existing_lower,
+            seen,
+        );
+    }
+    if let Some(desc) = node
+        .get("description")
+        .and_then(Value::as_str)
+        .and_then(|d| clean_rich_text(d, 2_000))
+        && is_content_text(&desc)
+    {
+        push_unique_line(&mut parts, &desc, existing_lower, seen);
     }
     if let Some(offers) = node.get("offers") {
         let offer = match offers {
@@ -767,11 +822,26 @@ fn render_schema_product(
             Value::Array(a) => a.first().and_then(Value::as_object),
             _ => None,
         };
-        if let Some(o) = offer
-            && let Some(price_str) = format_value_for_key("offers", &Value::Object(o.clone()))
-        {
-            let line = format!("Price: {price_str}");
-            push_unique_line(&mut parts, &line, existing_lower, seen);
+        if let Some(o) = offer {
+            if let Some(price_str) = format_schema_offer_price(o) {
+                push_unique_line(
+                    &mut parts,
+                    &format!("Price: {price_str}"),
+                    existing_lower,
+                    seen,
+                );
+            }
+            if let Some(avail) = o.get("availability").and_then(Value::as_str) {
+                let label = avail.rsplit('/').next().unwrap_or(avail).trim();
+                if !label.is_empty() {
+                    push_unique_line(
+                        &mut parts,
+                        &format!("Availability: {label}"),
+                        existing_lower,
+                        seen,
+                    );
+                }
+            }
         }
     }
     if let Some(rating) = node.get("aggregateRating").and_then(Value::as_object)
@@ -783,11 +853,361 @@ fn render_schema_product(
             _ => String::new(),
         };
         if !val_s.is_empty() {
-            let line = match rating.get("reviewCount") {
+            let line = match rating
+                .get("reviewCount")
+                .or_else(|| rating.get("ratingCount"))
+            {
                 Some(rc) => format!("Rating: {val_s} ({rc} reviews)"),
                 None => format!("Rating: {val_s}"),
             };
             push_unique_line(&mut parts, &line, existing_lower, seen);
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
+    }
+}
+
+fn schema_entity_name(val: Option<&Value>) -> Option<String> {
+    let raw = match val? {
+        Value::String(s) => s.as_str(),
+        Value::Object(m) => m.get("name").and_then(Value::as_str)?,
+        _ => return None,
+    };
+    let clean = collapse_ws(raw);
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn format_schema_offer_price(offer: &Map<String, Value>) -> Option<String> {
+    if let Some(price_str) = format_value_for_key("offers", &Value::Object(offer.clone())) {
+        return Some(price_str);
+    }
+    let currency = offer
+        .get("priceCurrency")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let low = offer.get("lowPrice").and_then(scalar_to_string);
+    let high = offer.get("highPrice").and_then(scalar_to_string);
+    match (low, high) {
+        (Some(l), Some(h)) if !currency.is_empty() => Some(format!("{currency} {l}–{h}")),
+        (Some(l), Some(h)) => Some(format!("{l}–{h}")),
+        (Some(l), None) if !currency.is_empty() => Some(format!("{currency} {l}")),
+        (Some(l), None) => Some(l),
+        _ => None,
+    }
+}
+
+fn scalar_to_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn render_schema_job_posting(
+    node: &Map<String, Value>,
+    existing_lower: &str,
+    seen: &mut HashSet<String>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(title) = node
+        .get("title")
+        .or_else(|| node.get("name"))
+        .and_then(Value::as_str)
+    {
+        let clean = collapse_ws(title);
+        let lower = clean.to_lowercase();
+        if !clean.is_empty() && !existing_lower.contains(&lower) && seen.insert(lower) {
+            parts.push(format!("## {clean}"));
+        }
+    }
+    if let Some(company) = schema_entity_name(node.get("hiringOrganization")) {
+        push_unique_line(
+            &mut parts,
+            &format!("Company: {company}"),
+            existing_lower,
+            seen,
+        );
+    }
+    if let Some(loc) = format_job_location(node) {
+        push_unique_line(
+            &mut parts,
+            &format!("Location: {loc}"),
+            existing_lower,
+            seen,
+        );
+    }
+    if let Some(emp) = format_employment_type(node.get("employmentType")) {
+        push_unique_line(
+            &mut parts,
+            &format!("Employment Type: {emp}"),
+            existing_lower,
+            seen,
+        );
+    }
+    if let Some(salary) = format_job_salary(node.get("baseSalary")) {
+        push_unique_line(
+            &mut parts,
+            &format!("Salary: {salary}"),
+            existing_lower,
+            seen,
+        );
+    }
+    if let Some(posted) = node.get("datePosted").and_then(Value::as_str)
+        && !posted.trim().is_empty()
+    {
+        push_unique_line(
+            &mut parts,
+            &format!("Posted: {}", posted.trim()),
+            existing_lower,
+            seen,
+        );
+    }
+    if let Some(desc) = node
+        .get("description")
+        .and_then(Value::as_str)
+        .and_then(|d| clean_rich_text(d, 4_000))
+        && is_content_text(&desc)
+    {
+        push_unique_line(&mut parts, &desc, existing_lower, seen);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
+    }
+}
+
+fn format_job_location(node: &Map<String, Value>) -> Option<String> {
+    if node
+        .get("jobLocationType")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("TELECOMMUTE"))
+    {
+        return Some("Remote".to_string());
+    }
+    let loc = match node.get("jobLocation")? {
+        Value::Object(m) => m,
+        Value::Array(arr) => arr.first()?.as_object()?,
+        Value::String(s) => return (!s.trim().is_empty()).then(|| collapse_ws(s)),
+        _ => return None,
+    };
+    let addr = loc.get("address").and_then(Value::as_object).unwrap_or(loc);
+    let mut segs = Vec::new();
+    for key in ["addressLocality", "addressRegion", "addressCountry"] {
+        if let Some(v) = addr.get(key) {
+            let s = match v {
+                Value::String(s) => Some(s.as_str()),
+                Value::Object(m) => m.get("name").and_then(Value::as_str),
+                _ => None,
+            };
+            if let Some(s) = s.map(str::trim).filter(|s| !s.is_empty()) {
+                segs.push(s.to_string());
+            }
+        }
+    }
+    (!segs.is_empty()).then(|| segs.join(", "))
+}
+
+fn format_employment_type(val: Option<&Value>) -> Option<String> {
+    match val? {
+        Value::String(s) if !s.trim().is_empty() => Some(collapse_ws(s)),
+        Value::Array(arr) => {
+            let vals: Vec<String> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(collapse_ws)
+                .filter(|s| !s.is_empty())
+                .collect();
+            (!vals.is_empty()).then(|| vals.join(", "))
+        }
+        _ => None,
+    }
+}
+
+fn format_job_salary(val: Option<&Value>) -> Option<String> {
+    let obj = val?.as_object()?;
+    let currency = obj.get("currency").and_then(Value::as_str).unwrap_or("");
+    let inner = obj.get("value").and_then(Value::as_object).unwrap_or(obj);
+    let unit = inner.get("unitText").and_then(Value::as_str).unwrap_or("");
+    let amount = match (
+        inner.get("minValue").and_then(scalar_to_string),
+        inner.get("maxValue").and_then(scalar_to_string),
+        inner.get("value").and_then(scalar_to_string),
+    ) {
+        (Some(min), Some(max), _) => format!("{min}–{max}"),
+        (_, _, Some(v)) => v,
+        (Some(min), None, None) => min,
+        (None, Some(max), None) => max,
+        _ => return None,
+    };
+    let mut out = String::new();
+    if !currency.is_empty() {
+        out.push_str(currency);
+        out.push(' ');
+    }
+    out.push_str(&amount);
+    if !unit.is_empty() {
+        let _ = write!(out, " / {unit}");
+    }
+    Some(out)
+}
+
+fn render_schema_qa_page(
+    node: &Map<String, Value>,
+    existing_lower: &str,
+    seen: &mut HashSet<String>,
+) -> Option<String> {
+    let entity = node.get("mainEntity")?.as_object()?;
+    let mut parts = Vec::new();
+    if let Some(q) = entity.get("name").and_then(Value::as_str) {
+        let clean = collapse_ws(q);
+        let lower = clean.to_lowercase();
+        if !clean.is_empty() && !existing_lower.contains(&lower) && seen.insert(lower) {
+            parts.push(format!("## {clean}"));
+        }
+    }
+    if let Some(q_text) = entity
+        .get("text")
+        .and_then(Value::as_str)
+        .and_then(|t| clean_rich_text(t, 2_000))
+    {
+        push_unique_line(&mut parts, &q_text, existing_lower, seen);
+    }
+    if let Some(ans) = entity
+        .get("acceptedAnswer")
+        .and_then(|a| a.get("text"))
+        .and_then(Value::as_str)
+        .and_then(|t| clean_rich_text(t, 2_500))
+    {
+        let key = ans.to_lowercase();
+        if !existing_lower.contains(&key) && seen.insert(key) {
+            parts.push(format!("### Accepted Answer\n\n{ans}"));
+        }
+    }
+    if let Some(suggested) = entity.get("suggestedAnswer").and_then(Value::as_array) {
+        for item in suggested.iter().take(5) {
+            if let Some(ans) = item
+                .get("text")
+                .and_then(Value::as_str)
+                .and_then(|t| clean_rich_text(t, 1_500))
+            {
+                push_unique_line(&mut parts, &ans, existing_lower, seen);
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
+    }
+}
+
+fn render_schema_discussion(
+    node: &Map<String, Value>,
+    existing_lower: &str,
+    seen: &mut HashSet<String>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(h) = node
+        .get("headline")
+        .or_else(|| node.get("name"))
+        .and_then(Value::as_str)
+    {
+        let clean = collapse_ws(h);
+        let lower = clean.to_lowercase();
+        if !clean.is_empty() && !existing_lower.contains(&lower) && seen.insert(lower) {
+            parts.push(format!("## {clean}"));
+        }
+    }
+    if let Some(body) = node
+        .get("text")
+        .or_else(|| node.get("articleBody"))
+        .and_then(Value::as_str)
+        .and_then(|t| clean_rich_text(t, 3_000))
+        && is_content_text(&body)
+    {
+        push_unique_line(&mut parts, &body, existing_lower, seen);
+    }
+    if let Some(comments) = node.get("comment").and_then(Value::as_array) {
+        for c in comments.iter().take(15) {
+            let Some(text) = c
+                .get("text")
+                .and_then(Value::as_str)
+                .and_then(|t| clean_rich_text(t, 800))
+            else {
+                continue;
+            };
+            let author = schema_entity_name(c.get("author"));
+            let line = match author {
+                Some(a) => format!("- **{a}**: {text}"),
+                None => format!("- {text}"),
+            };
+            push_unique_line(&mut parts, &line, existing_lower, seen);
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
+    }
+}
+
+fn render_schema_howto(
+    node: &Map<String, Value>,
+    existing_lower: &str,
+    seen: &mut HashSet<String>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(name) = node.get("name").and_then(Value::as_str) {
+        let clean = collapse_ws(name);
+        let lower = clean.to_lowercase();
+        if !clean.is_empty() && !existing_lower.contains(&lower) && seen.insert(lower) {
+            parts.push(format!("## {clean}"));
+        }
+    }
+    if let Some(desc) = node
+        .get("description")
+        .and_then(Value::as_str)
+        .and_then(|d| clean_rich_text(d, 1_500))
+        && is_content_text(&desc)
+    {
+        push_unique_line(&mut parts, &desc, existing_lower, seen);
+    }
+    if let Some(steps) = node.get("step").and_then(Value::as_array) {
+        let mut lines = Vec::new();
+        for (idx, step) in steps.iter().take(50).enumerate() {
+            let text = match step {
+                Value::String(s) => clean_rich_text(s, 600),
+                Value::Object(m) => {
+                    let title = m.get("name").and_then(Value::as_str).map(collapse_ws);
+                    let body = m
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .and_then(|t| clean_rich_text(t, 600));
+                    match (title, body) {
+                        (Some(t), Some(b)) if !t.is_empty() && b != t => {
+                            Some(format!("**{t}**: {b}"))
+                        }
+                        (_, Some(b)) => Some(b),
+                        (Some(t), None) if !t.is_empty() => Some(t),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(t) = text {
+                let key = t.to_lowercase();
+                if !existing_lower.contains(&key) && seen.insert(key) {
+                    lines.push(format!("{}. {t}", idx + 1));
+                }
+            }
+        }
+        if !lines.is_empty() {
+            parts.push(lines.join("\n"));
         }
     }
     if parts.is_empty() {
@@ -819,7 +1239,7 @@ fn render_schema_faq(
             continue;
         };
         let q_clean = collapse_ws(q);
-        let a_clean = clean_cell_string(a).unwrap_or_else(|| collapse_ws(a));
+        let a_clean = clean_rich_text(a, 2_000).unwrap_or_else(|| collapse_ws(a));
         if q_clean.is_empty() || a_clean.is_empty() {
             continue;
         }
@@ -1093,4 +1513,115 @@ pub(crate) fn is_rsc_readable_text(s: &str) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn job_posting_json_ld_extracts_company_location_salary_and_description() {
+        let items = vec![json!({
+            "@context": "https://schema.org",
+            "@type": "JobPosting",
+            "title": "Staff Rust Engineer",
+            "hiringOrganization": { "@type": "Organization", "name": "Webclaw Labs" },
+            "jobLocation": {
+                "@type": "Place",
+                "address": {
+                    "@type": "PostalAddress",
+                    "addressLocality": "Milan",
+                    "addressCountry": "IT"
+                }
+            },
+            "employmentType": ["FULL_TIME"],
+            "baseSalary": {
+                "@type": "MonetaryAmount",
+                "currency": "EUR",
+                "value": { "minValue": 120000, "maxValue": 160000, "unitText": "YEAR" }
+            },
+            "datePosted": "2026-12-01",
+            "description": "<p>Build ultra-fast web extraction pipelines in Rust and WebAssembly.</p>"
+        })];
+
+        let md = extract_json_ld_markdown_from_items(&items, "").expect("should render JobPosting");
+        assert!(md.contains("## Staff Rust Engineer"));
+        assert!(md.contains("Company: Webclaw Labs"));
+        assert!(md.contains("Location: Milan, IT"));
+        assert!(md.contains("Employment Type: FULL_TIME"));
+        assert!(md.contains("Salary: EUR 120000–160000 / YEAR"));
+        assert!(md.contains("Build ultra-fast web extraction pipelines in Rust and WebAssembly."));
+    }
+
+    #[test]
+    fn faq_answers_are_not_truncated_at_120_chars() {
+        let long_answer = "Webclaw supports full structured extraction, Markdown conversion, Shadow DOM flattening, and pure-Rust embedded data-island parsing so even heavily virtualized pages come back with complete records and zero missing sentences.";
+        assert!(long_answer.len() > 200);
+        let items = vec![json!({
+            "@type": "FAQPage",
+            "mainEntity": [{
+                "@type": "Question",
+                "name": "How does extraction work?",
+                "acceptedAnswer": { "@type": "Answer", "text": format!("<p>{long_answer}</p>") }
+            }]
+        })];
+        let md = extract_json_ld_markdown_from_items(&items, "").expect("should render FAQPage");
+        assert!(md.contains("zero missing sentences."));
+    }
+
+    #[test]
+    fn product_renders_brand_availability_and_aggregate_offer() {
+        let items = vec![json!({
+            "@type": "Product",
+            "name": "Pro Mechanical Keyboard",
+            "brand": { "@type": "Brand", "name": "KeyCraft" },
+            "sku": "KC-75-BLK",
+            "offers": {
+                "@type": "AggregateOffer",
+                "priceCurrency": "USD",
+                "lowPrice": 149,
+                "highPrice": 199,
+                "availability": "https://schema.org/InStock"
+            }
+        })];
+        let md = extract_json_ld_markdown_from_items(&items, "").expect("should render Product");
+        assert!(md.contains("## Pro Mechanical Keyboard"));
+        assert!(md.contains("Brand: KeyCraft"));
+        assert!(md.contains("SKU: KC-75-BLK"));
+        assert!(md.contains("Price: USD 149–199"));
+        assert!(md.contains("Availability: InStock"));
+    }
+
+    #[test]
+    fn qa_page_and_howto_render_structured_answers_and_steps() {
+        let items = vec![
+            json!({
+                "@type": "QAPage",
+                "mainEntity": {
+                    "@type": "Question",
+                    "name": "Why use thin LTO in Rust?",
+                    "acceptedAnswer": {
+                        "@type": "Answer",
+                        "text": "Thin LTO enables cross-crate inlining while keeping parallel codegen fast."
+                    }
+                }
+            }),
+            json!({
+                "@type": "HowTo",
+                "name": "Deploy to Staging",
+                "step": [
+                    { "@type": "HowToStep", "name": "Merge", "text": "Merge PR into staging branch." },
+                    { "@type": "HowToStep", "name": "Deploy", "text": "Run deploy-staging.sh api." }
+                ]
+            }),
+        ];
+        let md =
+            extract_json_ld_markdown_from_items(&items, "").expect("should render QAPage+HowTo");
+        assert!(md.contains("## Why use thin LTO in Rust?"));
+        assert!(md.contains("### Accepted Answer"));
+        assert!(md.contains("cross-crate inlining"));
+        assert!(md.contains("1. **Merge**: Merge PR into staging branch."));
+        assert!(md.contains("2. **Deploy**: Run deploy-staging.sh api."));
+    }
 }

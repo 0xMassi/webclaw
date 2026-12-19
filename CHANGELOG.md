@@ -5,6 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+- **Company pages under `/cmp/` are no longer reported as cookie-consent walls.** Any URL with `/cmp/` in its path, such as an Indeed company profile, was treated as a consent wall whatever the page held. `/cmp/` is no longer a signal, and a `/consent/` path now counts only when the page has under 200 words. Known consent hosts are unchanged.
+
 ## [0.7.11] - 2026-12-16
 
 ### Added

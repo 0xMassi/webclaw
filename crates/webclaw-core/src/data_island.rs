@@ -38,7 +38,7 @@ const MAX_CHUNKS: usize = 1000;
 /// `application/ld+json`, `data-page=`, Next.js RSC `self.__next_f`, Remix,
 /// Apollo, or initial state assignments).
 pub fn has_embedded_data_island(html: &str) -> bool {
-    const EXACT_MARKERS: [&str; 10] = [
+    const EXACT_MARKERS: [&str; 14] = [
         "__NEXT_DATA__",
         "__NUXT_DATA__",
         "data-page=",
@@ -48,6 +48,10 @@ pub fn has_embedded_data_island(html: &str) -> bool {
         "window.__APOLLO_STATE__",
         "window.__INITIAL_STATE__",
         "window.__PRELOADED_STATE__",
+        "window.__REACT_QUERY_STATE__",
+        "window.__TANSTACK_QUERY_STATE__",
+        "window.__RELAY_STORE__",
+        "window.__PREACT_DATA__",
         "window.__NUXT__",
     ];
     EXACT_MARKERS.iter().any(|m| html.contains(m))

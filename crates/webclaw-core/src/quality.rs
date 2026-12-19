@@ -61,13 +61,13 @@ pub fn allows_empty_content(html: &str, options: &crate::ExtractionOptions) -> b
 
 const CONSENT_URL_FRAGMENTS: &[&str] = &[
     "://consent.",
-    "/consent?",
-    "/consent/",
     "collectconsent",
     "consentcheck",
-    "/cmp/",
     "guce.advertising.com",
 ];
+
+const CONSENT_PATH_FRAGMENTS: &[&str] = &["/consent?", "/consent/"];
+const CONSENT_PATH_MAX_WORDS: usize = 200;
 
 const CONSENT_TITLES: &[&str] = &[
     "before you continue",
@@ -78,13 +78,6 @@ const CONSENT_TITLES: &[&str] = &[
     "consent required",
 ];
 
-/// Whether the extraction is a GDPR/cookie consent wall instead of the
-/// requested page.
-///
-/// True when `metadata.url` (set it to the final URL after redirects) points
-/// at a known consent host or path, such as `consent.google.com`, or when the
-/// title starts with an English consent-wall phrase and the page has at most
-/// 50 words. Providers localize their consent pages, so the URL is the primary
 fn consent_match_target(url: &str) -> String {
     match url::Url::parse(url) {
         Ok(parsed) => format!(
@@ -99,6 +92,14 @@ fn consent_match_target(url: &str) -> String {
     }
 }
 
+/// Whether the extraction is a GDPR/cookie consent wall instead of the
+/// requested page.
+///
+/// True when `metadata.url` (set it to the final URL after redirects) points
+/// at a known consent endpoint, such as `consent.google.com`, when its path
+/// has a `consent` segment and the page has under 200 words, or when the title
+/// starts with an English consent-wall phrase and the page has at most 50
+/// words. Providers localize their consent pages, so the URL is the primary
 /// signal and the title a best-effort fallback.
 pub fn is_consent_wall(result: &ExtractionResult) -> bool {
     if let Some(ref url) = result.metadata.url {
@@ -106,6 +107,10 @@ pub fn is_consent_wall(result: &ExtractionResult) -> bool {
         if CONSENT_URL_FRAGMENTS
             .iter()
             .any(|fragment| lower.contains(fragment))
+            || (result.metadata.word_count < CONSENT_PATH_MAX_WORDS
+                && CONSENT_PATH_FRAGMENTS
+                    .iter()
+                    .any(|fragment| lower.contains(fragment)))
         {
             return true;
         }
@@ -268,6 +273,43 @@ mod tests {
         )
         .unwrap();
         assert!(is_consent_wall(&consent_path));
+    }
+
+    #[test]
+    fn company_pages_under_cmp_are_not_consent_walls() {
+        for (url, repeat) in [
+            ("https://fr.indeed.com/cmp/Example--Company", 60),
+            (
+                "https://fr.indeed.com/cmp/Example--Company/jobs?clearPrefilter=1&start=840",
+                60,
+            ),
+            ("https://fr.indeed.com/cmp/Example--Company/photos", 2),
+        ] {
+            let html = format!(
+                "<title>Example Company : emplois</title><main><h1>Example Company</h1><p>{}</p></main>",
+                "Auxiliaire de vie en CDI. ".repeat(repeat)
+            );
+            assert!(
+                !is_consent_wall(&extract(&html, Some(url)).unwrap()),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_pages_under_a_consent_path_are_content() {
+        let html = format!(
+            "<title>Valid consent under the GDPR</title><article><p>{}</p></article>",
+            "Consent must be freely given, specific and informed. ".repeat(40)
+        );
+        let guide = extract(
+            &html,
+            Some("https://example.com/guides/consent/valid-consent"),
+        )
+        .unwrap();
+        assert!(!is_consent_wall(&guide));
+        let host = extract(&html, Some("https://consent.example.com/")).unwrap();
+        assert!(is_consent_wall(&host));
     }
 
     #[test]

@@ -244,6 +244,9 @@ ANTHROPIC_API_KEY=$anthropic_key"
 "
     fi
 
+    local env_indented
+    env_indented=$(printf '%s\n' "$env_content" | sed 's/^/  /')
+
     cat <<CLOUDINIT
 #cloud-config
 package_update: true
@@ -269,10 +272,10 @@ runcmd:
 - git clone $REPO_URL /opt/webclaw
 - |
   cat > /opt/webclaw/.env <<'DOTENV'
-  $env_content
+$env_indented
   DOTENV
-  # Remove leading whitespace from heredoc
   sed -i 's/^  //' /opt/webclaw/.env
+  chmod 600 /opt/webclaw/.env
 
 $nginx_block
 # --- Start services ---

@@ -335,12 +335,23 @@ jobs:
       - name: Build and push
         env:
           RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Only move :latest for stable tags. Prereleases (hyphenated, e.g.
-          # v1.2.3-rc1) still publish their version for testing but must not clobber
-          # :latest.
           latest=""
-          case "$RELEASE_TAG" in *-*) ;; *) latest="-t ghcr.io/0xmassi/webclaw:latest" ;; esac
+          case "$RELEASE_TAG" in
+            *-*) ;;
+            *)
+              if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+                current_latest="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name 2>/dev/null || true)"
+                if [[ -n "$current_latest" && "$current_latest" == "$RELEASE_TAG" ]]; then
+                  latest="-t ghcr.io/0xmassi/webclaw:latest"
+                fi
+              else
+                latest="-t ghcr.io/0xmassi/webclaw:latest"
+              fi
+              ;;
+          esac
           docker buildx build -f Dockerfile.ci \
             --platform linux/amd64,linux/arm64 \
             --provenance=false --sbom=false \
@@ -362,12 +373,21 @@ jobs:
       - name: Compute all checksums and update formula
         env:
           COMMITTER_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
           if [[ ! "$RELEASE_TAG" =~ $pattern ]]; then
             echo "unsupported stable release tag" >&2
             exit 1
+          fi
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            current_latest="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name 2>/dev/null || true)"
+            if [[ -n "$current_latest" && "$current_latest" != "$RELEASE_TAG" ]]; then
+              echo "refusing to roll back Homebrew from ${current_latest} to ${RELEASE_TAG}" >&2
+              exit 1
+            fi
           fi
           base="https://github.com/0xMassi/webclaw/releases/download/${RELEASE_TAG}"
           curl --fail --show-error --silent --location "${base}/SHA256SUMS" --output SHA256SUMS

@@ -615,7 +615,12 @@ pub async fn smart_fetch(
     only_main_content: bool,
     formats: &[&str],
 ) -> Result<SmartFetchResult, String> {
-    let mut fetch_result = tokio::time::timeout(Duration::from_secs(30), client.fetch(url))
+    let fetch = if crate::reddit::is_reddit_url(url) {
+        client.fetch_reddit_thread(url)
+    } else {
+        client.fetch(url)
+    };
+    let mut fetch_result = tokio::time::timeout(Duration::from_secs(30), fetch)
         .await
         .map_err(|_| format!("Fetch timed out after 30s for {url}"))?
         .map_err(|e| format!("Fetch failed: {e}"))?;
@@ -1192,6 +1197,38 @@ mod tests {
         .unwrap();
         assert!(
             matches!(result, SmartFetchResult::Local(e) if e.content.markdown.contains("Quarterly report text"))
+        );
+    }
+
+    struct RedditSite;
+
+    #[async_trait::async_trait]
+    impl crate::fetcher::Fetcher for RedditSite {
+        async fn fetch(
+            &self,
+            _: &str,
+        ) -> Result<crate::client::FetchResult, crate::error::FetchError> {
+            panic!("a plain fetch of Reddit gets its human check")
+        }
+
+        async fn fetch_reddit_thread(
+            &self,
+            url: &str,
+        ) -> Result<crate::client::FetchResult, crate::error::FetchError> {
+            StaticPage(r#"<html><body><shreddit-post id="t3_a" permalink="/r/rust/comments/a/x/" post-title="Mutex poisoning" author="op" subreddit-name="rust"></shreddit-post></body></html>"#)
+                .fetch(url)
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn smart_fetch_reads_reddit_through_its_own_flow() {
+        let url = "https://www.reddit.com/r/rust/";
+        let result = smart_fetch(&RedditSite, None, url, &[], &[], false, &["markdown"])
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, SmartFetchResult::Local(e) if e.content.markdown.contains("Mutex poisoning"))
         );
     }
 

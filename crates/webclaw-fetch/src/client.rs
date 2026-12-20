@@ -430,17 +430,14 @@ impl FetchClient {
         extra: &[(&str, &str)],
     ) -> Result<FetchResult, FetchError> {
         if crate::reddit::is_reddit_url(url) && !crate::reddit::is_challenge_answer(url) {
-            return crate::reddit::fetch(url, |at| async move {
-                self.fetch_with_headers(&at, extra).await
-            })
-            .await;
+            return self
+                .fetch_reddit(url, |at, exit| async move {
+                    self.fetch_from(&at, extra, exit).await
+                })
+                .await;
         }
         self.within_budget(Instant::now(), url, async {
             let resp = self.fetch_with_headers(url, extra).await?;
-            // Some publishers/WAFs (e.g. ft.com) return 403 to direct navigations
-            // without a search-engine Referer, while serving the page when a user
-            // arrives from Google. Retry once with a cross-site Referer only when
-            // the caller did not supply one and the 403 is not an anti-bot challenge.
             let resp = if resp.status == 403
                 && !is_challenge_html(&resp.html)
                 && !crate::cloud::is_bot_protected(&resp.html, &resp.headers)
@@ -486,6 +483,23 @@ impl FetchClient {
             debug!("challenge detected, warming cookies via {homepage}");
             let _ = self.fetch_uncached(&homepage, extra).await;
             self.fetch_with_headers(url, extra).await
+        })
+        .await
+    }
+
+    /// The requests behind one Reddit page share a session, so one attempt
+    /// keeps one proxy. A proxy pool repeats the whole flow through another.
+    async fn fetch_reddit<F, Fut>(&self, url: &str, get: F) -> Result<FetchResult, FetchError>
+    where
+        F: Fn(String, Option<usize>) -> Fut,
+        Fut: std::future::Future<Output = Result<FetchResult, FetchError>>,
+    {
+        let get = &get;
+        if self.proxy_pool_size() < 2 {
+            return crate::reddit::fetch(url, |at| get(at, None)).await;
+        }
+        self.with_retries(url, |exit| {
+            crate::reddit::fetch(url, move |at| get(at, exit))
         })
         .await
     }
@@ -577,7 +591,16 @@ impl FetchClient {
         url: &str,
         extra: &[(&str, &str)],
     ) -> Result<FetchResult, FetchError> {
-        let fetched = self.fetch_over_http(url, extra).await?;
+        self.fetch_from(url, extra, None).await
+    }
+
+    async fn fetch_from(
+        &self,
+        url: &str,
+        extra: &[(&str, &str)],
+        exit: Option<usize>,
+    ) -> Result<FetchResult, FetchError> {
+        let fetched = self.fetch_over_http(url, extra, exit).await?;
         #[cfg(feature = "browser")]
         if let Some(render) = &self.render {
             return render
@@ -592,6 +615,7 @@ impl FetchClient {
         &self,
         url: &str,
         extra: &[(&str, &str)],
+        exit: Option<usize>,
     ) -> Result<FetchResult, FetchError> {
         let cached = self
             .cache
@@ -608,11 +632,15 @@ impl FetchClient {
                 return Ok(hit);
             }
         }
-        let fetched = self.fetch_uncached(url, extra).await?;
+        let fetched = match exit {
+            Some(_) => self.fetch_once_with_headers(url, extra, exit).await?,
+            None => self.fetch_uncached(url, extra).await?,
+        };
         if let Some((cache, key)) = cached
             && fetched.status < 400
             && !is_challenge_html(&fetched.html)
             && !crate::cloud::is_bot_protected(&fetched.html, &fetched.headers)
+            && !crate::reddit::is_check(&fetched.html, url)
         {
             let request = url.to_string();
             let stored = fetched.clone();
@@ -2527,6 +2555,41 @@ mod tests {
             waited < RETRY_PAUSE,
             "a new exit should not wait: {waited:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_proxy_pool_keeps_one_exit_for_every_hop_of_a_reddit_page() {
+        const SHELL: &str = r#"<script>(async e=>e+e)("ab12");</script><form action="/r/rust/"><input name="solution"/><input name="jsc_token" value="t1"/></form>"#;
+        const BLOCK: &str = "<title>Reddit - Prove your humanity</title>";
+        const PAGE: &str = "<shreddit-post></shreddit-post>";
+        let hops = std::sync::Mutex::new(Vec::new());
+        let client = rotating_client(5);
+        let resp = client
+            .fetch_reddit("https://www.reddit.com/r/rust/", |at, exit| {
+                let mut hops = hops.lock().unwrap();
+                let first = *hops.first().unwrap_or(&exit);
+                hops.push(exit);
+                let (status, html) = match at {
+                    at if at.contains(".rss") => (429, ""),
+                    _ if exit == first => (200, BLOCK),
+                    at if at.contains("jsc_token") => (200, PAGE),
+                    _ => (200, SHELL),
+                };
+                let reply = FetchResult {
+                    html: html.into(),
+                    ..canned(status, None)
+                };
+                async move { Ok(reply) }
+            })
+            .await
+            .unwrap();
+        assert_eq!((resp.status, resp.html.as_str()), (200, PAGE));
+        let hops = hops.into_inner().unwrap();
+        assert_eq!(hops.len(), 6, "{hops:?}");
+        assert!(hops[0].is_some() && hops[3].is_some());
+        assert!(hops[..3].iter().all(|exit| *exit == hops[0]), "{hops:?}");
+        assert!(hops[3..].iter().all(|exit| *exit == hops[3]), "{hops:?}");
+        assert_ne!(hops[0], hops[3]);
     }
 
     #[tokio::test]

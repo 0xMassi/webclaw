@@ -66,11 +66,12 @@ where
 {
     let mut resp = match get(to_feed_url(url)).await {
         Ok(feed) if !feed_refused(&feed) => feed,
-        // A feed is optional. A transport failure there does not establish
-        // whether the original page is available.
         Ok(_) | Err(FetchError::Request(_)) => page(url, &get).await?,
         Err(error) => return Err(error),
     };
+    if is_human_check(&resp.html) {
+        resp.status = 403;
+    }
     resp.url = url.to_string();
     Ok(resp)
 }
@@ -81,7 +82,10 @@ where
     Fut: std::future::Future<Output = Result<FetchResult, FetchError>>,
 {
     let page = to_page_url(url);
-    let resp = get(page.clone()).await?;
+    let mut resp = get(page.clone()).await?;
+    if is_human_check(&resp.html) {
+        resp = get(page.clone()).await?;
+    }
     match challenge_url(&resp.html, &page) {
         Some(answer) => get(answer).await,
         None => Ok(resp),
@@ -107,6 +111,17 @@ pub fn to_page_url(url: &str) -> String {
     let _ = parsed.set_scheme("https");
     let _ = parsed.set_host(Some("www.reddit.com"));
     parsed.to_string()
+}
+
+/// True for Reddit's "Prove your humanity" page, which arrives as HTTP 200.
+pub fn is_human_check(html: &str) -> bool {
+    html.contains("<title>Reddit - Prove your humanity</title>")
+        && !webclaw_core::reddit::is_page_html(html)
+}
+
+/// True when `html` is one of Reddit's checks instead of a page.
+pub(crate) fn is_check(html: &str, url: &str) -> bool {
+    is_reddit_url(url) && (is_human_check(html) || challenge_url(html, url).is_some())
 }
 
 /// True for the URL that answers Reddit's script check.
@@ -203,6 +218,69 @@ mod tests {
         )
         .await;
         assert_eq!((resp.status, resp.html.as_str()), (200, page));
+    }
+
+    const HUMAN_CHECK: &str = "<html><head><title>Reddit - Prove your humanity</title></head><body><h1>Prove your humanity</h1></body></html>";
+
+    async fn fetch_in_order(
+        url: &str,
+        answers: Vec<Result<FetchResult, FetchError>>,
+    ) -> (FetchResult, Vec<String>) {
+        let asked = std::sync::Mutex::new(Vec::new());
+        let answers = std::sync::Mutex::new(answers.into_iter());
+        let resp = fetch(url, |at: String| {
+            asked.lock().unwrap().push(at);
+            let next = answers.lock().unwrap().next().expect("one fetch too many");
+            async move { next }
+        })
+        .await
+        .unwrap();
+        (resp, asked.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_human_check_is_asked_again_with_the_cookies_it_set() {
+        let page = r#"<html><shreddit-post permalink="/r/PlugInSolarUK/comments/a/x/"></shreddit-post></html>"#;
+        let (resp, asked) = fetch_in_order(
+            SUB,
+            vec![
+                Ok(response(429, "")),
+                Ok(response(200, HUMAN_CHECK)),
+                Ok(response(200, SHELL)),
+                Ok(response(200, page)),
+            ],
+        )
+        .await;
+        assert_eq!((resp.status, resp.html.as_str()), (200, page));
+        assert_eq!(asked, [SUB_FEED, SUB, SUB, ANSWER]);
+    }
+
+    #[tokio::test]
+    async fn a_human_check_that_stays_is_a_403_not_a_page() {
+        for answers in [
+            vec![
+                Ok(response(404, "")),
+                Ok(response(200, HUMAN_CHECK)),
+                Ok(response(200, HUMAN_CHECK)),
+            ],
+            vec![
+                Ok(response(404, "")),
+                Ok(response(200, SHELL)),
+                Ok(response(200, HUMAN_CHECK)),
+            ],
+        ] {
+            let (resp, _) = fetch_in_order(SUB, answers).await;
+            assert_eq!((resp.status, resp.url.as_str()), (403, SUB));
+        }
+    }
+
+    #[test]
+    fn checks_are_told_apart_from_pages_that_mention_them() {
+        assert!(is_check(HUMAN_CHECK, SUB));
+        assert!(is_check(SHELL, SUB));
+        assert!(!is_check(HUMAN_CHECK, "https://example.com/"));
+        let post = format!("{HUMAN_CHECK}<shreddit-post post-title=\"x\"></shreddit-post>");
+        assert!(!is_check(&post, SUB));
     }
 
     #[tokio::test]

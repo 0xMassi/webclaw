@@ -9,10 +9,19 @@
 // webclaw.io/docs and the MCP registries document. If you'd rather not run this,
 // just add the one config block below by hand.
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "fs";
 import { createInterface } from "readline";
 import { homedir, platform } from "os";
-import { join, dirname } from "path";
+import { join, dirname, resolve } from "path";
+import { fileURLToPath } from "url";
 
 // ── Constants ──
 
@@ -74,19 +83,8 @@ const AI_TOOLS = [
   {
     id: "cursor",
     name: "Cursor",
-    detect: () => {
-      return (
-        existsSync(join(homedir(), ".cursor")) ||
-        existsSync(join(process.cwd(), ".cursor"))
-      );
-    },
-    configPath: () => {
-      const projectPath = join(process.cwd(), ".cursor", "mcp.json");
-      const globalPath = join(homedir(), ".cursor", "mcp.json");
-      return existsSync(join(process.cwd(), ".cursor"))
-        ? projectPath
-        : globalPath;
-    },
+    detect: () => existsSync(join(homedir(), ".cursor")),
+    configPath: () => join(homedir(), ".cursor", "mcp.json"),
   },
   {
     id: "windsurf",
@@ -109,22 +107,10 @@ const AI_TOOLS = [
   {
     id: "opencode",
     name: "OpenCode",
-    detect: () => {
-      return (
-        existsSync(join(homedir(), ".config", "opencode", "opencode.json")) ||
-        existsSync(join(process.cwd(), "opencode.json"))
-      );
-    },
-    configPath: () => {
-      const projectPath = join(process.cwd(), "opencode.json");
-      const globalPath = join(
-        homedir(),
-        ".config",
-        "opencode",
-        "opencode.json",
-      );
-      return existsSync(projectPath) ? projectPath : globalPath;
-    },
+    detect: () =>
+      existsSync(join(homedir(), ".config", "opencode", "opencode.json")),
+    configPath: () =>
+      join(homedir(), ".config", "opencode", "opencode.json"),
   },
   {
     id: "antigravity",
@@ -165,18 +151,50 @@ function ask(question) {
   });
 }
 
-function readJsonFile(path) {
+export function readJsonFile(path) {
+  let raw;
   try {
-    return JSON.parse(readFileSync(path, "utf-8"));
-  } catch {
-    return {};
+    raw = readFileSync(path, "utf-8");
+  } catch (err) {
+    if (err && err.code === "ENOENT") return {};
+    throw err;
+  }
+  const cleaned = raw.replace(/^\uFEFF/, "");
+  if (cleaned.trim() === "") return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch (err) {
+    throw new Error(
+      `Refusing to overwrite ${path}: existing file is not valid JSON (${err.message})`,
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(
+      `Refusing to overwrite ${path}: expected a JSON object at top level`,
+    );
+  }
+  return parsed;
+}
+
+export function writeFileAtomic(path, content) {
+  const dir = dirname(path);
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  const tmpPath = `${path}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  try {
+    writeFileSync(tmpPath, content, { mode: 0o600 });
+    chmodSync(tmpPath, 0o600);
+    renameSync(tmpPath, path);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {}
+    throw err;
   }
 }
 
-function writeJsonFile(path, data) {
-  const dir = dirname(path);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-  writeFileSync(path, JSON.stringify(data, null, 2) + "\n");
+export function writeJsonFile(path, data) {
+  writeFileAtomic(path, JSON.stringify(data, null, 2) + "\n");
 }
 
 // The single canonical way to run the webclaw MCP server: the npx launcher.
@@ -192,17 +210,16 @@ const MANUAL_CONFIG = `{ "mcpServers": { "webclaw": { "command": "npx", "args": 
 
 // ── MCP Config Writers ──
 
-function addToMcpServers(configPath, apiKey) {
+export function addToMcpServers(configPath, apiKey) {
   const config = readJsonFile(configPath);
   if (!config.mcpServers) config.mcpServers = {};
   config.mcpServers.webclaw = buildMcpEntry(apiKey);
   writeJsonFile(configPath, config);
 }
 
-function addToVSCodeContinue(configPath, apiKey) {
+export function addToVSCodeContinue(configPath, apiKey) {
   const config = readJsonFile(configPath);
   if (!config.mcpServers) config.mcpServers = [];
-  // Continue uses array format.
   const existing = config.mcpServers.findIndex?.((s) => s.name === "webclaw");
   const entry = { name: "webclaw", ...buildMcpEntry(apiKey) };
   if (existing >= 0) {
@@ -213,7 +230,7 @@ function addToVSCodeContinue(configPath, apiKey) {
   writeJsonFile(configPath, config);
 }
 
-function addToOpenCode(configPath, apiKey) {
+export function addToOpenCode(configPath, apiKey) {
   const config = readJsonFile(configPath);
   if (!config.mcp) config.mcp = {};
   config.mcp.webclaw = {
@@ -227,28 +244,44 @@ function addToOpenCode(configPath, apiKey) {
   writeJsonFile(configPath, config);
 }
 
-function addToCodex(configPath, apiKey) {
-  // Codex uses TOML, not JSON. Replace any existing webclaw section.
-  const dir = dirname(configPath);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+export function removeTomlSection(content, sectionName) {
+  const lines = content.replace(/^\uFEFF/, "").split(/\r?\n/);
+  const kept = [];
+  let skipping = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const headerMatch = trimmed.match(/^\[([^\[\]]+)\]\s*(?:#.*)?$/);
+    if (headerMatch) {
+      const header = headerMatch[1].trim();
+      skipping =
+        header === sectionName || header.startsWith(`${sectionName}.`);
+      if (skipping) continue;
+    }
+    if (!skipping) {
+      kept.push(line);
+    }
+  }
+  return kept.join("\n");
+}
 
+export function addToCodex(configPath, apiKey) {
   let existing = "";
   try {
     existing = readFileSync(configPath, "utf-8");
-  } catch {
-    // File doesn't exist yet.
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") throw err;
   }
-  existing = existing.replace(
-    /\n?\[mcp_servers\.webclaw\][^\[]*(?=\[|$)/gs,
-    "",
-  );
+  existing = removeTomlSection(existing, "mcp_servers.webclaw").trimEnd();
 
-  let section = `\n[mcp_servers.webclaw]\ncommand = "npx"\nargs = ["-y", "${MCP_PACKAGE}"]\nenabled = true\n`;
+  let section = `[mcp_servers.webclaw]\ncommand = "npx"\nargs = ["-y", "${MCP_PACKAGE}"]\nenabled = true\n`;
   if (apiKey) {
-    section += `env = { WEBCLAW_API_KEY = "${apiKey}" }\n`;
+    section += `env = { WEBCLAW_API_KEY = ${JSON.stringify(apiKey)} }\n`;
   }
-  writeFileSync(configPath, existing.trimEnd() + "\n" + section);
+  const output = existing ? `${existing}\n\n${section}` : section;
+  writeFileAtomic(configPath, output);
 }
+
+export { AI_TOOLS };
 
 const CONFIG_WRITERS = {
   "claude-desktop": addToMcpServers,
@@ -374,7 +407,13 @@ async function main() {
   console.log();
 }
 
-main().catch((e) => {
-  console.error(c("red", `\n  Error: ${e.message}\n`));
-  process.exit(1);
-});
+const isEntrypoint =
+  process.argv[1] &&
+  fileURLToPath(import.meta.url) === resolve(process.argv[1]);
+
+if (isEntrypoint) {
+  main().catch((e) => {
+    console.error(c("red", `\n  Error: ${e.message}\n`));
+    process.exit(1);
+  });
+}

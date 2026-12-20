@@ -322,12 +322,17 @@ pub(crate) fn is_page_path(path: &str) -> bool {
     !SKIP_EXTENSIONS.iter().any(|ext| path.ends_with(ext))
 }
 
+pub(crate) const MAX_LINK_PATH_LEN: usize = 2048;
+
 pub(crate) fn path_allowed(
     path: &str,
     prefix: Option<&str>,
     include: &[String],
     exclude: &[String],
 ) -> bool {
+    if path.len() > MAX_LINK_PATH_LEN {
+        return false;
+    }
     prefix.is_none_or(|p| path.starts_with(p))
         && (include.is_empty() || include.iter().any(|pat| pattern_match(pat, path)))
         && !exclude.iter().any(|pat| pattern_match(pat, path))
@@ -348,51 +353,69 @@ pub(super) fn pattern_match(pattern: &str, path: &str) -> bool {
     glob_match(pattern, path)
 }
 
-/// Simple glob matching for URL paths. Supports:
-/// - `*` matches any characters within a single path segment (no `/`)
-/// - `**` matches any characters including `/` (any number of segments)
-/// - Literal characters match exactly
-///
-/// Examples:
-/// - `/api/*` matches `/api/users` but not `/api/users/123`
-/// - `/api/**` matches `/api/users`, `/api/users/123`, `/api/a/b/c`
-/// - `/docs/*/intro` matches `/docs/v2/intro`
-pub(super) fn glob_match(pattern: &str, path: &str) -> bool {
-    let (pat, text) = (pattern.as_bytes(), path.as_bytes());
-    let mut memo = vec![None; (pat.len() + 1) * (text.len() + 1)];
-    glob_at(pat, text, 0, 0, &mut memo)
+fn skip_doublestar(pat: &[u8], p: usize) -> usize {
+    let mut q = p;
+    while pat.get(q) == Some(&b'*') {
+        q += 1;
+    }
+    if pat.get(q) == Some(&b'/') {
+        q += 1;
+    }
+    q
 }
 
-pub(super) fn glob_at(
-    pat: &[u8],
-    text: &[u8],
-    p: usize,
-    t: usize,
-    memo: &mut [Option<bool>],
-) -> bool {
-    let key = p * (text.len() + 1) + t;
-    if let Some(hit) = memo[key] {
-        return hit;
+pub(super) fn glob_match(pattern: &str, path: &str) -> bool {
+    let (pat, text) = (pattern.as_bytes(), path.as_bytes());
+    let n = pat.len();
+    let mut curr = vec![false; n + 1];
+    let mut next = vec![false; n + 1];
+    curr[0] = true;
+
+    for &b in text {
+        for p in 0..n {
+            if !curr[p] {
+                continue;
+            }
+            if pat[p] == b'*' && pat.get(p + 1) == Some(&b'*') {
+                let q = skip_doublestar(pat, p);
+                if q >= n {
+                    return true;
+                }
+                curr[q] = true;
+            } else if pat[p] == b'*' {
+                curr[p + 1] = true;
+            }
+        }
+
+        next.fill(false);
+        let mut any = false;
+        for p in 0..n {
+            if !curr[p] {
+                continue;
+            }
+            if pat[p] == b'*' && pat.get(p + 1) == Some(&b'*') {
+                next[p] = true;
+                any = true;
+            } else if pat[p] == b'*' {
+                if b != b'/' {
+                    next[p] = true;
+                    any = true;
+                }
+            } else if pat[p] == b || pat[p] == b'?' {
+                next[p + 1] = true;
+                any = true;
+            }
+        }
+        if !any {
+            return false;
+        }
+        std::mem::swap(&mut curr, &mut next);
     }
-    let hit = if t == text.len() {
-        pat[p..].iter().all(|&c| c == b'*')
-    } else if pat.get(p) == Some(&b'*') && pat.get(p + 1) == Some(&b'*') {
-        let mut q = p;
-        while pat.get(q) == Some(&b'*') {
-            q += 1;
+
+    for p in 0..n {
+        if curr[p] && pat[p] == b'*' {
+            curr[p + 1] = true;
         }
-        if pat.get(q) == Some(&b'/') {
-            q += 1;
-        }
-        q >= pat.len() || (t..=text.len()).any(|s| glob_at(pat, text, q, s, memo))
-    } else if pat.get(p) == Some(&b'*') {
-        glob_at(pat, text, p + 1, t, memo)
-            || (text[t] != b'/' && glob_at(pat, text, p, t + 1, memo))
-    } else if p < pat.len() && (pat[p] == text[t] || pat[p] == b'?') {
-        glob_at(pat, text, p + 1, t + 1, memo)
-    } else {
-        false
-    };
-    memo[key] = Some(hit);
-    hit
+    }
+    curr[n]
 }

@@ -5,6 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+- **Reddit pages load again in the MCP `scrape`, `extract` and `summarize` tools, `--raw-html` and `search --scrape`.** They now read Reddit the same way as a normal CLI scrape. With a proxy pool, one attempt at a Reddit page uses one proxy from start to finish. When Reddit answers with its verification page, the result is an HTTP 403 error instead of a successful scrape of that page, and the page is not stored in the response cache.
+
 ## [0.7.11] - 2026-12-16
 
 ### Added

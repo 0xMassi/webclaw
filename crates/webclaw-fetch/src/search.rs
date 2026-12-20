@@ -215,7 +215,7 @@ async fn scrape_results(client: &FetchClient, results: &mut [SearchResult]) {
                 Ok(p) => p,
                 Err(_) => return None,
             };
-            match client.fetch(&link).await {
+            match client.fetch_smart(&link).await {
                 Ok(fetched) => match webclaw_core::extract(&fetched.html, Some(&fetched.url)) {
                     Ok(extraction) => Some(extraction.content.markdown),
                     Err(e) => {

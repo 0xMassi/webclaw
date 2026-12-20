@@ -1713,10 +1713,12 @@ async fn fetch_html(cli: &Cli) -> Result<FetchResult, String> {
 
     let client =
         FetchClient::new(build_fetch_config(cli)).map_err(|e| format!("client error: {e}"))?;
-    client
-        .fetch(&url)
-        .await
-        .map_err(|e| format!("fetch error: {e}"))
+    let fetched = if webclaw_fetch::reddit::is_reddit_url(&url) {
+        client.fetch_smart(&url).await
+    } else {
+        client.fetch(&url).await
+    };
+    fetched.map_err(|e| format!("fetch error: {e}"))
 }
 
 async fn fetch_page(cli: &Cli) -> Result<FetchResult, String> {

@@ -2165,6 +2165,25 @@ mod tests {
         assert!(!glob_match("/blog*", "/blog/post")); // * doesn't cross /
     }
 
+    #[test]
+    fn glob_long_path_does_not_overflow_stack() {
+        let mut long_path = String::with_capacity(200_001);
+        long_path.push('/');
+        long_path.extend(std::iter::repeat_n('a', 200_000));
+        assert!(glob_match("/*", &long_path));
+        assert!(!glob_match("/*z", &long_path));
+        assert!(glob_match("/**", &long_path));
+    }
+
+    #[test]
+    fn path_allowed_drops_overlong_paths() {
+        let max_ok = format!("/{}", "a".repeat(2047));
+        let too_long = format!("/{}", "a".repeat(2048));
+        assert!(path_allowed(&max_ok, None, &[], &[]));
+        assert!(!path_allowed(&too_long, None, &[], &[]));
+        assert!(!path_allowed(&too_long, None, &[], &["/*".to_string()]));
+    }
+
     #[tokio::test]
     async fn each_host_gets_the_larger_of_delay_and_crawl_delay() {
         let crawler = Crawler::new(

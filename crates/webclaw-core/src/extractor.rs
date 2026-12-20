@@ -38,17 +38,26 @@ pub(crate) fn has_main_content(doc: &Html) -> bool {
 }
 
 fn visible_text_len(element: ElementRef<'_>, exclude: &HashSet<NodeId>) -> usize {
-    element
-        .descendants()
-        .filter_map(|node| node.value().as_text().map(|text| (node, text.len())))
-        .filter(|(node, _)| {
-            !node
-                .ancestors()
-                .take_while(|ancestor| ancestor.id() != element.id())
-                .any(|ancestor| exclude.contains(&ancestor.id()))
-        })
-        .map(|(_, len)| len)
-        .sum()
+    if exclude.contains(&element.id()) {
+        return 0;
+    }
+    let mut total = 0usize;
+    let mut stack = vec![*element];
+    while let Some(node) = stack.pop() {
+        if crate::cancel::requested() {
+            return total;
+        }
+        if let Some(text) = node.value().as_text() {
+            total = total.saturating_add(text.len());
+            continue;
+        }
+        for child in node.children() {
+            if !exclude.contains(&child.id()) {
+                stack.push(child);
+            }
+        }
+    }
+    total
 }
 
 fn main_content_node<'a>(doc: &'a Html, exclude: &HashSet<NodeId>) -> Option<ElementRef<'a>> {
@@ -1320,5 +1329,31 @@ mod form_integration_tests {
             result.markdown.contains("First question"),
             "h3 missing: header swallowed content"
         );
+    }
+
+    #[test]
+    fn visible_text_len_handles_deep_nesting_linearly_and_honors_cancel() {
+        let depth = 500;
+        let mut html = String::from("<html><body><article>");
+        for _ in 0..depth {
+            html.push_str("<div>");
+        }
+        html.push_str("deep text");
+        for _ in 0..depth {
+            html.push_str("</div>");
+        }
+        html.push_str("</article></body></html>");
+
+        let doc = Html::parse_document(&html);
+        let article = doc.select(&ARTICLE_SELECTOR).next().unwrap();
+        let start = std::time::Instant::now();
+        let len = visible_text_len(article, &HashSet::new());
+        assert_eq!(len, "deep text".len());
+        assert!(start.elapsed().as_millis() < 200);
+
+        let token = crate::CancelToken::new();
+        token.cancel();
+        let _scope = crate::cancel::enter(Some(token));
+        assert_eq!(visible_text_len(article, &HashSet::new()), 0);
     }
 }

@@ -300,6 +300,47 @@ pub(crate) fn with_js_results(
     }
 }
 
+pub(crate) fn sanitize_terminal_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if ch.is_control() && !matches!(ch, '\n' | '\r' | '\t') {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 pub(crate) fn print_output(result: &ExtractionResult, format: &OutputFormat, show_metadata: bool) {
     match format {
         OutputFormat::Jsonl => {
@@ -307,28 +348,35 @@ pub(crate) fn print_output(result: &ExtractionResult, format: &OutputFormat, sho
         }
         OutputFormat::Markdown => {
             if show_metadata {
-                print!("{}", format_frontmatter(&result.metadata));
+                print!(
+                    "{}",
+                    sanitize_terminal_text(&format_frontmatter(&result.metadata))
+                );
             }
-            println!("{}", result.content.markdown);
+            println!("{}", sanitize_terminal_text(&result.content.markdown));
             if !result.structured_data.is_empty() {
                 println!(
                     "\n## Structured Data\n\n```json\n{}\n```",
-                    serde_json::to_string_pretty(&result.structured_data).unwrap_or_default()
+                    sanitize_terminal_text(
+                        &serde_json::to_string_pretty(&result.structured_data).unwrap_or_default()
+                    )
                 );
             }
         }
         OutputFormat::Json => {
-            // serde_json::to_string_pretty won't fail on our types
             println!("{}", to_json_pretty!(result));
         }
         OutputFormat::Text => {
-            println!("{}", result.content.plain_text);
+            println!("{}", sanitize_terminal_text(&result.content.plain_text));
         }
         OutputFormat::Llm => {
-            println!("{}", to_llm_text(result, result.metadata.url.as_deref()));
+            println!(
+                "{}",
+                sanitize_terminal_text(&to_llm_text(result, result.metadata.url.as_deref()))
+            );
         }
         OutputFormat::Html => {
-            println!("{}", raw_html_or_markdown(result));
+            println!("{}", sanitize_terminal_text(raw_html_or_markdown(result)));
         }
     }
 }
@@ -694,5 +742,17 @@ pub(crate) fn report_page_problems(page: &PageResult) {
         if !matches!(reason, EmptyReason::None) {
             warn_empty(&page.url, &reason);
         }
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::sanitize_terminal_text;
+
+    #[test]
+    fn sanitize_terminal_text_strips_ansi_and_osc_sequences() {
+        let payload =
+            "Hello \x1b[31mred\x1b[0m \x1b]52;c;ZWFzdGVy\x07\x1b]0;title\x1b\\world\n\t\x07ok";
+        assert_eq!(sanitize_terminal_text(payload), "Hello red world\n\tok");
     }
 }

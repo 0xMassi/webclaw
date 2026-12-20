@@ -352,7 +352,7 @@ fn extract_uncancelled(
         && let Some(ref title) = meta.title
         && should_prepend_title_heading(title, &content.markdown)
     {
-        let clean_title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let clean_title = escape_heading_title(title);
         content.markdown = format!("# {clean_title}\n\n{}", content.markdown);
         meta.word_count = extractor::word_count(&content.markdown);
     }
@@ -540,6 +540,18 @@ fn push_words(out: &mut String, text: &str) {
 /// Decide whether `<title>` should be prepended as `# Title` when the extracted
 /// body has no top-level H1 heading (e.g. table-based sites like Hacker News or
 /// pages whose only title lives in `<title>` / a stripped top bar).
+fn escape_heading_title(title: &str) -> String {
+    let collapsed = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut escaped = String::with_capacity(collapsed.len());
+    for ch in collapsed.chars() {
+        if matches!(ch, '\\' | '#' | '[' | ']' | '<' | '>') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
 fn should_prepend_title_heading(title: &str, markdown: &str) -> bool {
     let clean: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
     if clean.len() < 2 || clean.len() > 160 {
@@ -1114,5 +1126,13 @@ mod tests {
             assert!(!inline_js_enabled());
             assert!(!enabled.content.markdown.contains("Dynamic script payload"));
         }
+    }
+
+    #[test]
+    fn escape_heading_title_escapes_markdown_syntax() {
+        assert_eq!(
+            escape_heading_title("Hello [link](https://x.test) #tag <script>"),
+            "Hello \\[link\\](https://x.test) \\#tag \\<script\\>"
+        );
     }
 }

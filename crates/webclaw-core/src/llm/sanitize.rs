@@ -63,42 +63,30 @@ pub(crate) fn decode_html_entities(input: &str) -> String {
 
 /// Strip invisible Unicode characters (zero-width spaces, joiners, soft hyphens,
 /// directional marks) that are used for text-wrap balancing or copy-protection.
+fn is_invisible_unicode(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2062}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
 pub(crate) fn strip_invisible_unicode(input: &str) -> String {
-    if !input.contains('\u{200B}')
-        && !input.contains('\u{200C}')
-        && !input.contains('\u{200D}')
-        && !input.contains('\u{200E}')
-        && !input.contains('\u{200F}')
-        && !input.contains('\u{FEFF}')
-        && !input.contains('\u{00AD}')
-        && !input.contains('\u{2060}')
-        && !input.contains('\u{2062}')
-        && !input.contains('\u{2063}')
-        && !input.contains('\u{2064}')
-        && !input.contains('\u{034F}')
-    {
+    if !input.chars().any(is_invisible_unicode) {
         return input.to_string();
     }
 
     input
         .chars()
-        .filter(|c| {
-            !matches!(
-                c,
-                '\u{200B}' // zero-width space
-            | '\u{200C}' // zero-width non-joiner
-            | '\u{200D}' // zero-width joiner
-            | '\u{200E}' // left-to-right mark
-            | '\u{200F}' // right-to-left mark
-            | '\u{FEFF}' // byte order mark / zero-width no-break space
-            | '\u{00AD}' // soft hyphen
-            | '\u{2060}' // word joiner
-            | '\u{2062}' // invisible times
-            | '\u{2063}' // invisible separator
-            | '\u{2064}' // invisible plus
-            | '\u{034F}' // combining grapheme joiner
-            )
-        })
+        .filter(|&c| !is_invisible_unicode(c))
         .collect()
 }
 
@@ -348,6 +336,13 @@ pub(crate) fn strip_emphasis(input: &str) -> String {
     out
 }
 
-// ---------------------------------------------------------------------------
-// UI control text filtering
-// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::strip_invisible_unicode;
+
+    #[test]
+    fn strip_invisible_unicode_removes_tags_and_bidi_overrides() {
+        let input = "Hello\u{202E}dlrow\u{2066}hidden\u{E0001}\u{E0041}\u{E007F}!";
+        assert_eq!(strip_invisible_unicode(input), "Hellodlrowhidden!");
+    }
+}

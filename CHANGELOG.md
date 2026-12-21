@@ -13,6 +13,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - **`--include` keeps the element it names.** Selecting `aside`, `footer`, `header`, `nav` or a sidebar class returned nothing, because the selected element was itself dropped as page furniture. It is kept now, and furniture inside it (a menu in a sidebar) is still removed. `--include "header, main, aside, footer"` returns every region of a page.
 - **`--file` and `--stdin` keep relative links from headers, sidebars and footers.** Those links were kept only once a page URL made them absolute, so local runs listed fewer links than runs on a URL. Fragment-only links (`#`, `#top`) are now left out either way.
 - **Images without a usable `src` no longer point at the page itself.** An `<img>` with no `src`, an empty one, or a `data:` placeholder was resolved against the page URL, so lazy galleries came out as dozens of `![](page-url)` lines. The converter now tries `data-src`, `data-lazy-src`, `data-original`, `srcset`, `data-srcset` and the `<source srcset>` of a surrounding `<picture>`, and drops the image when none of them has a URL.
+- **Star ratings drawn as icons now reach the markdown.** A `role="img"` element's `aria-label` (for example "4.6 stars out of 5 with 252 reviews") is written as text, so product listings keep their ratings next to the review counts.
 
 ## [0.7.11] - 2026-12-16
 

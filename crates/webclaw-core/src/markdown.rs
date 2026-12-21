@@ -207,6 +207,13 @@ fn write_node_to_md(
     }
 
     let tag = element.value().name();
+    if let Some(label) = image_role_label(element) {
+        out.push_str(label);
+        if element.text().all(|t| t.trim().is_empty()) {
+            return;
+        }
+        out.push(' ');
+    }
     match tag {
         // Headings
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
@@ -948,6 +955,16 @@ fn table_to_md(
 
     out.trim_end().to_string()
 }
+
+fn image_role_label<'a>(element: ElementRef<'a>) -> Option<&'a str> {
+    let el = element.value();
+    if matches!(el.name(), "img" | "svg") || el.attr("role") != Some("img") {
+        return None;
+    }
+    let label = el.attr("aria-label")?.trim();
+    (!label.is_empty()).then_some(label)
+}
+
 fn img_src(img: ElementRef<'_>, base_url: Option<&Url>) -> Option<String> {
     let el = img.value();
     let usable = |s: &&str| !s.is_empty() && !s.starts_with("data:") && !s.starts_with("blob:");
@@ -1072,6 +1089,21 @@ mod tests {
                 "https://shop.example/real.png",
                 "https://shop.example/l.webp",
             ]
+        );
+    }
+
+    #[test]
+    fn role_img_aria_label_becomes_text() {
+        let html = r#"<a href="/p/1#reviews"><div role="img" aria-label="4.22 stars out of 5 with 23 reviews"><svg role="img" aria-label="star"></svg><span>(23)</span></div></a>
+            <p><span role="img" aria-label="Rated 5 of 5"><svg></svg></span> Great</p>"#;
+        let (md, _, _) = convert_html(html, None);
+        assert!(
+            md.contains("[4.22 stars out of 5 with 23 reviews (23)](/p/1#reviews)"),
+            "{md}"
+        );
+        assert!(
+            md.contains("Rated 5 of 5 Great") && !md.contains("star "),
+            "{md}"
         );
     }
 

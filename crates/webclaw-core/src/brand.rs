@@ -488,6 +488,50 @@ mod tests {
     }
 
     #[test]
+    fn inline_svg_home_logo_becomes_data_uri() {
+        let html = r##"<html><body><header><nav>
+            <a href="/it" aria-label="Pagina iniziale"><svg viewBox="0 0 60 25" fill="#031323" aria-label="Logo Stripe"><path d="M0 0h60v25z"/></svg></a>
+            </nav></header>
+            <main><a href="/customers/x"><svg viewBox="0 0 9 9" aria-label="Customer logo"></svg></a></main>
+        </body></html>"##;
+        let brand = extract_brand(html, Some("https://stripe.com/it"));
+        let logo = brand.logo_url.expect("inline svg logo");
+        assert!(logo.starts_with("data:image/svg+xml,%3Csvg"), "{logo}");
+        assert!(
+            logo.contains("xmlns") && logo.contains("Logo%20Stripe"),
+            "{logo}"
+        );
+        assert!(brand.logos.iter().any(|l| l.kind == "svg" && l.url == logo));
+    }
+
+    #[test]
+    fn inline_svg_outside_chrome_needs_home_link() {
+        let html = r#"<main><a href="/customers/x"><svg viewBox="0 0 9 9" aria-label="Acme logo"></svg></a>
+            <a href="https://twitter.com/"><svg viewBox="0 0 9 9"></svg></a></main>"#;
+        let brand = extract_brand(html, Some("https://example.com"));
+        assert_eq!(brand.logo_url, None);
+        assert!(brand.logos.is_empty());
+    }
+
+    #[test]
+    fn inline_svg_section_links_are_not_home() {
+        for (href, home) in [
+            ("/", true),
+            ("/it", true),
+            ("/en-ca/", true),
+            ("https://example.com", true),
+            ("/blog", false),
+            ("/shop", false),
+            ("https://other.com/", false),
+        ] {
+            let html =
+                format!(r#"<main><a href="{href}"><svg viewBox="0 0 9 9"></svg></a></main>"#);
+            let brand = extract_brand(&html, Some("https://example.com/x"));
+            assert_eq!(brand.logo_url.is_some(), home, "{href}");
+        }
+    }
+
+    #[test]
     fn test_body_logo_grid_does_not_become_primary_brand_logo() {
         let html = r#"<html><body>
             <main>

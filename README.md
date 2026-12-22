@@ -85,6 +85,8 @@ brew install webclaw
 
 Download macOS, Linux, and Windows binaries from [GitHub Releases](https://github.com/0xMassi/webclaw/releases).
 
+The prebuilt CLI ships without the `browser` feature. For local Chrome rendering or network capture, add `--features browser` to the [Cargo install command](#cargo) for `webclaw-cli`. Run `webclaw --version` to check for `+browser`.
+
 #### Windows (x64)
 
 The prebuilt ZIP is the easiest installation and does not require Rust. On the

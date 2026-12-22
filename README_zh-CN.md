@@ -81,6 +81,8 @@ brew install webclaw
 
 从 [GitHub Releases](https://github.com/0xMassi/webclaw/releases) 下载 macOS、Linux 和 Windows 二进制文件。
 
+预编译的 CLI 未启用 `browser` 功能。如需用本地 Chrome 渲染网页或捕获网络请求，请在下方 [Cargo](#cargo) 安装 `webclaw-cli` 的命令中加上 `--features browser`。启用后，`webclaw --version` 会显示 `+browser`。
+
 ### Docker
 
 ```bash

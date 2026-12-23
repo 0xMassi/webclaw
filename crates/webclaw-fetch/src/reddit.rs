@@ -82,14 +82,53 @@ where
     Fut: std::future::Future<Output = Result<FetchResult, FetchError>>,
 {
     let page = to_page_url(url);
-    let mut resp = get(page.clone()).await?;
-    if is_human_check(&resp.html) {
-        resp = get(page.clone()).await?;
+    let Some(thread) = to_thread_url(&page) else {
+        return answered(&page, get).await;
+    };
+    if is_titled_thread(&page) {
+        let resp = answered(&page, get).await?;
+        let without_post = resp.status == 200 && !webclaw_core::reddit::is_page_html(&resp.html);
+        if !without_post || is_human_check(&resp.html) {
+            return Ok(resp);
+        }
     }
-    match challenge_url(&resp.html, &page) {
+    answered(&thread, get).await
+}
+
+async fn answered<F, Fut>(page: &str, get: &F) -> Result<FetchResult, FetchError>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<FetchResult, FetchError>>,
+{
+    let mut resp = get(page.to_string()).await?;
+    if is_human_check(&resp.html) {
+        resp = get(page.to_string()).await?;
+    }
+    match challenge_url(&resp.html, page) {
         Some(answer) => get(answer).await,
         None => Ok(resp),
     }
+}
+
+fn thread_position(url: &url::Url) -> Option<(usize, Vec<&str>)> {
+    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    let i = segments.iter().position(|s| *s == "comments")?;
+    (i + 1 < segments.len()).then_some((i, segments))
+}
+
+fn is_titled_thread(page: &str) -> bool {
+    url::Url::parse(page)
+        .is_ok_and(|url| thread_position(&url).is_some_and(|(i, segments)| i + 2 < segments.len()))
+}
+
+/// The `/comments/<id>` form of a thread URL. Reddit redirects it to the
+/// thread whatever its subreddit and title, while a `/r/<sub>/comments/<id>`
+/// URL with a missing or wrong title answers with a page without the post.
+fn to_thread_url(page: &str) -> Option<String> {
+    let mut url = url::Url::parse(page).ok()?;
+    let id = thread_position(&url).map(|(i, segments)| segments[i + 1].to_string())?;
+    url.set_path(&format!("/comments/{id}"));
+    Some(url.to_string())
 }
 
 /// The www.reddit.com page for any Reddit URL, without a `.json` or `.rss`
@@ -281,6 +320,28 @@ mod tests {
         assert!(!is_check(HUMAN_CHECK, "https://example.com/"));
         let post = format!("{HUMAN_CHECK}<shreddit-post post-title=\"x\"></shreddit-post>");
         assert!(!is_check(&post, SUB));
+    }
+
+    #[tokio::test]
+    async fn a_thread_link_without_its_title_or_subreddit_still_finds_the_post() {
+        let thread = "https://www.reddit.com/comments/abc";
+        let post = r#"<shreddit-post post-title="Hello" id="t3_abc"></shreddit-post>"#;
+        let empty = "<html><body>r/rust</body></html>";
+        for (url, asked) in [
+            ("https://www.reddit.com/r/rust/comments/abc/", vec![thread]),
+            ("https://www.reddit.com/comments/abc", vec![thread]),
+            (
+                "https://www.reddit.com/r/wrong/comments/abc/hello/",
+                vec!["https://www.reddit.com/r/wrong/comments/abc/hello/", thread],
+            ),
+        ] {
+            let mut answers = vec![Ok(response(429, ""))];
+            answers.extend(asked.iter().skip(1).map(|_| Ok(response(200, empty))));
+            answers.push(Ok(response(200, post)));
+            let (resp, seen) = fetch_in_order(url, answers).await;
+            assert_eq!((resp.html.as_str(), resp.url.as_str()), (post, url));
+            assert_eq!(seen[1..], asked[..], "{url}");
+        }
     }
 
     #[tokio::test]

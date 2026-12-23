@@ -5,6 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+- **Brand extraction no longer returns escaped or partial font names.** Font names written with CSS escapes come back as plain text (`Source Sans 3`, `Söhne`), names inside entity-escaped styles are read correctly, and leftover fragments such as stray quotes, entities or font-service URL parameters are no longer listed as fonts.
+
 ## [0.7.11] - 2026-12-16
 
 ### Added

@@ -39,27 +39,15 @@ pub(super) fn extract_font_name_from_url(url: &str) -> Option<String> {
     }
 }
 
-/// Extract font family names from a Google Fonts CSS URL.
-/// e.g., `https://fonts.googleapis.com/css2?family=Inter:wght@400;700&family=Roboto+Mono`
 pub(super) fn extract_google_fonts_from_url(url: &str) -> Vec<String> {
-    let mut fonts = Vec::new();
-    for part in url.split('&') {
-        let family = if let Some(rest) = part.strip_prefix("family=") {
-            rest
-        } else if let Some(rest) = part.split("family=").nth(1) {
-            rest
-        } else {
-            continue;
-        };
-        // Take everything before `:` (weight/style specs)
-        let name = family.split(':').next().unwrap_or(family);
-        // Replace + with space
-        let clean = name.replace('+', " ");
-        if !clean.is_empty() {
-            fonts.push(clean);
-        }
-    }
-    fonts
+    let query = url.split_once('?').map_or(url, |(_, q)| q);
+    url::form_urlencoded::parse(query.as_bytes())
+        .filter(|(key, _)| key == "family")
+        .filter_map(|(_, family)| {
+            let name = family.split(':').next().unwrap_or("").trim();
+            (!name.is_empty()).then(|| name.to_string())
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -170,14 +158,10 @@ pub(super) fn parse_font_shorthand_family(value: &str) -> Option<String> {
     }
 }
 
-/// Filter out junk font names: CSS variables, hex hashes (Next.js font optimization),
-/// single-character names, and other non-human-readable values.
 pub(super) fn is_junk_font_name(name: &str) -> bool {
-    // CSS variable references: var(--font-mono)
     if name.starts_with("var(") {
         return true;
     }
-    // Hex hash strings (Next.js font optimization): "5b01f339abf2f1a5"
     if name.len() >= 8 && name.chars().all(|c| c.is_ascii_hexdigit()) {
         return true;
     }
@@ -188,12 +172,9 @@ pub(super) fn is_junk_font_name(name: &str) -> bool {
     {
         return true;
     }
-    // Too short to be a real font name
     if name.len() < 3 {
         return true;
     }
-    // Third-party rendering libraries and icon fonts overwhelm app shells
-    // like claude.com/openai.com but are not product typography.
     if name.contains("katex")
         || name.contains("open dyslexic")
         || name.contains("opendyslexic")
@@ -208,37 +189,73 @@ pub(super) fn is_junk_font_name(name: &str) -> bool {
     {
         return true;
     }
-    // Malformed shorthand leftovers and CSS-internal values.
-    if name.contains(')')
-        || name.contains('!')
-        || name.contains('/')
+    if name.contains([
+        '!', '/', '"', '&', '?', '=', '%', '$', '(', ')', '{', '}', '[', ']', '<', '>', '\n',
+    ]) || name.contains("font-family")
+        || name.contains("' ")
         || name.contains("px ")
         || name.contains("rem ")
         || name.contains("em ")
     {
         return true;
     }
-    // Starts with underscore or double dash (CSS internals)
     if name.starts_with('_') || name.starts_with("--") {
         return true;
     }
     false
 }
 
-/// Split a font-family CSS value into individual font names.
-/// Handles both quoted and unquoted names.
 pub(super) fn split_font_families(value: &str) -> Vec<String> {
     value
         .split(',')
         .map(|s| {
-            s.trim()
-                .trim_matches('"')
-                .trim_matches('\'')
-                .trim()
+            unescape_css(s.trim())
+                .trim_matches(|c: char| c == '"' || c == '\'' || c == '\\' || c.is_whitespace())
                 .to_string()
         })
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+fn unescape_css(value: &str) -> String {
+    if !value.contains('\\') {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let mut hex = String::new();
+        while hex.len() < 6 {
+            match chars.peek() {
+                Some(h) if h.is_ascii_hexdigit() => {
+                    hex.push(*h);
+                    chars.next();
+                }
+                _ => break,
+            }
+        }
+        if hex.is_empty() {
+            match chars.next() {
+                Some('\n') | None => out.push('\\'),
+                Some(other) => out.push(other),
+            }
+            continue;
+        }
+        if chars.peek().is_some_and(|w| w.is_whitespace()) {
+            chars.next();
+        }
+        let decoded = u32::from_str_radix(&hex, 16)
+            .ok()
+            .filter(|&cp| cp != 0)
+            .and_then(char::from_u32)
+            .unwrap_or('\u{FFFD}');
+        out.push(decoded);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------

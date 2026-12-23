@@ -9,6 +9,8 @@ use scraper::Html;
 use serde::Serialize;
 use url::Url;
 
+use crate::llm::decode_html_entities;
+
 mod colors;
 mod fonts;
 mod media;
@@ -135,20 +137,15 @@ struct CssDecl {
     value: String,
 }
 
-/// Collect all CSS from <style> blocks, style="" attributes, CSS custom
-/// properties, Tailwind arbitrary values, and meta theme-color.
 fn collect_css(doc: &Html) -> Vec<CssDecl> {
     let mut decls = Vec::new();
 
-    // <style> blocks
     for el in doc.select(selector!("style")) {
-        let text: String = el.text().collect();
+        let text = decode_html_entities(&el.text().collect::<String>());
         parse_declarations(&text, &mut decls);
-        // Also extract CSS custom properties (--brand-color: #xxx)
         parse_css_variables(&text, &mut decls);
     }
 
-    // Inline style="" attributes on all elements
     for el in doc.select(selector!("[style]")) {
         if let Some(style) = el.value().attr("style") {
             parse_declarations(style, &mut decls);
@@ -156,14 +153,12 @@ fn collect_css(doc: &Html) -> Vec<CssDecl> {
         }
     }
 
-    // Tailwind arbitrary color values from class attributes (bg-[#xxx], text-[#xxx])
     for el in doc.select(selector!("[class]")) {
         if let Some(class) = el.value().attr("class") {
             parse_tailwind_colors(class, &mut decls);
         }
     }
 
-    // <meta name="theme-color"> — mobile browser chrome color
     for el in doc.select(selector!("meta[name='theme-color']")) {
         if let Some(content) = el.value().attr("content") {
             decls.push(CssDecl {
@@ -173,7 +168,6 @@ fn collect_css(doc: &Html) -> Vec<CssDecl> {
         }
     }
 
-    // <link rel="preload" as="font"> — extract font family from href filename
     for el in doc.select(selector!("link[rel='preload'][as='font']")) {
         if let Some(href) = el.value().attr("href")
             && let Some(font_name) = extract_font_name_from_url(href)
@@ -185,7 +179,6 @@ fn collect_css(doc: &Html) -> Vec<CssDecl> {
         }
     }
 
-    // <link rel="stylesheet"> with Google Fonts — extract family from URL
     for el in doc.select(selector!("link[rel='stylesheet']")) {
         if let Some(href) = el.value().attr("href")
             && (href.contains("fonts.googleapis.com") || href.contains("fonts.bunny.net"))
@@ -797,5 +790,60 @@ mod tests {
             brand.logo_url.as_deref(),
             Some("https://acme.example/images/logo.svg")
         );
+    }
+
+    #[test]
+    fn fonts_decode_entity_escaped_style_blocks() {
+        let html = r#"<html><head><style>body{font-family:&quot;Inter&quot;,sans-serif}h1{font-family:Source Sans\ 3}</style></head><body><h1>x</h1></body></html>"#;
+        let brand = extract_brand(html, None);
+        let mut fonts = brand.fonts.clone();
+        fonts.sort();
+        assert_eq!(
+            fonts,
+            vec!["Inter".to_string(), "Source Sans 3".to_string()]
+        );
+    }
+
+    #[test]
+    fn font_names_unescape_css_and_trim_stray_quotes() {
+        use fonts::split_font_families;
+        assert_eq!(
+            split_font_families(r"Source Sans\ 3"),
+            vec!["Source Sans 3"]
+        );
+        assert_eq!(
+            split_font_families(r"S\f6hne, serif"),
+            vec!["Söhne", "serif"]
+        );
+        assert_eq!(split_font_families(r"S\0000f6 hne"), vec!["Söhne"]);
+        assert_eq!(split_font_families("\"Inter"), vec!["Inter"]);
+        assert_eq!(split_font_families("'Inter\\'"), vec!["Inter"]);
+    }
+
+    #[test]
+    fn font_names_reject_entity_and_url_fragments() {
+        use fonts::is_junk_font_name;
+        for junk in [
+            "&quot",
+            "&#x27",
+            "css2?family=inter",
+            "700&subset=latin",
+            "lato%3a400",
+            "font-family: inter",
+            "inter' sans",
+            "a{b}",
+        ] {
+            assert!(is_junk_font_name(junk), "{junk} should be junk");
+        }
+        assert!(!is_junk_font_name("source sans 3"));
+        assert!(!is_junk_font_name("söhne"));
+    }
+
+    #[test]
+    fn google_fonts_url_decodes_percent_encoded_families() {
+        let fonts = extract_google_fonts_from_url(
+            "https://fonts.googleapis.com/css?family=Lato%3A400%2C700&subset=latin",
+        );
+        assert_eq!(fonts, vec!["Lato".to_string()]);
     }
 }

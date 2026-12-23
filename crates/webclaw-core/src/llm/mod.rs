@@ -11,6 +11,8 @@ mod links;
 mod metadata;
 mod sanitize;
 
+pub(crate) use sanitize::decode_html_entities;
+
 use std::fmt::Write as _;
 use std::io;
 

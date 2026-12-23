@@ -370,8 +370,8 @@ fn extract_uncancelled(
     })
 }
 
-/// Every link a reader can follow on the page, for crawlers: `<a href>`
-/// targets resolved against `base_url`, http(s) only, fragments removed,
+/// Every link a reader can follow on the page, for crawlers: `<a href>` and
+/// image-map `<area href>` targets resolved against `base_url`, http(s) only, fragments removed,
 /// deduplicated, in document order. Links inside elements a browser does not
 /// render (`hidden`, `display:none`, `<template>`) are left out.
 pub fn page_links(html: &str, base_url: &str) -> Vec<String> {
@@ -393,7 +393,7 @@ pub fn page_links(html: &str, base_url: &str) -> Vec<String> {
         .collect()
 }
 
-static ANCHORS: std::sync::LazyLock<scraper::Selector> = static_selector!("a[href]");
+static ANCHORS: std::sync::LazyLock<scraper::Selector> = static_selector!("a[href], area[href]");
 
 /// A link on a page with the words a reader sees on and around it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -413,7 +413,7 @@ const ANCHOR_CONTEXT_LINKS: usize = 10_000;
 /// The links [`page_links`] would take, each with its text and surrounding
 /// words: one entry per distinct target, text and context, so a target
 /// linked from several places can come more than once. Past the first
-/// 10,000 `<a href>` of a page, each new target comes once, without text or
+/// 10,000 links of a page, each new target comes once, without text or
 /// context.
 pub fn page_anchors(html: &str, base_url: &str) -> Vec<Anchor> {
     const BLOCKS: &[&str] = &[
@@ -469,7 +469,10 @@ pub fn page_anchors(html: &str, base_url: &str) -> Vec<Anchor> {
         targets.insert(href.clone());
         let anchor = Anchor {
             href,
-            text: squash(a.text()),
+            text: match a.value().name() {
+                "area" => squash(a.value().attr("alt").into_iter()),
+                _ => squash(a.text()),
+            },
             context: a
                 .ancestors()
                 .filter_map(scraper::ElementRef::wrap)
@@ -609,6 +612,28 @@ mod tests {
                 "https://example.com/start/docs/intro",
                 "https://other.test/x",
             ]
+        );
+    }
+
+    #[test]
+    fn image_map_areas_are_links() {
+        let html = "<map name=nav><area shape=rect coords='0,0,9,9' href='books.html' alt='Books'>\
+            <area shape=default nohref></map><img usemap='#nav' src=nav.gif>\
+            <a href='/faq.html'>FAQ</a>";
+        assert_eq!(
+            page_links(html, "https://example.com/"),
+            [
+                "https://example.com/books.html",
+                "https://example.com/faq.html"
+            ]
+        );
+        assert_eq!(
+            page_anchors(html, "https://example.com/")[0],
+            Anchor {
+                href: "https://example.com/books.html".into(),
+                text: "Books".into(),
+                context: String::new(),
+            }
         );
     }
 

@@ -786,6 +786,14 @@ mod tests {
             extract_font_name_from_url("/fonts/JetBrainsMono-Bold.woff2"),
             Some("JetBrainsMono".to_string())
         );
+        assert_eq!(
+            extract_font_name_from_url("/assets/Sohne-lxja1gkt.woff2"),
+            Some("Sohne".into())
+        );
+        assert_eq!(
+            extract_font_name_from_url("/assets/Source-Serif4.woff2"),
+            Some("Source Serif4".into())
+        );
     }
 
     #[test]

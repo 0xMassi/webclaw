@@ -89,7 +89,7 @@ Add this one block to your client's `mcpServers` config — it's identical to wh
 
 ## MCP Tools
 
-After setup, your AI agent has access to these 12 tools:
+After setup, your AI agent has access to these 14 tools:
 
 | Tool | What it does | API key needed? |
 |------|-------------|-----------------|
@@ -103,10 +103,12 @@ After setup, your AI agent has access to these 12 tools:
 | **diff** | Track content changes | No |
 | **brand** | Extract brand identity | No |
 | **research** | Deep multi-page research | Yes |
-| **list_extractors** | List the built-in vertical extractors | No |
-| **vertical_scrape** | Scrape with a built-in vertical extractor | No |
+| **research_status** | Check a research job | Yes |
+| **select** | Pick values from a page with CSS or XPath | No |
+| **screenshot** | Capture a page as an image or PDF, in a `browser` build | No |
+| **usage** | Show the account's credit balance | Yes |
 
-**8 of the 12 tools need no API key** and fetch pages locally.
+**8 of the 14 tools need no API key** and fetch pages locally.
 
 ## Supported Tools
 

@@ -571,8 +571,6 @@ Find it on [skills.sh](https://www.skills.sh/0xMassi/webclaw-skill/webclaw).
 | `search` | Search the web and scrape results | Hosted API |
 | `research` | Multi-source research workflow | Hosted API |
 | `usage` | Show the cloud account's plan and credit balance | Hosted API |
-| `list_extractors` | List the site-specific extractors and the URLs each one handles | Yes |
-| `vertical_scrape` | Run a site-specific extractor and return typed JSON for that site | Yes, bot-protected sites need `WEBCLAW_API_KEY` |
 
 ---
 

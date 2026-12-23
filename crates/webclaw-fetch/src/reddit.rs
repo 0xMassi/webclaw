@@ -66,11 +66,12 @@ where
 {
     let mut resp = match get(to_feed_url(url)).await {
         Ok(feed) if !feed_refused(&feed) => feed,
-        // A feed is optional. A transport failure there does not establish
-        // whether the original page is available.
         Ok(_) | Err(FetchError::Request(_)) => page(url, &get).await?,
         Err(error) => return Err(error),
     };
+    if is_human_check(&resp.html) {
+        resp.status = 403;
+    }
     resp.url = url.to_string();
     Ok(resp)
 }
@@ -81,11 +82,53 @@ where
     Fut: std::future::Future<Output = Result<FetchResult, FetchError>>,
 {
     let page = to_page_url(url);
-    let resp = get(page.clone()).await?;
-    match challenge_url(&resp.html, &page) {
+    let Some(thread) = to_thread_url(&page) else {
+        return answered(&page, get).await;
+    };
+    if is_titled_thread(&page) {
+        let resp = answered(&page, get).await?;
+        let without_post = resp.status == 200 && !webclaw_core::reddit::is_page_html(&resp.html);
+        if !without_post || is_human_check(&resp.html) {
+            return Ok(resp);
+        }
+    }
+    answered(&thread, get).await
+}
+
+async fn answered<F, Fut>(page: &str, get: &F) -> Result<FetchResult, FetchError>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<FetchResult, FetchError>>,
+{
+    let mut resp = get(page.to_string()).await?;
+    if is_human_check(&resp.html) {
+        resp = get(page.to_string()).await?;
+    }
+    match challenge_url(&resp.html, page) {
         Some(answer) => get(answer).await,
         None => Ok(resp),
     }
+}
+
+fn thread_position(url: &url::Url) -> Option<(usize, Vec<&str>)> {
+    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    let i = segments.iter().position(|s| *s == "comments")?;
+    (i + 1 < segments.len()).then_some((i, segments))
+}
+
+fn is_titled_thread(page: &str) -> bool {
+    url::Url::parse(page)
+        .is_ok_and(|url| thread_position(&url).is_some_and(|(i, segments)| i + 2 < segments.len()))
+}
+
+/// The `/comments/<id>` form of a thread URL. Reddit redirects it to the
+/// thread whatever its subreddit and title, while a `/r/<sub>/comments/<id>`
+/// URL with a missing or wrong title answers with a page without the post.
+fn to_thread_url(page: &str) -> Option<String> {
+    let mut url = url::Url::parse(page).ok()?;
+    let id = thread_position(&url).map(|(i, segments)| segments[i + 1].to_string())?;
+    url.set_path(&format!("/comments/{id}"));
+    Some(url.to_string())
 }
 
 /// The www.reddit.com page for any Reddit URL, without a `.json` or `.rss`
@@ -107,6 +150,17 @@ pub fn to_page_url(url: &str) -> String {
     let _ = parsed.set_scheme("https");
     let _ = parsed.set_host(Some("www.reddit.com"));
     parsed.to_string()
+}
+
+/// True for Reddit's "Prove your humanity" page, which arrives as HTTP 200.
+pub fn is_human_check(html: &str) -> bool {
+    html.contains("<title>Reddit - Prove your humanity</title>")
+        && !webclaw_core::reddit::is_page_html(html)
+}
+
+/// True when `html` is one of Reddit's checks instead of a page.
+pub(crate) fn is_check(html: &str, url: &str) -> bool {
+    is_reddit_url(url) && (is_human_check(html) || challenge_url(html, url).is_some())
 }
 
 /// True for the URL that answers Reddit's script check.
@@ -203,6 +257,91 @@ mod tests {
         )
         .await;
         assert_eq!((resp.status, resp.html.as_str()), (200, page));
+    }
+
+    const HUMAN_CHECK: &str = "<html><head><title>Reddit - Prove your humanity</title></head><body><h1>Prove your humanity</h1></body></html>";
+
+    async fn fetch_in_order(
+        url: &str,
+        answers: Vec<Result<FetchResult, FetchError>>,
+    ) -> (FetchResult, Vec<String>) {
+        let asked = std::sync::Mutex::new(Vec::new());
+        let answers = std::sync::Mutex::new(answers.into_iter());
+        let resp = fetch(url, |at: String| {
+            asked.lock().unwrap().push(at);
+            let next = answers.lock().unwrap().next().expect("one fetch too many");
+            async move { next }
+        })
+        .await
+        .unwrap();
+        (resp, asked.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_human_check_is_asked_again_with_the_cookies_it_set() {
+        let page = r#"<html><shreddit-post permalink="/r/PlugInSolarUK/comments/a/x/"></shreddit-post></html>"#;
+        let (resp, asked) = fetch_in_order(
+            SUB,
+            vec![
+                Ok(response(429, "")),
+                Ok(response(200, HUMAN_CHECK)),
+                Ok(response(200, SHELL)),
+                Ok(response(200, page)),
+            ],
+        )
+        .await;
+        assert_eq!((resp.status, resp.html.as_str()), (200, page));
+        assert_eq!(asked, [SUB_FEED, SUB, SUB, ANSWER]);
+    }
+
+    #[tokio::test]
+    async fn a_human_check_that_stays_is_a_403_not_a_page() {
+        for answers in [
+            vec![
+                Ok(response(404, "")),
+                Ok(response(200, HUMAN_CHECK)),
+                Ok(response(200, HUMAN_CHECK)),
+            ],
+            vec![
+                Ok(response(404, "")),
+                Ok(response(200, SHELL)),
+                Ok(response(200, HUMAN_CHECK)),
+            ],
+        ] {
+            let (resp, _) = fetch_in_order(SUB, answers).await;
+            assert_eq!((resp.status, resp.url.as_str()), (403, SUB));
+        }
+    }
+
+    #[test]
+    fn checks_are_told_apart_from_pages_that_mention_them() {
+        assert!(is_check(HUMAN_CHECK, SUB));
+        assert!(is_check(SHELL, SUB));
+        assert!(!is_check(HUMAN_CHECK, "https://example.com/"));
+        let post = format!("{HUMAN_CHECK}<shreddit-post post-title=\"x\"></shreddit-post>");
+        assert!(!is_check(&post, SUB));
+    }
+
+    #[tokio::test]
+    async fn a_thread_link_without_its_title_or_subreddit_still_finds_the_post() {
+        let thread = "https://www.reddit.com/comments/abc";
+        let post = r#"<shreddit-post post-title="Hello" id="t3_abc"></shreddit-post>"#;
+        let empty = "<html><body>r/rust</body></html>";
+        for (url, asked) in [
+            ("https://www.reddit.com/r/rust/comments/abc/", vec![thread]),
+            ("https://www.reddit.com/comments/abc", vec![thread]),
+            (
+                "https://www.reddit.com/r/wrong/comments/abc/hello/",
+                vec!["https://www.reddit.com/r/wrong/comments/abc/hello/", thread],
+            ),
+        ] {
+            let mut answers = vec![Ok(response(429, ""))];
+            answers.extend(asked.iter().skip(1).map(|_| Ok(response(200, empty))));
+            answers.push(Ok(response(200, post)));
+            let (resp, seen) = fetch_in_order(url, answers).await;
+            assert_eq!((resp.html.as_str(), resp.url.as_str()), (post, url));
+            assert_eq!(seen[1..], asked[..], "{url}");
+        }
     }
 
     #[tokio::test]

@@ -46,6 +46,15 @@ pub fn convert(
     base_url: Option<&Url>,
     exclude: &HashSet<NodeId>,
 ) -> (String, String, ConvertedAssets) {
+    convert_tree(element, base_url, exclude, false)
+}
+
+pub(crate) fn convert_tree(
+    element: ElementRef<'_>,
+    base_url: Option<&Url>,
+    exclude: &HashSet<NodeId>,
+    keep_root: bool,
+) -> (String, String, ConvertedAssets) {
     let mut assets = ConvertedAssets {
         links: Vec::new(),
         images: Vec::new(),
@@ -54,13 +63,16 @@ pub fn convert(
 
     let md = {
         let _noise = noise::cache_scope();
+        if keep_root {
+            noise::keep(element);
+        }
         let mut buf = MdBuf::with_capacity(4096);
         let mut ctx = MdCtx {
             base_url,
             assets: &mut assets,
             exclude,
         };
-        write_node_to_md(element, &mut ctx, 0, 0, false, &mut buf);
+        write_node_to_md(element, &mut ctx, 0, 0, keep_root, &mut buf);
         buf.into_string()
     };
     let (lines, _) = split_code(&md);
@@ -195,6 +207,13 @@ fn write_node_to_md(
     }
 
     let tag = element.value().name();
+    if let Some(label) = image_role_label(element) {
+        out.push_str(label);
+        if element.text().all(|t| t.trim().is_empty()) {
+            return;
+        }
+        out.push(' ');
+    }
     match tag {
         // Headings
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
@@ -244,39 +263,9 @@ fn write_node_to_md(
             }
         }
 
-        // Images — handle lazy loading (data-src), srcset, and skip base64/blob
         "img" => {
             let alt = element.value().attr("alt").unwrap_or("").to_string();
-
-            // Resolve src: prefer src, fall back to data-src (lazy loading),
-            // then data-lazy-src, data-original (common lazy load patterns)
-            let raw_src = element
-                .value()
-                .attr("src")
-                .or_else(|| element.value().attr("data-src"))
-                .or_else(|| element.value().attr("data-lazy-src"))
-                .or_else(|| element.value().attr("data-original"))
-                .unwrap_or("");
-
-            // Skip base64 data URIs and blob URLs (they bloat markdown)
-            let src = if raw_src.starts_with("data:") || raw_src.starts_with("blob:") {
-                String::new()
-            } else {
-                resolve_url(raw_src, ctx.base_url)
-            };
-
-            // Try srcset for better resolution image
-            let src = if src.is_empty() {
-                // No src found, try srcset
-                element
-                    .value()
-                    .attr("srcset")
-                    .and_then(pick_best_srcset)
-                    .map(|s| resolve_url(&s, ctx.base_url))
-                    .unwrap_or_default()
-            } else {
-                src
-            };
+            let src = img_src(element, ctx.base_url).unwrap_or_default();
 
             if !src.is_empty() {
                 ctx.assets.images.push(Image {
@@ -966,6 +955,47 @@ fn table_to_md(
 
     out.trim_end().to_string()
 }
+
+fn image_role_label<'a>(element: ElementRef<'a>) -> Option<&'a str> {
+    let el = element.value();
+    if matches!(el.name(), "img" | "svg") || el.attr("role") != Some("img") {
+        return None;
+    }
+    let label = el.attr("aria-label")?.trim();
+    (!label.is_empty()).then_some(label)
+}
+
+fn img_src(img: ElementRef<'_>, base_url: Option<&Url>) -> Option<String> {
+    let el = img.value();
+    let usable = |s: &&str| !s.is_empty() && !s.starts_with("data:") && !s.starts_with("blob:");
+    let from_attr = ["src", "data-src", "data-lazy-src", "data-original"]
+        .iter()
+        .filter_map(|a| el.attr(a))
+        .map(str::trim)
+        .find(usable)
+        .map(str::to_string);
+    let from_srcset = || {
+        ["srcset", "data-srcset"]
+            .iter()
+            .filter_map(|a| el.attr(a))
+            .find_map(pick_best_srcset)
+    };
+    let from_picture = || {
+        let picture = img.parent().and_then(ElementRef::wrap)?;
+        if picture.value().name() != "picture" {
+            return None;
+        }
+        picture
+            .children()
+            .filter_map(ElementRef::wrap)
+            .filter(|c| c.value().name() == "source")
+            .filter_map(|c| c.value().attr("srcset").or(c.value().attr("data-srcset")))
+            .find_map(pick_best_srcset)
+    };
+    let url = from_attr.or_else(from_srcset).or_else(from_picture)?;
+    Some(resolve_url(&url, base_url))
+}
+
 /// Collect images and links from a noise element without adding text to markdown.
 /// This preserves valuable metadata (links, images) from nav/header/footer
 /// that would otherwise be completely lost.
@@ -974,30 +1004,32 @@ fn collect_assets_from_noise(
     base_url: Option<&Url>,
     assets: &mut ConvertedAssets,
 ) {
-    // Collect images with alt text
     for img in element.select(&IMG_ALT_SELECTOR) {
         let alt = img.value().attr("alt").unwrap_or("").to_string();
-        let src = img
-            .value()
-            .attr("src")
-            .map(|s| resolve_url(s, base_url))
-            .unwrap_or_default();
+        let src = img_src(img, base_url).unwrap_or_default();
         if !src.is_empty() && !alt.is_empty() {
             assets.images.push(Image { alt, src });
         }
     }
 
-    // Collect links
     for link in element.select(&A_HREF_SELECTOR) {
-        let href = link
-            .value()
-            .attr("href")
-            .map(|h| resolve_url(h, base_url))
-            .unwrap_or_default();
+        let raw = link.value().attr("href").unwrap_or_default().trim();
+        if raw.is_empty() || raw.starts_with('#') {
+            continue;
+        }
+        let href = resolve_url(raw, base_url);
         let text: String = link.text().collect::<String>().trim().to_string();
-        if !href.is_empty() && !text.is_empty() && href.starts_with("http") {
+        if !text.is_empty() && is_followable(&href) {
             assets.links.push(Link { text, href });
         }
+    }
+}
+
+fn is_followable(href: &str) -> bool {
+    match Url::parse(href) {
+        Ok(url) => matches!(url.scheme(), "http" | "https"),
+        Err(url::ParseError::RelativeUrlWithoutBase) => true,
+        Err(_) => false,
     }
 }
 
@@ -1039,6 +1071,40 @@ mod tests {
         assert!(!md.contains("---"));
         assert!(md.len() < html.len());
         assert!(md.contains('v'));
+    }
+
+    #[test]
+    fn img_without_src_never_resolves_to_page_url() {
+        let page = "https://shop.example/product/1";
+        let html = r#"<img alt="a"><img src="" alt="b"><img src=" " data-src="/lazy.png">
+            <img src="data:image/gif;base64,R0lG" data-src="/real.png">
+            <picture><source srcset="/s.webp 1x, /l.webp 2x" type="image/webp"><img alt=""></picture>"#;
+        let (md, _, assets) = convert_html(html, Some(page));
+        assert!(!md.contains(&format!("]({page})")), "{md}");
+        let srcs: Vec<_> = assets.images.iter().map(|i| i.src.as_str()).collect();
+        assert_eq!(
+            srcs,
+            [
+                "https://shop.example/lazy.png",
+                "https://shop.example/real.png",
+                "https://shop.example/l.webp",
+            ]
+        );
+    }
+
+    #[test]
+    fn role_img_aria_label_becomes_text() {
+        let html = r#"<a href="/p/1#reviews"><div role="img" aria-label="4.22 stars out of 5 with 23 reviews"><svg role="img" aria-label="star"></svg><span>(23)</span></div></a>
+            <p><span role="img" aria-label="Rated 5 of 5"><svg></svg></span> Great</p>"#;
+        let (md, _, _) = convert_html(html, None);
+        assert!(
+            md.contains("[4.22 stars out of 5 with 23 reviews (23)](/p/1#reviews)"),
+            "{md}"
+        );
+        assert!(
+            md.contains("Rated 5 of 5 Great") && !md.contains("star "),
+            "{md}"
+        );
     }
 
     #[test]
@@ -1401,6 +1467,19 @@ mod tests {
         let (_, plain, _) = convert_html(&html, None);
 
         assert_eq!(plain, format!("Before\n\n\n{code}\n\n\nAfter"));
+    }
+
+    #[test]
+    fn plain_text_drops_link_targets_with_brackets_or_parentheses() {
+        assert_eq!(
+            strip_markdown(
+                "Text[[1]](#cite_note-1) and [Mars](https://x.org/wiki/Mars_(planet)) end ![a](b_(c).png) [x] (y) [[z"
+            ),
+            "Text[1] and Mars end a [x] (y) [[z"
+        );
+        assert_eq!(strip_markdown("[![logo](l.png)](/)"), "logo");
+        let (md, plain, _) = convert_html(r#"<p><a href="/x">one<br>two</a></p>"#, None);
+        assert!(!plain.contains("](/x)"), "{md:?} -> {plain:?}");
     }
 
     #[test]

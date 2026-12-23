@@ -1,6 +1,8 @@
 //! Brand name, logo, favicon, and OG image extraction from the HTML DOM.
 
-use scraper::Html;
+use std::fmt::Write as _;
+
+use scraper::{ElementRef, Html};
 use url::Url;
 
 use crate::text::{contains_ascii_ci, ends_with_ascii_ci};
@@ -23,9 +25,7 @@ pub(super) fn find_logo(doc: &Html, base_url: Option<&Url>) -> Option<String> {
         }
     }
 
-    // Strategy 2: <a href="/"> containing an <img> (homepage link with image)
     for el in doc.select(selector!("a[href='/'] img, a[href] img")) {
-        // Check if parent <a> links to homepage
         if let Some(parent) = el.parent().and_then(|p| p.value().as_element()) {
             let href = parent.attr("href").unwrap_or("");
             if (href == "/" || href.ends_with(".com") || href.ends_with(".com/"))
@@ -36,7 +36,77 @@ pub(super) fn find_logo(doc: &Html, base_url: Option<&Url>) -> Option<String> {
         }
     }
 
+    inline_svg_logo(doc, base_url)
+}
+
+const MAX_INLINE_SVG_LOGO_BYTES: usize = 32 * 1024;
+
+fn inline_svg_logo(doc: &Html, base_url: Option<&Url>) -> Option<String> {
+    for svg in doc.select(selector!(
+        "header svg[viewBox], nav svg[viewBox], a svg[viewBox]"
+    )) {
+        let mut ancestors = svg.ancestors().filter_map(ElementRef::wrap);
+        let Some(link) = ancestors.clone().take(3).find(|e| e.value().name() == "a") else {
+            continue;
+        };
+        let in_chrome = ancestors.any(|e| matches!(e.value().name(), "header" | "nav"));
+        let says_logo = [svg, link].iter().any(|e| {
+            e.value()
+                .attrs()
+                .any(|(k, v)| !matches!(k, "href" | "d") && contains_ascii_ci(v, "logo"))
+        });
+        let home = link
+            .value()
+            .attr("href")
+            .is_some_and(|h| is_home_link(h, base_url));
+        if !(home || in_chrome && says_logo) {
+            continue;
+        }
+        let markup = svg.html();
+        if markup.len() <= MAX_INLINE_SVG_LOGO_BYTES {
+            return Some(svg_data_uri(&markup));
+        }
+    }
     None
+}
+
+fn is_home_link(href: &str, base_url: Option<&Url>) -> bool {
+    let href = href.trim();
+    let path = match base_url.map(|base| (base, base.join(href))) {
+        Some((base, Ok(url))) if url.host_str() == base.host_str() => url.path().to_string(),
+        Some(_) => return false,
+        None => href.to_string(),
+    };
+    if !path.starts_with('/') || path.starts_with("//") {
+        return false;
+    }
+    let path = path.trim_matches('/');
+    path.is_empty() || is_locale(path)
+}
+
+fn is_locale(segment: &str) -> bool {
+    let two_letters = |s: &str| s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic());
+    match segment.split_once(['-', '_']) {
+        Some((language, region)) => two_letters(language) && two_letters(region),
+        None => two_letters(segment),
+    }
+}
+
+fn svg_data_uri(markup: &str) -> String {
+    let markup = if markup.contains("xmlns=") {
+        markup.to_string()
+    } else {
+        markup.replacen("<svg", r#"<svg xmlns="http://www.w3.org/2000/svg""#, 1)
+    };
+    let mut uri = String::from("data:image/svg+xml,");
+    for b in markup.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~!$&'()*+,;=:@/".contains(&b) {
+            uri.push(b as char);
+        } else {
+            let _ = write!(uri, "%{b:02X}");
+        }
+    }
+    uri
 }
 
 // ---------------------------------------------------------------------------
@@ -140,7 +210,6 @@ pub(super) fn find_all_logos(doc: &Html, base_url: Option<&Url>) -> Vec<LogoVari
         }
     };
 
-    // Favicons (rel="icon", rel="shortcut icon")
     for el in doc.select(selector!("link[rel]")) {
         let rel = el.value().attr("rel").unwrap_or("");
         if let Some(href) = el.value().attr("href")
@@ -151,7 +220,6 @@ pub(super) fn find_all_logos(doc: &Html, base_url: Option<&Url>) -> Vec<LogoVari
         }
     }
 
-    // Apple touch icons
     for el in doc.select(selector!("link[rel='apple-touch-icon']")) {
         if let Some(href) = el.value().attr("href") {
             add(resolve_url(href, base_url), "apple-touch-icon");
@@ -163,8 +231,6 @@ pub(super) fn find_all_logos(doc: &Html, base_url: Option<&Url>) -> Vec<LogoVari
         }
     }
 
-    // Logo images in header/nav first. Product/customer logo grids elsewhere
-    // are common on SaaS sites and should not become the primary brand signal.
     for el in doc.select(selector!("header img, nav img")) {
         let class = el.value().attr("class").unwrap_or("");
         let id = el.value().attr("id").unwrap_or("");
@@ -178,24 +244,8 @@ pub(super) fn find_all_logos(doc: &Html, base_url: Option<&Url>) -> Vec<LogoVari
         }
     }
 
-    // Inline SVGs that look like logos (in header/nav, with viewBox)
-    for el in doc.select(selector!(
-        "header svg[viewBox], nav svg[viewBox], a svg[viewBox]"
-    )) {
-        // We can't return SVG content as a URL, but we can note it exists
-        if logos.iter().all(|l| l.kind != "svg") {
-            // Try to find if the SVG is wrapped in a link to homepage
-            if let Some(parent) = el.parent().and_then(|p| p.value().as_element())
-                && parent
-                    .attr("href")
-                    .is_some_and(|h| h == "/" || h.ends_with(".com") || h.ends_with(".com/"))
-            {
-                logos.push(LogoVariant {
-                    url: "(inline-svg)".to_string(),
-                    kind: "svg".to_string(),
-                });
-            }
-        }
+    if let Some(uri) = inline_svg_logo(doc, base_url) {
+        add(uri, "svg");
     }
 
     logos

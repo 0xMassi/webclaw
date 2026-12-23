@@ -534,7 +534,8 @@ pub fn is_cloudflare_challenge(html: &str, headers: &HeaderMap) -> bool {
 /// words and under 50 visible words in the whole body, so a thin page with a
 /// full menu is left alone), or little text (under 200 words) next to an
 /// empty app root (`<div id="root"></div>`) or a `<noscript>` asking for
-/// JavaScript. Bundle names alone never count, so server-rendered pages that
+/// JavaScript, or a main region that holds only loading placeholders.
+/// Bundle names alone never count, so server-rendered pages that
 /// also ship scripts are left alone.
 pub fn needs_js_rendering(word_count: usize, html: &str) -> bool {
     if !contains_ignore_case(html, "<script") {
@@ -542,6 +543,7 @@ pub fn needs_js_rendering(word_count: usize, html: &str) -> bool {
     }
     (word_count < 50 && webclaw_core::quality::visible_word_count(html) < 50)
         || (word_count < 200 && (has_empty_app_root(html) || noscript_asks_for_js(html)))
+        || webclaw_core::quality::main_is_placeholder(html)
 }
 
 pub(crate) fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
@@ -1743,6 +1745,16 @@ mod tests {
             5,
             "<html><body><p>Tiny static page.</p></body></html>"
         ));
+    }
+
+    #[test]
+    fn needs_js_rendering_flags_a_main_region_of_skeletons() {
+        let html = format!(
+            "<body><nav>{}</nav><main><h1>Results</h1>{}</main><script src='/a.js'></script></body>",
+            "<a href='/d'>Department</a> ".repeat(300),
+            "<span class='MuiSkeleton-root'></span>".repeat(12)
+        );
+        assert!(needs_js_rendering(302, &html));
     }
 
     #[test]

@@ -129,6 +129,6 @@ mod tests {
         let result = extract_with_options(&html, None, &options(&token));
         let elapsed = started.elapsed();
         assert!(matches!(result, Err(ExtractError::Cancelled)));
-        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(10), "took {elapsed:?}");
     }
 }

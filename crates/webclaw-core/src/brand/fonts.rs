@@ -9,7 +9,6 @@ use super::{CssDecl, FONT_SHORTHAND_FAMILY};
 pub(super) fn extract_font_name_from_url(url: &str) -> Option<String> {
     let filename = url.rsplit('/').next()?;
     let stem = filename.split('.').next()?;
-    // Clean up common suffixes: -Regular, -Bold, -Variable, -subset, etc.
     let clean = stem
         .split('-')
         .take_while(|part| {
@@ -29,6 +28,9 @@ pub(super) fn extract_font_name_from_url(url: &str) -> Option<String> {
                     | "woff2"
             )
         })
+        .enumerate()
+        .filter(|(i, part)| *i == 0 || !is_build_hash(part))
+        .map(|(_, part)| part)
         .collect::<Vec<_>>()
         .join(" ");
 
@@ -37,6 +39,15 @@ pub(super) fn extract_font_name_from_url(url: &str) -> Option<String> {
     } else {
         Some(clean)
     }
+}
+
+fn is_build_hash(part: &str) -> bool {
+    part.len() >= 6
+        && part
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && part.chars().any(|c| c.is_ascii_digit())
+        && part.chars().any(|c| c.is_ascii_lowercase())
 }
 
 pub(super) fn extract_google_fonts_from_url(url: &str) -> Vec<String> {

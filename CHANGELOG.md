@@ -16,6 +16,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - **Star ratings drawn as icons now reach the markdown.** A `role="img"` element's `aria-label` (for example "4.6 stars out of 5 with 252 reviews") is written as text, so product listings keep their ratings next to the review counts.
 - **Reddit thread links work without their title.** A link that stops at the post id, or carries an old title or another subreddit, now returns the thread instead of "no content found".
 - **Brand extraction finds inline SVG logos.** An `<svg>` inside a home link (including localized ones such as `/it`), or labelled as a logo in the header or navigation, becomes `logo_url` as a `data:image/svg+xml` URI. It replaces the old `(inline-svg)` placeholder in `logos`, and links to other sites no longer count as home links.
+- **Pages whose body is only loading placeholders are now rendered.** A shop page with a full menu around empty skeletons looked complete, so it came back without its products. It now counts as needing JavaScript.
+- **Font names no longer keep a build hash.** `Sohne-lxja1gkt.woff2` gives `Sohne`.
 
 ## [0.7.11] - 2026-12-16
 

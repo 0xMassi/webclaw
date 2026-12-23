@@ -45,6 +45,10 @@ pub fn visible_word_count(html: &str) -> usize {
 }
 
 fn visible_words(root: scraper::ElementRef<'_>) -> usize {
+    visible_tokens(root).count()
+}
+
+fn visible_tokens<'a>(root: scraper::ElementRef<'a>) -> impl Iterator<Item = &'a str> {
     const HIDDEN: [&str; 5] = ["script", "style", "noscript", "template", "svg"];
     root.descendants()
         .filter_map(|node| node.value().as_text().map(|text| (node, text)))
@@ -55,13 +59,13 @@ fn visible_words(root: scraper::ElementRef<'_>) -> usize {
                     .is_some_and(|e| HIDDEN.contains(&e.name()))
             })
         })
-        .map(|(_, text)| text.split_whitespace().count())
-        .sum()
+        .flat_map(|(_, text)| text.split_whitespace())
 }
 
 /// Whether the page's main region still shows loading placeholders where its
 /// content belongs: at least three skeleton or `aria-busy` elements next to
-/// under 50 visible words. Menus around the region do not count as content.
+/// under 50 visible words, not counting "Loading" labels. Menus around the
+/// region do not count as content.
 pub fn main_is_placeholder(html: &str) -> bool {
     if !crate::text::contains_any_ascii_ci(html, &["skeleton", "aria-busy"]) {
         return false;
@@ -70,7 +74,16 @@ pub fn main_is_placeholder(html: &str) -> bool {
     let Some(main) = document.select(&MAIN_SELECTOR).next() else {
         return false;
     };
-    main.select(&PLACEHOLDER_SELECTOR).take(3).count() == 3 && visible_words(main) < 50
+    main.select(&PLACEHOLDER_SELECTOR).take(3).count() == 3
+        && visible_tokens(main)
+            .filter(|word| {
+                !word
+                    .trim_end_matches(['.', '…'])
+                    .eq_ignore_ascii_case("loading")
+            })
+            .take(50)
+            .count()
+            < 50
 }
 
 /// Empty output is intentional only when the caller selected a DOM scope.
@@ -221,6 +234,10 @@ mod tests {
         let page = |main: &str| format!("<body>{menu}<main>{main}</main></body>");
         assert!(main_is_placeholder(&page(&format!(
             "<h1>Search results</h1>{bones}"
+        ))));
+        assert!(main_is_placeholder(&page(&format!(
+            "<h1>Search results</h1>{bones}{}",
+            "<i>Loading...</i> ".repeat(80)
         ))));
         assert!(!main_is_placeholder(&page(&format!(
             "<p>{}</p>{bones}",

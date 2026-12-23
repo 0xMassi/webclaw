@@ -98,18 +98,15 @@ Three binaries: `webclaw` (CLI), `webclaw-mcp` (MCP server), `webclaw-server` (R
 ### MCP Server (`webclaw-mcp`)
 - `main.rs` + `server.rs` + `server/` (`config.rs`, `formatting.rs`, `research_store.rs`) + `tools.rs` + `handshake_guard.rs` + `hosted.rs`
 - Model Context Protocol server over stdio, or streamable HTTP with `--http [ADDR]` (bearer token in `WEBCLAW_MCP_TOKEN`, required unless `--no-auth`)
-- 16 tools: scrape, select, screenshot, crawl, map, batch, extract, summarize, diff, brand, research, research_status, search, list_extractors, vertical_scrape, usage. `screenshot` and rendering need a build with `--features browser`. `search` is local-first via the caller's `SERPER_API_KEY` (falls back to the hosted API when unset); `research`, `research_status` and `usage` (the account's credit balance, `GET /v1/usage`) are hosted-only (require `WEBCLAW_API_KEY`). The rest run locally.
+- 14 tools: scrape, select, screenshot, crawl, map, batch, extract, summarize, diff, brand, research, research_status, search, usage. `screenshot` and rendering need a build with `--features browser`. `search` is local-first via the caller's `SERPER_API_KEY` (falls back to the hosted API when unset); `research`, `research_status` and `usage` (the account's credit balance, `GET /v1/usage`) are hosted-only (require `WEBCLAW_API_KEY`). The rest run locally.
 - Works with Claude Desktop, Claude Code, and any MCP client
 - Uses `rmcp` crate (official Rust MCP SDK)
 
 ### REST API Server (`webclaw-server`)
 - Axum 0.8, stateless, no database, no job queue
-- 10 POST routes (incl. `POST /v1/scrape/{vertical}` and `POST /v1/search`) +
-  `GET /v1/extractors` + `GET /health`. JSON shapes mirror api.webclaw.io
-  where the capability exists in OSS. The vertical surface
-  (`routes/structured.rs`) mirrors the MCP `list_extractors` /
-  `vertical_scrape` tools. `POST /v1/search` is gated on `SERPER_API_KEY`
-  (returns 501 when unset).
+- 9 POST routes (incl. `POST /v1/search`) + `GET /health`. JSON shapes mirror
+  api.webclaw.io where the capability exists in OSS. `POST /v1/search` is gated
+  on `SERPER_API_KEY` (returns 501 when unset).
 - Constant-time bearer-token auth via `subtle::ConstantTimeEq` when
   `--api-key` / `WEBCLAW_API_KEY` is set; otherwise open mode
 - Hard caps: crawl ≤ 500 pages (`0` means 500) and depth ≤ 10, batch ≤ 100
@@ -218,12 +215,10 @@ cat page.html | webclaw --stdin
 ```
 
 The bare-URL form above is the default path (`command: Option<Commands>` is
-`None`, and the flag-based flow runs). There are also four **subcommands** for
+`None`, and the flag-based flow runs). There are also two **subcommands** for
 flows that don't fit that model (`Commands` enum in `webclaw-cli/src/args.rs`):
 
 ```bash
-webclaw extractors --json                  # catalog of vertical extractors (same data as GET /v1/extractors)
-webclaw vertical reddit <url> --raw        # run one vertical by name → typed JSON
 webclaw search "<query>" --num 5 --scrape  # Serper.dev search (BYO key)
 webclaw bench <url> --json --facts benchmarks/facts.json   # token/bytes/time vs raw HTML
 ```

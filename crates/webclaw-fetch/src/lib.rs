@@ -55,4 +55,4 @@ pub use proxy::{parse_proxy_file, parse_proxy_line};
 pub use search::{SearchOptions, SearchResult, parse_serper_organic, search};
 pub use sitemap::SitemapEntry;
 pub use stylesheets::enrich_html_with_stylesheets;
-pub use webclaw_pdf::PdfMode;
+pub use webclaw_pdf::{PdfError, PdfMode};

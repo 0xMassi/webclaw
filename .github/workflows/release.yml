@@ -215,16 +215,21 @@ jobs:
     name: npm (@webclaw/mcp)
     needs: release
     # Publish the zero-install MCP launcher on STABLE tags only (prerelease
-    # tags contain a hyphen and are skipped). Requires the NPM_TOKEN repo
-    # secret: an npm automation token with publish rights on the @webclaw scope.
+    # tags contain a hyphen and are skipped).
     if: ${{ github.event_name == 'push' && !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
       - name: Pin launcher to this release and publish
         working-directory: packages/webclaw-mcp
         env:
@@ -367,12 +372,13 @@ jobs:
     # keeps pointing at the latest stable, never an rc.
     if: ${{ always() && needs.docker.result == 'success' && !contains(github.event.inputs.tag || github.ref_name, '-') }}
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: read
     steps:
       - name: Compute all checksums and update formula
         env:
-          COMMITTER_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
@@ -454,7 +460,11 @@ jobs:
           sed -i 's/^          //' webclaw.rb
 
           # Push to homebrew tap
-          git clone "https://x-access-token:${COMMITTER_TOKEN}@github.com/0xMassi/homebrew-webclaw.git" tap
+          install -m 600 /dev/null "$RUNNER_TEMP/tap_key"
+          printf '%s\n' "$TAP_DEPLOY_KEY" > "$RUNNER_TEMP/tap_key"
+          gh api meta --jq '.ssh_keys[] | "github.com " + .' > "$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/tap_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts"
+          git clone git@github.com:0xMassi/homebrew-webclaw.git tap
           cp webclaw.rb tap/Formula/webclaw.rb
           cd tap
           git config user.name "github-actions[bot]"

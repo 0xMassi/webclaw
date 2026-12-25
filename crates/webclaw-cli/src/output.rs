@@ -186,12 +186,6 @@ pub(crate) fn safe_relative_filename(filename: &str) -> Result<PathBuf, String> 
     Ok(candidate.to_path_buf())
 }
 
-/// Write extraction output to a file inside `dir`, creating parent dirs as needed.
-///
-/// `filename` may originate from an attacker-controlled `--urls-file`
-/// (`url,filename` CSV). It is validated for traversal, and the canonical
-/// destination directory is asserted to stay under the canonical output
-/// directory before any write.
 pub(crate) fn write_to_file(dir: &Path, filename: &str, content: &str) -> Result<(), String> {
     let rel = safe_relative_filename(filename)?;
     let dest = dir.join(&rel);
@@ -216,11 +210,31 @@ pub(crate) fn write_to_file(dir: &Path, filename: &str, content: &str) -> Result
         }
     }
 
-    std::fs::write(&dest, content)
-        .map_err(|e| format!("failed to write {}: {e}", dest.display()))?;
+    write_whole(&dest, content).map_err(|e| format!("failed to write {}: {e}", dest.display()))?;
+    report_saved(&dest, content);
+    Ok(())
+}
+
+fn write_whole(dest: &Path, content: &str) -> std::io::Result<()> {
+    let target = dest.canonicalize().unwrap_or_else(|_| dest.to_path_buf());
+    let replaced = match std::fs::OpenOptions::new().write(true).open(&target) {
+        Ok(file) => Some(file.metadata()?.permissions()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let part = target.with_file_name(format!(".webclaw-{}.part", std::process::id()));
+    let written = std::fs::write(&part, content)
+        .and_then(|()| replaced.map_or(Ok(()), |p| std::fs::set_permissions(&part, p)))
+        .and_then(|()| std::fs::rename(&part, &target));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    written
+}
+
+pub(crate) fn report_saved(dest: &Path, content: &str) {
     let word_count = content.split_whitespace().count();
     eprintln!("Saved: {} ({word_count} words)", dest.display());
-    Ok(())
 }
 
 /// Get raw HTML from an extraction result, falling back to markdown if unavailable.

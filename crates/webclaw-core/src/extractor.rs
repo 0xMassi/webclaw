@@ -5,7 +5,8 @@ use std::collections::HashSet;
 use std::sync::LazyLock as Lazy;
 
 use ego_tree::NodeId;
-use scraper::{ElementRef, Html, Selector};
+use scraper::selector::ToCss;
+use scraper::{ElementRef, Html, Node, Selector};
 use tracing::{debug, warn};
 use url::Url;
 
@@ -25,6 +26,8 @@ use recovery::{
 use scoring::find_best_node;
 
 const MAX_NOSCRIPT_FALLBACKS: usize = 5;
+const MAX_SCRATCH_BYTES: usize = 4 << 20;
+const MIN_FRAGMENT_BYTES: usize = 1024;
 
 static BODY_SELECTOR: Lazy<Selector> = static_selector!("body");
 static H1_SELECTOR: Lazy<Selector> = static_selector!("h1");
@@ -98,8 +101,11 @@ fn main_content_node<'a>(doc: &'a Html, exclude: &HashSet<NodeId>) -> Option<Ele
 
 static NOSCRIPT_SELECTOR: std::sync::LazyLock<Selector> = static_selector!("noscript");
 
-// A no-script version can be the only readable representation of a page. Keep
-// recovery inside the selected subtree and apply exclusions again to its HTML.
+#[cfg(test)]
+thread_local! {
+    static DOCUMENT_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn convert_selected(
     doc: &Html,
     element: ElementRef<'_>,
@@ -107,6 +113,27 @@ fn convert_selected(
     exclude: &HashSet<NodeId>,
     parsed_excludes: &[Selector],
     keep_root: bool,
+) -> (String, String, markdown::ConvertedAssets) {
+    let scratch = &mut None;
+    convert_selected_with(
+        doc,
+        element,
+        base_url,
+        exclude,
+        parsed_excludes,
+        keep_root,
+        scratch,
+    )
+}
+
+fn convert_selected_with(
+    doc: &Html,
+    element: ElementRef<'_>,
+    base_url: Option<&Url>,
+    exclude: &HashSet<NodeId>,
+    parsed_excludes: &[Selector],
+    keep_root: bool,
+    scratch: &mut Option<(Html, usize)>,
 ) -> (String, String, markdown::ConvertedAssets) {
     let mut result = markdown::convert_tree(element, base_url, exclude, keep_root);
     if word_count(&result.0) >= 30 || exclude.contains(&element.id()) {
@@ -119,7 +146,8 @@ fn convert_selected(
         if exclude.contains(&fallback.id()) || noise::is_noise_descendant(fallback) {
             continue;
         }
-        let Some(candidate) = decode_noscript_fallback(doc, fallback, base_url, parsed_excludes)
+        let Some(candidate) =
+            decode_noscript_fallback(doc, fallback, base_url, parsed_excludes, scratch)
         else {
             continue;
         };
@@ -136,39 +164,67 @@ fn decode_noscript_fallback(
     fallback: ElementRef<'_>,
     base_url: Option<&Url>,
     parsed_excludes: &[Selector],
+    scratch: &mut Option<(Html, usize)>,
 ) -> Option<(String, String, markdown::ConvertedAssets)> {
     let html = if fallback.child_elements().next().is_none() {
         fallback.text().collect::<String>()
     } else {
         fallback.inner_html()
     };
-    let mut decoded = doc.clone();
-    for child in fallback.children() {
-        decoded.tree.get_mut(child.id())?.detach();
-    }
+    let (mut decoded, used) = scratch
+        .take()
+        .filter(|(_, used)| *used < MAX_SCRATCH_BYTES)
+        .unwrap_or_else(|| {
+            #[cfg(test)]
+            DOCUMENT_COPIES.set(DOCUMENT_COPIES.get() + 1);
+            (doc.clone(), 0)
+        });
+    let id = fallback.id();
     let fragment = Html::parse_fragment(&html);
-    let fragment_id = decoded
-        .tree
-        .get_mut(fallback.id())?
-        .append_subtree(fragment.tree)
-        .id();
-    let wrapper_id = decoded.tree.get(fragment_id)?.first_child()?.id();
-    decoded
-        .tree
-        .get_mut(fallback.id())?
-        .reparent_from_id_append(wrapper_id);
-    decoded.tree.get_mut(fragment_id)?.detach();
-    decoded.tree.get_mut(wrapper_id)?.detach();
-    let decoded_exclude = build_exclude_set_from_selectors(&decoded, parsed_excludes);
-    if let scraper::node::Node::Element(element) = decoded.tree.get_mut(fallback.id())?.value() {
+    let tree = &mut decoded.tree;
+    let original_id = tree.orphan(Node::Fragment).id();
+    let wrapper_id = tree.extend_tree(fragment.tree).first_child()?.id();
+    tree.get_mut(original_id)?.reparent_from_id_append(id);
+    tree.get_mut(id)?.reparent_from_id_append(wrapper_id);
+    let decoded_fallback = ElementRef::wrap(decoded.tree.get(id)?)?;
+    let decoded_exclude =
+        build_exclude_set_from_fallback(&decoded, decoded_fallback, parsed_excludes);
+    if let Node::Element(element) = decoded.tree.get_mut(id)?.value() {
         element.name.local = "section".into();
     }
-    let decoded_fallback = ElementRef::wrap(decoded.tree.get(fallback.id())?)?;
-    Some(markdown::convert(
-        decoded_fallback,
-        base_url,
-        &decoded_exclude,
-    ))
+    let decoded_fallback = ElementRef::wrap(decoded.tree.get(id)?)?;
+    let converted = markdown::convert(decoded_fallback, base_url, &decoded_exclude);
+    let tree = &mut decoded.tree;
+    if let Node::Element(element) = tree.get_mut(id)?.value() {
+        element.name.local = "noscript".into();
+    }
+    tree.get_mut(wrapper_id)?.reparent_from_id_append(id);
+    tree.get_mut(id)?.reparent_from_id_append(original_id);
+    *scratch = Some((decoded, used + html.len().max(MIN_FRAGMENT_BYTES)));
+    Some(converted)
+}
+
+fn build_exclude_set_from_fallback(
+    doc: &Html,
+    fallback: ElementRef<'_>,
+    selectors: &[Selector],
+) -> HashSet<NodeId> {
+    let needs_whole_page = |s: &Selector| {
+        let css = s.to_css_string();
+        [":has(", ":nth-", "-of-type"]
+            .iter()
+            .any(|part| css.contains(part))
+    };
+    if selectors.iter().any(needs_whole_page) {
+        return build_exclude_set_from_selectors(doc, selectors);
+    }
+    let mut exclude = HashSet::new();
+    for el in fallback.descendent_elements() {
+        if !exclude.contains(&el.id()) && selectors.iter().any(|s| s.matches(&el)) {
+            exclude.extend(el.descendants().map(|node| node.id()));
+        }
+    }
+    exclude
 }
 
 const MAX_SELECTORS: usize = 100;
@@ -350,6 +406,7 @@ fn extract_with_include(
     options: &ExtractionOptions,
 ) -> Content {
     let selectors = parse_selectors(include_selectors);
+    let mut scratch = None;
 
     let mut all_md = String::new();
     let mut all_plain = String::new();
@@ -368,8 +425,15 @@ fn extract_with_include(
                 continue;
             }
 
-            let (md, plain, assets) =
-                convert_selected(doc, el, base_url, exclude, parsed_excludes, true);
+            let (md, plain, assets) = convert_selected_with(
+                doc,
+                el,
+                base_url,
+                exclude,
+                parsed_excludes,
+                true,
+                &mut scratch,
+            );
 
             if !md.is_empty() {
                 if !all_md.is_empty() {
@@ -447,6 +511,57 @@ pub fn word_count(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn include(selector: &str, exclude: &[&str]) -> ExtractionOptions {
+        ExtractionOptions {
+            include_selectors: vec![selector.into()],
+            exclude_selectors: exclude.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn noscript_fallbacks_share_one_copy_of_the_page() {
+        let cards: String = (0..200)
+            .map(|i| format!("<li><noscript><img src=/{i}.jpg alt=Shirt></noscript>Card {i}</li>"))
+            .collect();
+        let doc = Html::parse_document(&format!("<ul>{cards}</ul>"));
+        DOCUMENT_COPIES.set(0);
+        let content = extract_content(&doc, None, &include("li", &[]));
+        assert!(content.markdown.ends_with("Card 199"));
+        assert_eq!(DOCUMENT_COPIES.get(), 1);
+    }
+
+    #[test]
+    fn noscript_fallbacks_do_not_see_each_other() {
+        let card = "<li><noscript><p>Five plain words of text</p><p class=omit>Gone</p></noscript>";
+        let doc = Html::parse_document(&format!("<ul>{}</ul>", card.repeat(3)));
+        for exclude in [
+            &[".omit"][..],
+            &["noscript > .omit"],
+            &[".omit", "li:has(p) + li", "section p"],
+        ] {
+            let content = extract_content(&doc, None, &include("li", exclude));
+            assert_eq!(
+                content.markdown,
+                ["Five plain words of text"; 3].join("\n\n"),
+                "{exclude:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_large_noscript_does_not_pile_up_in_the_copy() {
+        let html = format!(
+            "{}<noscript><img src=/a.png alt={}></noscript>",
+            "<div>".repeat(10),
+            "x".repeat(1 << 20)
+        );
+        let doc = Html::parse_document(&html);
+        DOCUMENT_COPIES.set(0);
+        extract_content(&doc, None, &include("div", &[]));
+        assert_eq!(DOCUMENT_COPIES.get(), 3);
+    }
 
     #[test]
     fn main_content_recovers_only_scoped_titles_and_respects_exclusions() {

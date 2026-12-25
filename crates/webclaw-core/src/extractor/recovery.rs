@@ -118,21 +118,24 @@ pub(super) fn recover_announcements(
 
 const MAX_ANNOUNCEMENTS: usize = 8;
 
-/// Recover the hero paragraph (mission/tagline) that's near the H1 but inside
-/// a noise-stripped container like `<header>`. Walk siblings/cousins of the H1
-/// to find a substantial `<p>` that isn't in the markdown.
 pub(super) fn recover_hero_paragraph(h1: ElementRef<'_>, markdown: &mut String) {
-    // Walk up to find a container that holds both H1 and sibling content
     let mut node = h1.parent();
+    let mut read = None;
+    let mut from = 0;
     for _ in 0..4 {
         let Some(parent) = node else { break };
-        let Some(parent_el) = ElementRef::wrap(parent) else {
+        if !parent.value().is_element() {
             node = parent.parent();
             continue;
-        };
+        }
 
-        // Search all <p> descendants of this container
-        for descendant in parent_el.descendants() {
+        let unread = std::iter::once(parent).chain(
+            parent
+                .children()
+                .filter(|child| Some(child.id()) != read)
+                .flat_map(|child| child.descendants()),
+        );
+        for descendant in unread {
             let Some(el) = ElementRef::wrap(descendant) else {
                 continue;
             };
@@ -145,14 +148,17 @@ pub(super) fn recover_hero_paragraph(h1: ElementRef<'_>, markdown: &mut String) 
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
-            // Only recover substantial paragraphs (taglines, mission statements)
             if text.len() < 40 || text.len() > 300 {
                 continue;
             }
-            if markdown.contains(&text) {
+            if let Some(at) = search(&markdown[from..], &text) {
+                from += at;
                 continue;
             }
-            // Insert right after the H1 heading line
+            if let Some(at) = search(markdown, &text) {
+                from = at;
+                continue;
+            }
             debug!(text = text.as_str(), "recovered hero paragraph");
             let insert = format!("\n{text}\n");
             if let Some(pos) = markdown.find('\n') {
@@ -162,6 +168,7 @@ pub(super) fn recover_hero_paragraph(h1: ElementRef<'_>, markdown: &mut String) 
             }
             return;
         }
+        read = Some(parent.id());
         node = parent.parent();
     }
 }
@@ -502,6 +509,26 @@ fn is_inside_structural_noise(el: ElementRef<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hero_paragraph_reads_the_markdown_once_in_order() {
+        let paragraphs: Vec<String> = (0..500)
+            .map(|i| format!("Paragraph number {i} is long enough to be a tagline."))
+            .collect();
+        let doc = Html::parse_document(&format!(
+            "<div><header><h1>Title</h1></header><p>{}</p></div>",
+            paragraphs.join("</p><p>")
+        ));
+        let kept = format!("# Title\n\n{}\n", paragraphs.join("\n\n"));
+        let mut markdown = kept.clone();
+        SEARCHED_BYTES.set(0);
+        for h1 in doc.select(&Selector::parse("h1").unwrap()) {
+            recover_hero_paragraph(h1, &mut markdown);
+        }
+        assert_eq!(markdown, kept);
+        let passes = SEARCHED_BYTES.get() / kept.len();
+        assert!(passes <= 2, "read the markdown {passes} times");
+    }
 
     #[test]
     fn missing_headings_search_for_each_candidate_once() {

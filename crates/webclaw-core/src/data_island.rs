@@ -18,7 +18,7 @@ use tracing::debug;
 
 #[cfg(test)]
 use crate::structured_data;
-use crate::text::find_ascii_ci;
+use crate::text::{PageText, find_ascii_ci};
 
 static SCRIPT_JSON_SELECTOR: Lazy<Selector> = static_selector!("script[type='application/json']");
 static PAGE_PROPS_SELECTOR: Lazy<Selector> = static_selector!("[data-page]");
@@ -85,23 +85,24 @@ pub fn try_extract_with_structured(
     let sparse = dom_word_count < SPARSE_THRESHOLD;
 
     if !sparse {
-        return try_extract_virtualized_tables(doc, &existing_lower, structured_data);
+        return try_extract_virtualized_tables(
+            doc,
+            &PageText::new(&existing_lower),
+            structured_data,
+        );
     }
+    let page_text = PageText::new(&existing_lower);
 
     let mut all_chunks: Vec<TextChunk> = Vec::new();
     let mut table_sections: Vec<String> = Vec::new();
     const MAX_SPARSE_TABLES: usize = 6;
 
-    // 1. Walk already-parsed structured data islands (Next.js __NEXT_DATA__,
-    //    Nuxt 3 resolved __NUXT_DATA__, Remix, Apollo/Initial state, Inertia)
-    //    without re-parsing them.
     for val in structured_data {
-        // Schema.org JSON-LD blocks are rendered with dedicated typed formatting below.
         if val.get("@context").is_some() || val.get("@type").is_some() {
             continue;
         }
         if table_sections.len() < MAX_SPARSE_TABLES {
-            table_sections.extend(records::extract_record_tables(val, &existing_lower, false));
+            table_sections.extend(records::extract_record_tables(val, &page_text, false));
             table_sections.truncate(MAX_SPARSE_TABLES);
         }
         if all_chunks.len() < MAX_CHUNKS {
@@ -109,8 +110,6 @@ pub fn try_extract_with_structured(
         }
     }
 
-    // 2. Remaining <script type="application/json"> islands not already in
-    //    structured_data (e.g. Airbnb data-deferred-state-*, Contentful embeds).
     for script in doc.select(&SCRIPT_JSON_SELECTOR) {
         let script_id = script.value().attr("id").unwrap_or("");
         if script_id == "__NEXT_DATA__"
@@ -133,11 +132,7 @@ pub fn try_extract_with_structured(
         };
 
         if table_sections.len() < MAX_SPARSE_TABLES {
-            table_sections.extend(records::extract_record_tables(
-                &value,
-                &existing_lower,
-                false,
-            ));
+            table_sections.extend(records::extract_record_tables(&value, &page_text, false));
             table_sections.truncate(MAX_SPARSE_TABLES);
         }
 
@@ -157,7 +152,6 @@ pub fn try_extract_with_structured(
         }
     }
 
-    // 3. Inertia.js [data-page] props (walk_props strips embedded HTML fragments)
     for root in doc.select(&PAGE_PROPS_SELECTOR) {
         let Some(props) = root
             .value()
@@ -168,20 +162,14 @@ pub fn try_extract_with_structured(
             continue;
         };
         if table_sections.len() < MAX_SPARSE_TABLES {
-            table_sections.extend(records::extract_record_tables(
-                &props,
-                &existing_lower,
-                false,
-            ));
+            table_sections.extend(records::extract_record_tables(&props, &page_text, false));
             table_sections.truncate(MAX_SPARSE_TABLES);
         }
         walk_props(&props, &mut all_chunks, 0);
     }
 
-    // Enforce limit after collecting from all JSON sources
     all_chunks.truncate(MAX_CHUNKS);
 
-    // Dedup: remove chunks whose text already appears in DOM markdown
     let mut seen = std::collections::HashSet::new();
     all_chunks.retain(|c| {
         let key = if !c.body.is_empty() {
@@ -194,7 +182,7 @@ pub fn try_extract_with_structured(
         if !seen.insert(key.to_string()) {
             return false;
         }
-        !existing_lower.contains(&key.to_lowercase())
+        !page_text.contains(&key.to_lowercase())
     });
 
     let mut md = String::new();
@@ -214,14 +202,14 @@ pub fn try_extract_with_structured(
         }
     }
 
-    // 4. Schema.org JSON-LD fallback (reusing already-parsed structured_data!)
     if !md.is_empty() {
         existing_lower.push('\n');
         existing_lower.push_str(&md.to_lowercase());
     }
-    if let Some(ld_md) =
-        records::extract_json_ld_markdown_from_items(structured_data, &existing_lower)
-    {
+    if let Some(ld_md) = records::extract_json_ld_markdown_from_items(
+        structured_data,
+        &PageText::new(&existing_lower),
+    ) {
         if !md.is_empty() {
             md.push('\n');
         }
@@ -231,8 +219,7 @@ pub fn try_extract_with_structured(
         md.push('\n');
     }
 
-    // 5. Next.js App Router RSC flight payloads (pure Rust, no QuickJS)
-    if let Some(rsc_md) = records::extract_rsc_markdown(html, &existing_lower) {
+    if let Some(rsc_md) = records::extract_rsc_markdown(html, &PageText::new(&existing_lower)) {
         if !md.is_empty() {
             md.push('\n');
         }
@@ -271,7 +258,7 @@ pub fn try_extract(
 /// the full 50-row dataset).
 fn try_extract_virtualized_tables(
     doc: &Html,
-    existing_lower: &str,
+    existing_lower: &PageText,
     structured_data: &[serde_json::Value],
 ) -> Option<String> {
     let mut tables = Vec::new();

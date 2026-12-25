@@ -264,6 +264,8 @@ Cutting a release is a **tag push** — `.github/workflows/release.yml` does the
 Bump `[workspace.package] version` in the root `Cargo.toml`, commit, then push
 `vX.Y.Z`. Jobs, in order:
 
+0. `preflight` — checks the tag against the version set. Then `checks` (format,
+   lint, tests) and `build` run side by side; `release` needs both to pass.
 1. `build` — cross-compiles 7 targets. Linux gnu targets are pinned to
    `ubuntu-22.04` on purpose (glibc 2.35 — building on 24.04 emits a
    `GLIBC_2.38` requirement that won't start on Debian 12 / Ubuntu 22.04, see

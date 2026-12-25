@@ -316,6 +316,8 @@ webclaw https://example.com --cdp-url ws://localhost:9222/devtools/browser/<id> 
 
 `auto` renders when the page loads scripts and the HTTP response has almost no text, or little text next to an empty app root or a "please enable JavaScript" notice, and it keeps the rendered result only when it has more content.
 
+An image, a frame or an async script that never answers does not hold a page up to `--timeout`. webclaw reads the text once rendering has added some and the page has been still for 4 seconds: no new text and nothing arriving over the network. When rendering has added nothing, it waits up to a third of `--timeout` and keeps the HTTP result. Screenshots, PDFs and MHTML files wait for the images up to three quarters of `--timeout`, then save the page without the missing ones. A blocking script that never answers, or a stylesheet with a script after it, stops the page itself from loading, so that render still fails when the time runs out. Text that a page adds after 4 still seconds is missed; `--wait-for` catches it.
+
 The browser webclaw launches presents itself as regular Chrome: every page, frame and worker sends and reads your Chrome's own User-Agent, without the "Headless" that headless Chrome adds, so it matches the client hints Chrome sends. Some sites serve a headless browser an error or a pre-rendered page. A browser you connect with `--cdp-url` keeps its own User-Agent.
 
 What a rendered page can reach, in the browser webclaw launches:

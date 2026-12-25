@@ -2061,6 +2061,20 @@ mod tests {
     }
 
     #[test]
+    fn write_to_file_never_empties_the_file_it_replaces() {
+        let dir = std::env::temp_dir().join(format!("webclaw_replace_{}", process::id()));
+        write_to_file(&dir, "page.md", "old").unwrap();
+        let mut open = std::fs::File::open(dir.join("page.md")).unwrap();
+        write_to_file(&dir, "page.md", "new").unwrap();
+        let mut held = String::new();
+        open.read_to_string(&mut held).unwrap();
+        let now = std::fs::read_to_string(dir.join("page.md")).unwrap();
+        let files = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((held.as_str(), now.as_str(), files), ("old", "new", 1));
+    }
+
+    #[test]
     fn url_to_filename_strips_traversal_segments() {
         // `..` / `.` / empty path segments must not survive into the path.
         let out = url_to_filename(

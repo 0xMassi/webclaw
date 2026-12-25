@@ -29,6 +29,8 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: none
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -37,8 +39,8 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           save-if: ${{ github.event_name == 'push' }}
-      - run: cargo test --workspace
-      - run: cargo test -p webclaw-fetch --features browser --lib render
+      - run: cargo test --config 'profile.dev.package."*".opt-level=1' --workspace
+      - run: cargo test --config 'profile.dev.package."*".opt-level=1' -p webclaw-fetch --features browser --lib render
 
   lint:
     name: Lint

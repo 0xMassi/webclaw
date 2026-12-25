@@ -123,15 +123,18 @@ impl Crawler {
             .insert(origin.to_string(), Arc::new(rules));
     }
 
-    async fn robots_for(&self, url: &Url) -> Arc<RobotsRules> {
-        let origin = url.origin().ascii_serialization();
-        if let Some(rules) = self
-            .robots
+    fn known_robots(&self, origin: &str) -> Option<Arc<RobotsRules>> {
+        self.robots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&origin)
-        {
-            return Arc::clone(rules);
+            .get(origin)
+            .cloned()
+    }
+
+    async fn robots_for(&self, url: &Url) -> Arc<RobotsRules> {
+        let origin = url.origin().ascii_serialization();
+        if let Some(rules) = self.known_robots(&origin) {
+            return rules;
         }
         let rules = match self.client.fetch_raw(&format!("{origin}/robots.txt")).await {
             Ok((status, body)) if (200..300).contains(&status) => {
@@ -419,11 +422,13 @@ impl Crawler {
         let mut redirect_hops: HashMap<String, usize> = HashMap::new();
         let mut same_page_redirects: HashSet<String> = HashSet::new();
         let mut answered = false;
+        let mut robots_reads = FuturesUnordered::new();
+        let mut unread_hosts: HashMap<String, usize> = HashMap::new();
 
         loop {
             let mut wake: Option<Instant> = None;
-            while in_flight.len() < concurrency
-                && self.under_page_cap(started)
+            while in_flight.len() + unread_hosts.len() < concurrency
+                && self.under_page_cap(started + unread_hosts.len())
                 && !answered
                 && !self.is_cancelled()
             {
@@ -431,7 +436,8 @@ impl Crawler {
                     Some(_) => usize::MAX,
                     None => in_flight_depths
                         .keys()
-                        .next()
+                        .chain(unread_hosts.values())
+                        .min()
                         .map_or(usize::MAX, |shallowest| shallowest + 1),
                 };
                 let now = Instant::now();
@@ -441,14 +447,31 @@ impl Crawler {
                             wake = Some(wake.map_or(free, |w| w.min(free)));
                             false
                         }
-                        _ => true,
+                        _ => !unread_hosts.contains_key(host),
                     })
                 else {
                     break;
                 };
                 let key = dedup_key(&url);
+                let seen = visited.contains(&key) || denied.contains(&url);
+                if !seen
+                    && self.config.respect_robots
+                    && let Some(host) = pace_key(&url)
+                    && let Ok(parsed) = Url::parse(&url)
+                    && self
+                        .known_robots(&parsed.origin().ascii_serialization())
+                        .is_none()
+                {
+                    unread_hosts.insert(host.clone(), depth);
+                    robots_reads.push(async move {
+                        self.robots_for(&parsed).await;
+                        host
+                    });
+                    frontier.push_front(url, depth, score);
+                    continue;
+                }
                 let same_page_target = same_page_redirects.remove(&url);
-                if visited.contains(&key) || denied.contains(&url) {
+                if seen {
                     if same_page_target {
                         visited.insert(key);
                     }
@@ -497,18 +520,24 @@ impl Crawler {
                 });
             }
 
-            if in_flight.is_empty() && wake.is_none() {
+            let reading = !unread_hosts.is_empty() && !answered && !self.is_cancelled();
+            if in_flight.is_empty() && wake.is_none() && !reading {
                 break;
             }
             let checkpoint = self.config.checkpoint.as_ref().filter(|_| dirty);
             let checkpoint_at = last_checkpoint + CHECKPOINT_INTERVAL;
-            let mut wake_at = wake.unwrap_or(checkpoint_at);
-            if self.config.cancel_flag.is_some() {
-                wake_at = wake_at.min(Instant::now() + CANCEL_POLL);
+            let mut wake_at = wake;
+            if self.config.cancel_flag.is_some() && (wake.is_some() || reading) {
+                let poll = Instant::now() + CANCEL_POLL;
+                wake_at = Some(wake.map_or(poll, |free| free.min(poll)));
             }
             let next = tokio::select! {
                 next = in_flight.next(), if !in_flight.is_empty() => next,
-                () = tokio::time::sleep_until(wake_at.into()), if wake.is_some() => continue,
+                Some(host) = robots_reads.next() => {
+                    unread_hosts.remove(&host);
+                    continue;
+                }
+                () = tokio::time::sleep_until(wake_at.unwrap_or(checkpoint_at).into()), if wake_at.is_some() => continue,
                 () = tokio::time::sleep_until(checkpoint_at.into()), if checkpoint.is_some() => {
                     if let Some(path) = checkpoint {
                         self.write_checkpoint(
@@ -606,11 +635,12 @@ impl Crawler {
                         }
                     }
                 }
+                let cap = frontier_cap + unread_hosts.len();
                 let mut dropped = false;
                 for (href, score) in best {
                     if let Some(candidate) = self.qualify_link(&self.on_seed_scheme(href), &visited)
                     {
-                        dropped |= !frontier.push_capped(candidate, depth + 1, score, frontier_cap);
+                        dropped |= !frontier.push_capped(candidate, depth + 1, score, cap);
                     }
                 }
                 if dropped {
@@ -2619,5 +2649,190 @@ mod tests {
             "{hits:?}"
         );
         assert_paced(&hits, delay, elapsed);
+    }
+
+    type Requests = Arc<std::sync::Mutex<Vec<String>>>;
+
+    async fn proxy_answering<F, Fut>(answer: F) -> (FetchConfig, Requests)
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = &'static str> + Send + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fetch = FetchConfig {
+            proxy: Some(format!("http://{}", listener.local_addr().unwrap())),
+            ..Default::default()
+        };
+        let requests = Requests::default();
+        let recorded = requests.clone();
+        let answer = Arc::new(answer);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (recorded, answer) = (recorded.clone(), answer.clone());
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut chunk = [0; 1024];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match socket.read(&mut chunk).await {
+                            Ok(n) if n > 0 => head.extend_from_slice(&chunk[..n]),
+                            _ => return,
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head);
+                    let url = head.split(' ').nth(1).unwrap_or_default().to_string();
+                    recorded.lock().unwrap().push(url.clone());
+                    let body = answer(url).await;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (fetch, requests)
+    }
+
+    const LINKS_TO_TWO_HOSTS: &str = "<main><h1>Seed</h1><p>Seed page with links to two hosts.</p><a href='http://1.0.0.1/private'>A</a><a href='http://1.0.0.1/open'>A</a><a href='http://1.0.0.2/open'>B</a></main>";
+    const LEAF: &str = "<main><h1>Leaf</h1><p>Leaf page of the crawl.</p></main>";
+
+    #[tokio::test]
+    async fn a_host_whose_robots_txt_is_slow_holds_back_only_its_own_pages() {
+        let other_page_requested = Arc::new(tokio::sync::Notify::new());
+        let (fetch, requests) = proxy_answering(move |url| {
+            let other_page_requested = other_page_requested.clone();
+            async move {
+                match url.as_str() {
+                    "http://1.0.0.9/" => LINKS_TO_TWO_HOSTS,
+                    "http://1.0.0.1/robots.txt" => {
+                        other_page_requested.notified().await;
+                        "User-agent: *\nDisallow: /private\n"
+                    }
+                    "http://1.0.0.2/open" => {
+                        other_page_requested.notify_one();
+                        LEAF
+                    }
+                    url if url.ends_with("/robots.txt") => "",
+                    _ => LEAF,
+                }
+            }
+        })
+        .await;
+        let crawler = Crawler::new(
+            "http://1.0.0.9/",
+            CrawlConfig {
+                fetch: FetchConfig {
+                    timeout: Duration::from_secs(2),
+                    ..fetch
+                },
+                delay: Duration::ZERO,
+                concurrency: 2,
+                allow_external_links: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let result = crawler.crawl("http://1.0.0.9/", None).await;
+        let mut requests = requests.lock().unwrap().clone();
+        assert_eq!(
+            requests.last().map(String::as_str),
+            Some("http://1.0.0.1/open")
+        );
+        requests.sort();
+        assert_eq!(
+            requests,
+            [
+                "http://1.0.0.1/open",
+                "http://1.0.0.1/robots.txt",
+                "http://1.0.0.2/open",
+                "http://1.0.0.2/robots.txt",
+                "http://1.0.0.9/",
+                "http://1.0.0.9/robots.txt",
+            ]
+        );
+        assert_eq!((result.ok, result.skipped_by_robots), (3, 1));
+    }
+
+    #[tokio::test]
+    async fn an_unread_robots_txt_keeps_its_place_under_the_page_cap() {
+        let (fetch, requests) = proxy_answering(|url| async move {
+            match url.as_str() {
+                "http://1.0.0.9/" => LINKS_TO_TWO_HOSTS,
+                "http://1.0.0.1/robots.txt" => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    ""
+                }
+                url if url.ends_with("/robots.txt") => "",
+                _ => LEAF,
+            }
+        })
+        .await;
+        let crawler = Crawler::new(
+            "http://1.0.0.9/",
+            CrawlConfig {
+                fetch,
+                delay: Duration::ZERO,
+                max_pages: Some(2),
+                allow_external_links: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crawler.crawl("http://1.0.0.9/", None).await;
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                "http://1.0.0.9/robots.txt",
+                "http://1.0.0.9/",
+                "http://1.0.0.1/robots.txt",
+                "http://1.0.0.1/private",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_while_a_robots_txt_hangs_stops_and_keeps_its_pages_queued() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
+        let (fetch, _) = proxy_answering(move |url| {
+            let stop = stop.clone();
+            async move {
+                match url.as_str() {
+                    "http://1.0.0.9/" => LINKS_TO_TWO_HOSTS,
+                    "http://1.0.0.9/robots.txt" => "",
+                    _ => {
+                        stop.store(true, Ordering::Release);
+                        std::future::pending().await
+                    }
+                }
+            }
+        })
+        .await;
+        let crawler = Crawler::new(
+            "http://1.0.0.9/",
+            CrawlConfig {
+                fetch,
+                delay: Duration::ZERO,
+                allow_external_links: true,
+                cancel_flag: Some(stopped),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let crawl = crawler.crawl("http://1.0.0.9/", None);
+        let result = tokio::time::timeout(Duration::from_secs(5), crawl)
+            .await
+            .expect("the crawl kept waiting for robots.txt after it was cancelled");
+        let mut queued = result.remaining_frontier;
+        queued.sort();
+        assert_eq!(
+            queued,
+            [
+                ("http://1.0.0.1/open".to_string(), 1),
+                ("http://1.0.0.1/private".to_string(), 1),
+                ("http://1.0.0.2/open".to_string(), 1),
+            ]
+        );
     }
 }

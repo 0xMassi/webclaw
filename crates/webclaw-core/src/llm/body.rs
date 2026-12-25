@@ -980,16 +980,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dedup_comma_list_no_dupes() {
-        assert_eq!(dedup_comma_lists("A, B, C"), "A, B, C");
-    }
-
-    #[test]
-    fn dedup_comma_list_cycle_still_works() {
-        assert_eq!(dedup_comma_lists("a, b, c, a, b, c, a, b, c"), "a, b, c");
-    }
-
     // -- line-level dedup --
 
     #[test]

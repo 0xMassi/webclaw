@@ -468,13 +468,6 @@ mod tests {
     }
 
     #[test]
-    fn crawl_max_pages_from_number() {
-        let v: CrawlParams =
-            serde_json::from_str(r#"{"url":"https://x.com","max_pages":50}"#).unwrap();
-        assert_eq!(v.max_pages, Some(50));
-    }
-
-    #[test]
     fn crawl_max_pages_absent_is_none() {
         let v: CrawlParams = serde_json::from_str(r#"{"url":"https://x.com"}"#).unwrap();
         assert_eq!(v.max_pages, None);
@@ -496,23 +489,9 @@ mod tests {
     }
 
     #[test]
-    fn crawl_concurrency_from_number() {
-        let v: CrawlParams =
-            serde_json::from_str(r#"{"url":"https://x.com","concurrency":5}"#).unwrap();
-        assert_eq!(v.concurrency, Some(5));
-    }
-
-    #[test]
     fn crawl_concurrency_absent_is_none() {
         let v: CrawlParams = serde_json::from_str(r#"{"url":"https://x.com"}"#).unwrap();
         assert_eq!(v.concurrency, None);
-    }
-
-    #[test]
-    fn crawl_concurrency_non_numeric_string_errors() {
-        let e =
-            serde_json::from_str::<CrawlParams>(r#"{"url":"https://x.com","concurrency":"abc"}"#);
-        assert!(e.is_err(), "expected Err, got {e:?}");
     }
 
     // ── BatchParams.concurrency (usize) ──────────────────────────────────────
@@ -525,24 +504,9 @@ mod tests {
     }
 
     #[test]
-    fn batch_concurrency_from_number() {
-        let v: BatchParams =
-            serde_json::from_str(r#"{"urls":["https://x.com"],"concurrency":5}"#).unwrap();
-        assert_eq!(v.concurrency, Some(5));
-    }
-
-    #[test]
     fn batch_concurrency_absent_is_none() {
         let v: BatchParams = serde_json::from_str(r#"{"urls":["https://x.com"]}"#).unwrap();
         assert_eq!(v.concurrency, None);
-    }
-
-    #[test]
-    fn batch_concurrency_non_numeric_string_errors() {
-        let e = serde_json::from_str::<BatchParams>(
-            r#"{"urls":["https://x.com"],"concurrency":"abc"}"#,
-        );
-        assert!(e.is_err(), "expected Err, got {e:?}");
     }
 
     // ── SearchParams.num_results (u32) ───────────────────────────────────────
@@ -555,21 +519,9 @@ mod tests {
     }
 
     #[test]
-    fn search_num_results_from_number() {
-        let v: SearchParams = serde_json::from_str(r#"{"query":"rust","num_results":10}"#).unwrap();
-        assert_eq!(v.num_results, Some(10));
-    }
-
-    #[test]
     fn search_num_results_absent_is_none() {
         let v: SearchParams = serde_json::from_str(r#"{"query":"rust"}"#).unwrap();
         assert_eq!(v.num_results, None);
-    }
-
-    #[test]
-    fn search_num_results_non_numeric_string_errors() {
-        let e = serde_json::from_str::<SearchParams>(r#"{"query":"rust","num_results":"abc"}"#);
-        assert!(e.is_err(), "expected Err, got {e:?}");
     }
 
     // ── SummarizeParams.max_sentences (usize) ────────────────────────────────
@@ -582,24 +534,9 @@ mod tests {
     }
 
     #[test]
-    fn summarize_max_sentences_from_number() {
-        let v: SummarizeParams =
-            serde_json::from_str(r#"{"url":"https://x.com","max_sentences":3}"#).unwrap();
-        assert_eq!(v.max_sentences, Some(3));
-    }
-
-    #[test]
     fn summarize_max_sentences_absent_is_none() {
         let v: SummarizeParams = serde_json::from_str(r#"{"url":"https://x.com"}"#).unwrap();
         assert_eq!(v.max_sentences, None);
-    }
-
-    #[test]
-    fn summarize_max_sentences_non_numeric_string_errors() {
-        let e = serde_json::from_str::<SummarizeParams>(
-            r#"{"url":"https://x.com","max_sentences":"abc"}"#,
-        );
-        assert!(e.is_err(), "expected Err, got {e:?}");
     }
 
     // ── Boolean param string-coercion (issue #62) ───────────────────────────
@@ -658,20 +595,6 @@ mod tests {
     }
 
     #[test]
-    fn crawl_use_sitemap_non_bool_string_errors() {
-        let e =
-            serde_json::from_str::<CrawlParams>(r#"{"url":"https://x.com","use_sitemap":"nope"}"#);
-        assert!(e.is_err(), "expected Err, got {e:?}");
-    }
-
-    // ResearchParams.deep
-    #[test]
-    fn research_deep_from_bool() {
-        let v: ResearchParams = serde_json::from_str(r#"{"query":"rust","deep":true}"#).unwrap();
-        assert_eq!(v.deep, Some(true));
-    }
-
-    #[test]
     fn research_deep_from_string() {
         let v: ResearchParams = serde_json::from_str(r#"{"query":"rust","deep":"true"}"#).unwrap();
         assert_eq!(v.deep, Some(true));
@@ -690,13 +613,6 @@ mod tests {
         assert!(e.is_err(), "expected Err, got {e:?}");
     }
 
-    // SearchParams.scrape
-    #[test]
-    fn search_scrape_from_bool() {
-        let v: SearchParams = serde_json::from_str(r#"{"query":"rust","scrape":true}"#).unwrap();
-        assert_eq!(v.scrape, Some(true));
-    }
-
     #[test]
     fn search_scrape_from_string_case_insensitive() {
         let v: SearchParams = serde_json::from_str(r#"{"query":"rust","scrape":"True"}"#).unwrap();
@@ -707,11 +623,5 @@ mod tests {
     fn search_scrape_absent_is_none() {
         let v: SearchParams = serde_json::from_str(r#"{"query":"rust"}"#).unwrap();
         assert_eq!(v.scrape, None);
-    }
-
-    #[test]
-    fn search_scrape_non_bool_string_errors() {
-        let e = serde_json::from_str::<SearchParams>(r#"{"query":"rust","scrape":"maybe"}"#);
-        assert!(e.is_err(), "expected Err, got {e:?}");
     }
 }

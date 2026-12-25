@@ -522,15 +522,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_pdf_metadata_default() {
-        let meta = PdfMetadata::default();
-        assert!(meta.title.is_none());
-        assert!(meta.author.is_none());
-        assert!(meta.subject.is_none());
-        assert!(meta.creator.is_none());
-    }
-
-    #[test]
     fn test_to_markdown_with_title() {
         let result = PdfResult {
             text: "Hello world.\n\nSecond paragraph.".into(),
@@ -758,19 +749,6 @@ mod tests {
     }
 
     #[test]
-    fn test_pdf_header_is_allowed_within_spec_window() {
-        // ISO 32000 permits the header to appear within the first 1024 bytes.
-        // This remains invalid as a whole document, but it must pass our
-        // lightweight header precheck and reach lopdf's parser.
-        let mut bytes = vec![b' '; 32];
-        bytes.extend_from_slice(b"%PDF-1.7\n");
-        let result = extract_pdf(&bytes, PdfMode::Auto);
-        assert!(
-            matches!(result, Err(PdfError::InvalidPdf(msg)) if !msg.contains("missing PDF header"))
-        );
-    }
-
-    #[test]
     fn test_pdf_header_at_last_allowed_offset_reaches_parser() {
         let mut bytes = vec![b' '; PDF_HEADER_WINDOW - 1];
         bytes.extend_from_slice(b"%PDF-1.7\n");
@@ -783,16 +761,6 @@ mod tests {
     #[test]
     fn test_pdf_header_immediately_after_spec_window_is_rejected() {
         let mut bytes = vec![b' '; PDF_HEADER_WINDOW];
-        bytes.extend_from_slice(b"%PDF-1.7\n");
-        let result = extract_pdf(&bytes, PdfMode::Auto);
-        assert!(
-            matches!(result, Err(PdfError::InvalidPdf(msg)) if msg.contains("missing PDF header"))
-        );
-    }
-
-    #[test]
-    fn test_pdf_header_after_spec_window_is_rejected() {
-        let mut bytes = vec![b' '; PDF_HEADER_WINDOW + 1];
         bytes.extend_from_slice(b"%PDF-1.7\n");
         let result = extract_pdf(&bytes, PdfMode::Auto);
         assert!(

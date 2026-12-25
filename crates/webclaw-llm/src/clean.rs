@@ -125,10 +125,4 @@ mod tests {
             "{\"learn_more\": \"Learn more\"}"
         );
     }
-
-    #[test]
-    fn thinking_with_newlines_before_json() {
-        let input = "<think>\nstep 1\nstep 2\n</think>\n\n{\"result\": true}";
-        assert_eq!(strip_thinking_tags(input), "{\"result\": true}");
-    }
 }

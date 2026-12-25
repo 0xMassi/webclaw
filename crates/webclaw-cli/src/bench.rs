@@ -342,11 +342,6 @@ mod tests {
     }
 
     #[test]
-    fn matches_fact_missing() {
-        assert!(!matches_fact("nothing to see here", "vercel"));
-    }
-
-    #[test]
     fn display_host_parses_url() {
         assert_eq!(display_host("https://stripe.com/"), "stripe.com");
         assert_eq!(

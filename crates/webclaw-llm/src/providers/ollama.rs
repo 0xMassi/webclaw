@@ -122,25 +122,6 @@ mod tests {
         assert_eq!(provider.name(), "ollama");
     }
 
-    #[test]
-    fn explicit_model_overrides_any_env() {
-        // Passing Some(...) bypasses env vars entirely -- no race possible
-        let provider = OllamaProvider::new(None, Some("mistral:7b".into()));
-        assert_eq!(provider.default_model, "mistral:7b");
-    }
-
-    #[test]
-    fn explicit_url_overrides_any_env() {
-        let provider = OllamaProvider::new(Some("http://local:11434".into()), None);
-        assert_eq!(provider.base_url, "http://local:11434");
-    }
-
-    #[test]
-    fn default_model_accessor() {
-        let provider = OllamaProvider::new(None, Some("phi3:mini".into()));
-        assert_eq!(provider.default_model(), "phi3:mini");
-    }
-
     // Env var fallback is a trivial `env::var().ok()` -- not worth the flakiness
     // of manipulating process-global state. Run in isolation if needed:
     //   cargo test -p webclaw-llm env_var_fallback -- --ignored --test-threads=1

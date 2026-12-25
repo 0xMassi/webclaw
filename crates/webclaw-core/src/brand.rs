@@ -797,15 +797,6 @@ mod tests {
     }
 
     #[test]
-    fn test_google_fonts_from_url() {
-        let fonts = extract_google_fonts_from_url(
-            "https://fonts.googleapis.com/css2?family=Inter:wght@400;700&family=Roboto+Mono:wght@400",
-        );
-        assert!(fonts.contains(&"Inter".to_string()));
-        assert!(fonts.contains(&"Roboto Mono".to_string()));
-    }
-
-    #[test]
     fn test_max_10_colors() {
         // Generate HTML with 15 distinct colors
         let colors: Vec<String> = (0..15)

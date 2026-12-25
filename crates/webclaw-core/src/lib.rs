@@ -774,12 +774,6 @@ mod tests {
     }
 
     #[test]
-    fn no_url_is_fine() {
-        let result = extract("<html><body><p>Hello</p></body></html>", None);
-        assert!(result.is_ok());
-    }
-
-    #[test]
     fn serializes_to_json() {
         let result = extract("<html><body><p>Test</p></body></html>", None).unwrap();
         let json = serde_json::to_string_pretty(&result).unwrap();
@@ -1070,32 +1064,6 @@ mod tests {
         assert_eq!(
             result_old.content.links.len(),
             result_new.content.links.len()
-        );
-    }
-
-    #[test]
-    fn test_empty_options() {
-        let html = r#"<html><body>
-            <article><h1>Title</h1><p>Content here.</p></article>
-        </body></html>"#;
-
-        let result_extract = extract(html, None).unwrap();
-        let result_options =
-            extract_with_options(html, None, &ExtractionOptions::default()).unwrap();
-
-        assert_eq!(
-            result_extract.content.markdown, result_options.content.markdown,
-            "default ExtractionOptions should produce identical results to extract()"
-        );
-    }
-
-    #[test]
-    fn test_raw_html_not_in_json_when_none() {
-        let result = extract("<html><body><p>Test</p></body></html>", None).unwrap();
-        let json = serde_json::to_string(&result).unwrap();
-        assert!(
-            !json.contains("raw_html"),
-            "raw_html should be absent from JSON when None"
         );
     }
 

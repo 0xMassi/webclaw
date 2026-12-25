@@ -6,7 +6,7 @@
 /// 3. Recursively resolve sitemap index files
 ///
 /// All HTTP requests go through FetchClient to inherit TLS fingerprinting.
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
@@ -17,7 +17,9 @@ use serde::Serialize;
 use tracing::{debug, warn};
 
 use crate::client::FetchClient;
+use crate::crawler::without_fragment;
 use crate::error::FetchError;
+use crate::url_security::validate_http_url;
 
 /// Maximum depth when recursively fetching sitemap index files.
 /// Prevents infinite loops from circular sitemap references.
@@ -55,7 +57,7 @@ pub struct SitemapEntry {
 /// Discovery order:
 /// 1. Fetch /robots.txt, parse `Sitemap:` directives
 /// 2. Try common sitemap paths as fallback (skipping any already found)
-/// 3. If sitemap index, recursively fetch child sitemaps
+/// 3. If sitemap index, recursively fetch child sitemaps, each URL once
 /// 4. Deduplicate by URL
 ///
 /// Returns an empty vec (not an error) if no sitemaps are found.
@@ -131,31 +133,36 @@ async fn fetch_sitemaps(
     roots: &[String],
     deadline: Option<std::time::Instant>,
 ) -> Vec<SitemapEntry> {
-    let mut pending: VecDeque<(Vec<usize>, String)> = roots
-        .iter()
-        .enumerate()
-        .map(|(i, url)| (vec![i], url.clone()))
-        .collect();
+    let roots: Vec<String> = roots.iter().map(|url| request_url(url)).collect();
+    let mut pending: VecDeque<(String, usize)> = roots.iter().map(|url| (url.clone(), 0)).collect();
     let mut in_flight = FuturesUnordered::new();
-    let mut parsed: BTreeMap<Vec<usize>, Vec<SitemapEntry>> = BTreeMap::new();
+    let mut depths: HashMap<String, usize> = HashMap::new();
+    let mut indexes: HashMap<String, Vec<String>> = HashMap::new();
+    let mut urlsets: HashMap<String, Vec<SitemapEntry>> = HashMap::new();
 
     loop {
         while in_flight.len() < SITEMAP_CONCURRENCY
-            && let Some((key, url)) = pending.pop_front()
+            && let Some((url, depth)) = pending.pop_front()
         {
-            if key.len() > MAX_RECURSION_DEPTH + 1 {
-                warn!(
-                    depth = key.len() - 1,
-                    "sitemap recursion limit reached, stopping"
-                );
+            if depth > MAX_RECURSION_DEPTH {
+                warn!(depth, "sitemap recursion limit reached, stopping");
                 continue;
             }
+            if let Some(known) = depths.get_mut(&url) {
+                if depth < *known {
+                    *known = depth;
+                    let children = indexes.get(&url).into_iter().flatten();
+                    pending.extend(children.map(|child| (child.clone(), depth + 1)));
+                }
+                continue;
+            }
+            depths.insert(url.clone(), depth);
             in_flight.push(async move {
                 let xml = fetch_sitemap_xml(client, &url, deadline).await;
-                (key, xml)
+                (url, xml)
             });
         }
-        let Some((key, xml)) = in_flight.next().await else {
+        let Some((url, xml)) = in_flight.next().await else {
             break;
         };
         let Some(xml) = xml else {
@@ -163,31 +170,55 @@ async fn fetch_sitemaps(
         };
         match detect_sitemap_type(&xml) {
             SitemapType::UrlSet => {
-                parsed.insert(key, parse_urlset(&xml));
+                urlsets.insert(url, parse_urlset(&xml));
             }
             SitemapType::Index => {
-                let children = parse_sitemap_index(&xml);
+                let depth = depths[&url];
+                let children: Vec<String> = parse_sitemap_index(&xml)
+                    .iter()
+                    .map(|child| request_url(child))
+                    .collect();
                 debug!(
                     count = children.len(),
-                    depth = key.len() - 1,
-                    "found child sitemaps in index"
+                    depth, "found child sitemaps in index"
                 );
-                for (i, child) in children.into_iter().enumerate() {
-                    let mut child_key = key.clone();
-                    child_key.push(i);
-                    pending.push_back((child_key, child));
-                }
+                pending.extend(children.iter().map(|child| (child.clone(), depth + 1)));
+                indexes.insert(url, children);
             }
             SitemapType::Unknown => debug!("unrecognized sitemap format, skipping"),
         }
     }
 
+    in_listed_order(&roots, &indexes, urlsets)
+}
+
+fn in_listed_order(
+    roots: &[String],
+    indexes: &HashMap<String, Vec<String>>,
+    mut urlsets: HashMap<String, Vec<SitemapEntry>>,
+) -> Vec<SitemapEntry> {
+    let mut entries = Vec::new();
     let mut seen_urls: HashSet<String> = HashSet::new();
-    parsed
-        .into_values()
-        .flatten()
-        .filter(|entry| seen_urls.insert(entry.url.clone()))
-        .collect()
+    let mut walked: HashSet<(&String, usize)> = HashSet::new();
+    let mut stack: Vec<(&String, usize)> = roots.iter().rev().map(|url| (url, 0)).collect();
+    while let Some((url, depth)) = stack.pop() {
+        if depth > MAX_RECURSION_DEPTH || !walked.insert((url, depth)) {
+            continue;
+        }
+        let found = urlsets.remove(url).unwrap_or_default();
+        entries.extend(
+            found
+                .into_iter()
+                .filter(|entry| seen_urls.insert(entry.url.clone())),
+        );
+        let children = indexes.get(url).into_iter().flatten().rev();
+        stack.extend(children.map(|child| (child, depth + 1)));
+    }
+    entries
+}
+
+fn request_url(url: &str) -> String {
+    validate_http_url(url).map_or_else(|_| url.to_string(), |parsed| without_fragment(&parsed))
 }
 
 async fn fetch_sitemap_xml(
@@ -1070,6 +1101,216 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(pages(&entries), expected_pages());
+    }
+
+    type Hits = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    async fn serve(
+        answer: impl Fn(&str, usize) -> Option<(u16, String)> + Send + Sync + 'static,
+    ) -> (FetchClient, Hits) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Hits::default();
+        let seen = hits.clone();
+        let answer = std::sync::Arc::new(answer);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (seen, answer) = (seen.clone(), answer.clone());
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        let mut chunk = [0; 1024];
+                        match socket.read(&mut chunk).await {
+                            Ok(n) if n > 0 => head.extend_from_slice(&chunk[..n]),
+                            _ => return,
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let path = head.split(' ').nth(1).unwrap().replacen(SITE, "", 1);
+                    let nth = {
+                        let mut seen = seen.lock().unwrap();
+                        seen.push(path.clone());
+                        seen.iter().filter(|hit| **hit == path).count()
+                    };
+                    if path.starts_with("/slow") {
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
+                    let Some((status, body)) = answer(&path, nth) else {
+                        return;
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status} X\r\nLocation: {body}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        let client = FetchClient::new(crate::FetchConfig {
+            proxy: Some(proxy),
+            ..Default::default()
+        })
+        .unwrap();
+        (client, hits)
+    }
+
+    const SITE: &str = "http://93.184.215.14";
+
+    fn robots(sitemaps: &[&str]) -> Option<(u16, String)> {
+        let lines = sitemaps
+            .iter()
+            .map(|path| format!("Sitemap: {SITE}{path}\n"));
+        Some((200, lines.collect()))
+    }
+
+    fn index<T: std::fmt::Display>(children: impl IntoIterator<Item = T>) -> Option<(u16, String)> {
+        let children = children.into_iter();
+        let body: String = children
+            .map(|path| format!("<sitemap><loc>{SITE}{path}</loc></sitemap>"))
+            .collect();
+        Some((200, format!("<sitemapindex>{body}</sitemapindex>")))
+    }
+
+    fn urlset(pages: &[&str], lastmod: &str) -> Option<(u16, String)> {
+        let body: String = pages
+            .iter()
+            .map(|page| format!("<url><loc>{page}</loc><lastmod>{lastmod}</lastmod></url>"))
+            .collect();
+        Some((200, format!("<urlset>{body}</urlset>")))
+    }
+
+    fn missing() -> Option<(u16, String)> {
+        Some((404, String::new()))
+    }
+
+    async fn discovered(client: &FetchClient) -> Vec<String> {
+        pages(&discover(client, SITE).await.unwrap())
+    }
+
+    fn sorted(hits: &Hits) -> Vec<String> {
+        let mut hits = hits.lock().unwrap().clone();
+        hits.sort();
+        hits
+    }
+
+    #[tokio::test]
+    async fn indexes_that_list_each_other_are_requested_once() {
+        let (client, hits) = serve(|path, _| match path {
+            "/robots.txt" => robots(&["/index-0"]),
+            "/index-0" | "/index-1" | "/index-2" | "/index-3" => {
+                let own = path.replace("index", "pages");
+                let all = (0..4).map(|n| format!("/index-{n}"));
+                index(all.chain([own]))
+            }
+            _ => urlset(&[&path.replace("pages", "page")], "2026-01-01"),
+        })
+        .await;
+        assert_eq!(
+            discovered(&client).await,
+            ["/page-0", "/page-1", "/page-2", "/page-3"]
+        );
+        assert_eq!(hits.lock().unwrap().len(), 9);
+    }
+
+    #[tokio::test]
+    async fn guessed_paths_with_the_same_index_share_its_children() {
+        let (client, hits) = serve(|path, _| match path {
+            "/robots.txt" => missing(),
+            _ if path.starts_with("/child-") => urlset(&[&format!("/page{path}")], "2026-01-01"),
+            _ => index((0..50).map(|n| format!("/child-{n}"))),
+        })
+        .await;
+        assert_eq!(discovered(&client).await.len(), 50);
+        assert_eq!(hits.lock().unwrap().len(), 1 + 8 + 50);
+    }
+
+    #[tokio::test]
+    async fn one_index_costs_one_request_per_child() {
+        let (client, hits) = serve(|path, _| match path {
+            "/robots.txt" => robots(&["/index"]),
+            "/index" => index((0..50).map(|n| format!("/child-{n}"))),
+            _ => urlset(&[&format!("/page{path}")], "2026-01-01"),
+        })
+        .await;
+        let expected: Vec<String> = (0..50).map(|n| format!("/page/child-{n}")).collect();
+        assert_eq!(discovered(&client).await, expected);
+        assert_eq!(hits.lock().unwrap().len(), 1 + 1 + 50);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_sitemap_keeps_the_place_and_values_of_its_first_listing() {
+        let (client, hits) = serve(|path, _| match path {
+            "/robots.txt" => robots(&["/slow-index", "/shared", "/late"]),
+            "/slow-index" => index(["/early", "/shared"]),
+            "/early" => urlset(&["/a"], "early"),
+            "/shared" => urlset(&["/a", "/b", "/c"], "shared"),
+            _ => urlset(&["/c", "/d"], "late"),
+        })
+        .await;
+        let entries = discover(&client, SITE).await.unwrap();
+        let listed: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|e| (e.url.as_str(), e.last_modified.as_deref().unwrap()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("/a", "early"),
+                ("/b", "shared"),
+                ("/c", "shared"),
+                ("/d", "late")
+            ]
+        );
+        assert_eq!(hits.lock().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_sitemap_first_seen_at_the_depth_limit_still_opens_when_listed_nearer() {
+        let (client, hits) = serve(|path, _| match path {
+            "/robots.txt" => robots(&["/slow-index", "/deep-1"]),
+            "/slow-index" => index(["/deep-6"]),
+            "/deep-6" => index(["/pages"]),
+            "/pages" => urlset(&["/found"], "2026-01-01"),
+            _ => {
+                let n: usize = path.trim_start_matches("/deep-").parse().unwrap();
+                index([format!("/deep-{}", n + 1)])
+            }
+        })
+        .await;
+        assert_eq!(discovered(&client).await, ["/found"]);
+        assert_eq!(hits.lock().unwrap().len(), 9);
+    }
+
+    #[tokio::test]
+    async fn only_urls_that_send_the_same_request_count_as_one_sitemap() {
+        let (client, hits) = serve(|path, _| match path {
+            "/robots.txt" => robots(&["/a", "/a#top", "/x/../a", "/a/", "/A", "/a?p=1", "/moved"]),
+            "/moved" => Some((302, format!("{SITE}/a"))),
+            _ => urlset(&[path], "2026-01-01"),
+        })
+        .await;
+        assert_eq!(discovered(&client).await, ["/a", "/a/", "/A", "/a?p=1"]);
+        assert_eq!(
+            sorted(&hits),
+            ["/A", "/a", "/a", "/a/", "/a?p=1", "/moved", "/robots.txt"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sitemap_that_fails_once_is_retried_and_not_lost() {
+        let (client, hits) = serve(|path, nth| match (path, nth) {
+            ("/robots.txt", _) => robots(&["/busy", "/dropped", "/busy", "/dropped"]),
+            ("/busy", 1) => Some((503, String::new())),
+            ("/dropped", 1) => None,
+            _ => urlset(&[path], "2026-01-01"),
+        })
+        .await;
+        assert_eq!(discovered(&client).await, ["/busy", "/dropped"]);
+        assert_eq!(
+            sorted(&hits),
+            ["/busy", "/busy", "/dropped", "/dropped", "/robots.txt"]
+        );
     }
 
     #[test]

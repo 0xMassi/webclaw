@@ -1286,7 +1286,9 @@ async fn run() {
             eprintln!("error: --research requires WEBCLAW_API_KEY (set via env or --api-key)");
             exit(1);
         };
-        if let Err(e) = run_research(&cloud, query, cli.deep).await {
+        if let Err(e) =
+            run_research(&cloud, query, cli.deep, std::time::Duration::from_secs(3)).await
+        {
             eprintln!("error: {e}");
             exit(1);
         }
@@ -1449,7 +1451,7 @@ mod tests {
         });
         let cloud = webclaw_fetch::cloud::CloudClient::with_key_and_base("staging-key", base);
 
-        let result = run_research(&cloud, "rust", false).await;
+        let result = run_research(&cloud, "rust", false, std::time::Duration::ZERO).await;
 
         assert_eq!(
             result,

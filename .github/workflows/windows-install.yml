@@ -2,7 +2,7 @@ name: Windows installation
 
 on:
   push:
-    branches: [main, 'codex/italian-findings-core']
+    branches: [main, staging]
   pull_request:
     paths:
       - 'crates/**'
@@ -46,16 +46,21 @@ jobs:
           cmake --version
           rustc --version
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-      - name: Install this exact commit and run it
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Install this commit from its checkout and run it
         shell: pwsh
         run: |
-          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
-            cargo install --path crates/webclaw-cli --locked --root "$env:RUNNER_TEMP\source-install"
-          } else {
-            cargo install --git https://github.com/0xMassi/webclaw.git --rev "$env:GITHUB_SHA" --locked --root "$env:RUNNER_TEMP\source-install" webclaw-cli
-          }
+          cargo install --path crates/webclaw-cli --debug --locked --root "$env:RUNNER_TEMP\source-install"
           if ($LASTEXITCODE -ne 0) { throw 'Cargo installation failed' }
           ./scripts/windows-install-smoke.ps1 -Binary "$env:RUNNER_TEMP\source-install\bin\webclaw.exe"
+      - name: Install the release build from git and run it
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        run: |
+          cargo install --git https://github.com/0xMassi/webclaw.git --rev "$env:GITHUB_SHA" --locked --root "$env:RUNNER_TEMP\git-install" webclaw-cli
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo installation failed' }
+          ./scripts/windows-install-smoke.ps1 -Binary "$env:RUNNER_TEMP\git-install\bin\webclaw.exe"
       - name: Extract the published Windows ZIP and run it
         shell: pwsh
         env:

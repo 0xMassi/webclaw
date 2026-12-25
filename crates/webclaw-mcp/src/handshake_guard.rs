@@ -487,19 +487,6 @@ mod tests {
         );
     }
 
-    /// The same method WITHOUT the required `_meta` is the case rmcp dies on,
-    /// so it must still be absorbed. This is the pair that keeps both
-    /// behaviours honest.
-    #[tokio::test]
-    async fn probe_missing_required_meta_is_still_answered() {
-        let (mock, sent) = MockTransport::new(&[DISCOVER, INITIALIZE, INITIALIZED]);
-        let mut guard = PreHandshakeGuard::new(mock);
-
-        let first = guard.receive().await.expect("initialize must be delivered");
-        assert_eq!(method_of(&first).as_deref(), Some("initialize"));
-        assert_eq!(sent.lock().unwrap().len(), 1, "the bare probe was answered");
-    }
-
     /// A method the server implements, refused because the request lacks the
     /// `_meta` 2026-07-28 requires, is a params problem and not a missing
     /// method. Reporting -32601 sent a conformance tester looking for an

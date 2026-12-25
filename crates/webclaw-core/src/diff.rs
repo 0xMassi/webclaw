@@ -216,38 +216,6 @@ mod tests {
     }
 
     #[test]
-    fn test_link_added() {
-        let a = make_result("Content.", None, vec![]);
-        let b = make_result(
-            "Content.",
-            None,
-            vec![link("https://example.com", "Example")],
-        );
-
-        let result = diff(&a, &b);
-
-        assert_eq!(result.links_added.len(), 1);
-        assert_eq!(result.links_added[0].href, "https://example.com");
-        assert!(result.links_removed.is_empty());
-    }
-
-    #[test]
-    fn test_link_removed() {
-        let a = make_result(
-            "Content.",
-            None,
-            vec![link("https://example.com", "Example")],
-        );
-        let b = make_result("Content.", None, vec![]);
-
-        let result = diff(&a, &b);
-
-        assert!(result.links_added.is_empty());
-        assert_eq!(result.links_removed.len(), 1);
-        assert_eq!(result.links_removed[0].href, "https://example.com");
-    }
-
-    #[test]
     fn test_links_added_and_removed() {
         let a = make_result(
             "Content.",

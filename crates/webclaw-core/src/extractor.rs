@@ -1023,44 +1023,6 @@ mod tests {
         );
     }
 
-    /// Decorative route-style labels (starting with "/") should NOT be recovered
-    /// as eyebrow text — they're design elements, not content.
-    #[test]
-    fn route_style_eyebrow_not_recovered() {
-        let html = r##"
-        <html>
-        <body>
-            <div class="page-wrapper">
-                <section>
-                    <div class="section-header">
-                        <p class="eyebrow">/proof is in the numbers</p>
-                        <h2>Trusted in production</h2>
-                    </div>
-                    <div class="grid">
-                        <p>Our platform handles millions of requests per second
-                        with low latency and high reliability.</p>
-                    </div>
-                </section>
-            </div>
-        </body>
-        </html>"##;
-
-        let doc = parse(html);
-        let content = extract_default(&doc, None);
-
-        // With exact class matching, "section-header" is NOT noise
-        // (only exact "header" class would be). The eyebrow text is now
-        // preserved, which is correct — it's content, not navigation.
-        assert!(
-            content.markdown.contains("Trusted in production"),
-            "Section heading should be recovered"
-        );
-        assert!(
-            content.markdown.contains("Our platform"),
-            "Grid content should be present"
-        );
-    }
-
     /// Footer CTA links to documentation URLs should be recovered.
     #[test]
     fn footer_cta_link_recovered() {

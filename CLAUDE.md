@@ -147,8 +147,9 @@ Integration tests live under `crates/*/tests/` (`webclaw-core/tests/content_cont
 (honors `TARGETS_FILE` and the proxy env vars). Note the `--ignored`; without
 it the benchmark is skipped.
 
-CI (`.github/workflows/ci.yml`, with `RUSTFLAGS=--cfg reqwest_unstable`) runs four jobs — match them locally before pushing:
+CI (`.github/workflows/ci.yml`, with `RUSTFLAGS=--cfg reqwest_unstable`) runs on PRs and on pushes to `main` and `staging`; those pushes fill the caches PRs start from. Match its jobs locally before pushing:
 - `cargo test --workspace`
+- `cargo test -p webclaw-fetch --features browser --lib render`
 - `cargo fmt --check --all` + `cargo clippy --all -- -D warnings` (warnings fail CI)
 - `cargo check --target wasm32-unknown-unknown -p webclaw-core` **with and without** `--no-default-features` (guards the WASM-safe rule)
 - `cargo doc --no-deps --workspace`

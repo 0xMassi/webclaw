@@ -300,6 +300,7 @@ pub(crate) async fn run_research(
     cloud: &webclaw_fetch::cloud::CloudClient,
     query: &str,
     deep: bool,
+    poll_every: std::time::Duration,
 ) -> Result<(), String> {
     let mut body = serde_json::json!({ "query": query });
     if deep {
@@ -325,7 +326,7 @@ pub(crate) async fn run_research(
     eprintln!("Job started: {job_id}");
 
     for poll in 0..200 {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        tokio::time::sleep(poll_every).await;
 
         let status_resp = cloud
             .get(&format!("research/{job_id}"))

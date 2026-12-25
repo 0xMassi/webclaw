@@ -20,6 +20,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     env:
+      CARGO_PROFILE_RELEASE_LTO: 'off'
       RUSTFLAGS: '--cfg reqwest_unstable'
       LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
     steps:

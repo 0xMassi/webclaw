@@ -30,6 +30,23 @@ use config::*;
 use formatting::*;
 use research_store::*;
 
+type LlmChain = Arc<tokio::sync::OnceCell<Option<webclaw_llm::ProviderChain>>>;
+
+async fn ready_chain(cell: &LlmChain) -> Option<&webclaw_llm::ProviderChain> {
+    cell.get_or_init(|| async {
+        let chain = webclaw_llm::ProviderChain::default().await;
+        if chain.is_empty() {
+            warn!("no LLM providers available -- extract/summarize tools will fail");
+            None
+        } else {
+            info!(providers = chain.len(), "LLM provider chain ready");
+            Some(chain)
+        }
+    })
+    .await
+    .as_ref()
+}
+
 #[derive(Clone)]
 pub struct WebclawMcp {
     /// Holds the registered MCP tools. `rmcp >= 1.3` reads this through a
@@ -52,7 +69,7 @@ pub struct WebclawMcp {
     /// part of the shape and varies per call). So a single OnceLock for
     /// Firefox covers the one real cacheable case without a full LRU.
     firefox_client: Arc<OnceLock<Arc<webclaw_fetch::FetchClient>>>,
-    llm_chain: Option<Arc<webclaw_llm::ProviderChain>>,
+    llm_chain: LlmChain,
     cloud: Option<CloudClient>,
 }
 #[tool_router]
@@ -84,14 +101,11 @@ impl WebclawMcp {
             fetch_client = fetch_client.with_cloud(c.clone());
         }
 
-        let chain = webclaw_llm::ProviderChain::default().await;
-        let llm_chain = if chain.is_empty() {
-            warn!("no LLM providers available -- extract/summarize tools will fail");
-            None
-        } else {
-            info!(providers = chain.len(), "LLM provider chain ready");
-            Some(Arc::new(chain))
-        };
+        let llm_chain = LlmChain::default();
+        let cell = llm_chain.clone();
+        tokio::spawn(async move {
+            ready_chain(&cell).await;
+        });
 
         if cloud.is_some() {
             info!("cloud API fallback enabled (WEBCLAW_API_KEY set)");
@@ -917,8 +931,7 @@ impl WebclawMcp {
             return Err("Either 'schema' or 'prompt' is required for extraction.".into());
         }
 
-        // No local LLM — fall back to cloud API directly
-        let Some(chain) = self.llm_chain.as_deref() else {
+        let Some(chain) = ready_chain(&self.llm_chain).await else {
             let cloud = self.cloud.as_ref().ok_or(
                 "No LLM providers available. Set OPENAI_API_KEY, ANTHROPIC_API_KEY, or WEBCLAW_API_KEY for cloud fallback.",
             )?;
@@ -976,8 +989,7 @@ impl WebclawMcp {
         url: &str,
         max_sentences: Option<usize>,
     ) -> Result<String, String> {
-        // No local LLM — fall back to cloud API directly
-        let Some(chain) = self.llm_chain.as_deref() else {
+        let Some(chain) = ready_chain(&self.llm_chain).await else {
             let cloud = self.cloud.as_ref().ok_or(
                 "No LLM providers available. Set OPENAI_API_KEY, ANTHROPIC_API_KEY, or WEBCLAW_API_KEY for cloud fallback.",
             )?;
@@ -1473,7 +1485,7 @@ mod tests {
             ),
             fetch_config: config,
             firefox_client: Default::default(),
-            llm_chain: None,
+            llm_chain: std::sync::Arc::new(tokio::sync::OnceCell::new_with(Some(None))),
             cloud,
         }
     }

@@ -978,8 +978,12 @@ async fn save_batch(
         let Some(fetched) = fetches.join_next().await else {
             break;
         };
-        let Ok((i, page)) = fetched else {
-            continue;
+        let (i, page) = match fetched {
+            Ok(done) => done,
+            Err(e) => {
+                eprintln!("warning: batch task failed: {e}");
+                continue;
+            }
         };
         let outcome = match page {
             Ok(mut extraction) => {

@@ -17,6 +17,7 @@
 
 mod auth;
 mod error;
+mod llm;
 mod routes;
 mod state;
 

@@ -11,7 +11,7 @@
 use axum::{Json, extract::State};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use webclaw_llm::{ProviderChain, extract::extract_json, extract::extract_with_prompt};
+use webclaw_llm::{extract::extract_json, extract::extract_with_prompt};
 
 use crate::{error::ApiError, state::AppState};
 
@@ -60,7 +60,7 @@ pub(crate) async fn extract_from_content(
         ));
     }
 
-    let chain = ProviderChain::default().await;
+    let chain = crate::llm::provider_chain().await;
     if chain.is_empty() {
         return Err(ApiError::Llm(
             "no LLM providers configured (set OLLAMA_HOST, OPENAI_API_KEY, GEMINI_API_KEY, ANTHROPIC_API_KEY, ATLASCLOUD_API_KEY, or ORCAROUTER_API_KEY)"

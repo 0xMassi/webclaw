@@ -1,8 +1,8 @@
 //! Page change monitoring (`--watch`), command triggers, and webhook delivery.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
+use tokio::task::JoinHandle;
 use webclaw_core::{ChangeStatus, ExtractionOptions};
 use webclaw_fetch::{FetchClient, FetchConfig};
 
@@ -76,10 +76,9 @@ pub(crate) async fn spawn_on_change(cmd: &str, stdin_payload: &[u8]) {
 
 /// Fire a webhook POST with a JSON payload. Spawns the send on a background task
 /// and returns its `JoinHandle` so callers that need delivery (e.g. one-shot
-/// crawl/batch runs that exit immediately after) can `.await` it; long-running
-/// loops can drop the handle and let it run fire-and-forget. Errors are logged
+/// crawl/batch runs that exit immediately after) can `.await` it. Errors are logged
 /// to stderr. Auto-detects Discord and Slack webhook URLs and wraps the payload.
-pub(crate) fn fire_webhook(url: &str, payload: &serde_json::Value) -> tokio::task::JoinHandle<()> {
+pub(crate) fn fire_webhook(url: &str, payload: &serde_json::Value) -> JoinHandle<()> {
     let url = url.to_string();
     let is_discord = url.contains("discord.com/api/webhooks");
     let is_slack = url.contains("hooks.slack.com");
@@ -157,20 +156,43 @@ pub(crate) async fn run_watch(cli: &Cli, urls: &[String]) -> Result<(), String> 
         Arc::new(FetchClient::new(config.clone()).map_err(|e| format!("client error: {e}"))?);
     let options = build_extraction_options(cli);
 
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&cancelled);
-    tokio::spawn(async move {
+    let mut ctrl_c = tokio::spawn(async {
         tokio::signal::ctrl_c().await.ok();
-        flag.store(true, Ordering::Relaxed);
     });
 
     let watched = if urls.len() == 1 {
-        run_watch_single(cli, &client, &options, &urls[0], &cancelled).await
+        run_watch_single(cli, &client, &options, &urls[0], &mut ctrl_c).await
     } else {
-        run_watch_multi(cli, &client, &options, urls, &cancelled).await
+        run_watch_multi(cli, &client, &options, urls, &mut ctrl_c).await
     };
     close_browser(&config).await;
     watched
+}
+
+async fn stopped_before_next_check(
+    interval_secs: u64,
+    ctrl_c: &mut JoinHandle<()>,
+    webhooks: &mut Vec<JoinHandle<()>>,
+) -> bool {
+    webhooks.retain(|webhook| !webhook.is_finished());
+    let next_check = tokio::time::sleep(std::time::Duration::from_secs(interval_secs.max(1)));
+    tokio::pin!(next_check);
+    tokio::select! {
+        biased;
+        _ = ctrl_c => {}
+        _ = &mut next_check => return false,
+    }
+    let deliveries = async {
+        for webhook in webhooks {
+            let _ = webhook.await;
+        }
+    };
+    tokio::select! {
+        _ = deliveries => {}
+        _ = next_check => {}
+    }
+    eprintln!("[watch] Stopped");
+    true
 }
 
 /// Original single-URL watch loop -- backward compatible.
@@ -179,7 +201,7 @@ pub(crate) async fn run_watch_single(
     client: &Arc<FetchClient>,
     options: &ExtractionOptions,
     url: &str,
-    cancelled: &Arc<AtomicBool>,
+    ctrl_c: &mut JoinHandle<()>,
 ) -> Result<(), String> {
     let mut previous = client
         .fetch_and_extract_with_options(url, options)
@@ -191,16 +213,9 @@ pub(crate) async fn run_watch_single(
         previous.metadata.word_count
     );
 
-    loop {
-        // Clamp to >=1s: `--watch-interval 0` would otherwise spin the
-        // fetch loop with zero delay and hammer the target.
-        tokio::time::sleep(std::time::Duration::from_secs(cli.watch_interval.max(1))).await;
+    let mut webhooks = Vec::new();
 
-        if cancelled.load(Ordering::Relaxed) {
-            eprintln!("[watch] Stopped");
-            break;
-        }
-
+    while !stopped_before_next_check(cli.watch_interval, ctrl_c, &mut webhooks).await {
         let current = match client.fetch_and_extract_with_options(url, options).await {
             Ok(result) => result,
             Err(e) => {
@@ -223,7 +238,7 @@ pub(crate) async fn run_watch_single(
             }
 
             if let Some(ref webhook_url) = cli.webhook {
-                fire_webhook(
+                webhooks.push(fire_webhook(
                     webhook_url,
                     &serde_json::json!({
                         "event": "watch_change",
@@ -234,7 +249,7 @@ pub(crate) async fn run_watch_single(
                         "links_added": diff.links_added.len(),
                         "links_removed": diff.links_removed.len(),
                     }),
-                );
+                ));
             }
 
             previous = current;
@@ -250,11 +265,10 @@ pub(crate) async fn run_watch_multi(
     client: &Arc<FetchClient>,
     options: &ExtractionOptions,
     urls: &[String],
-    cancelled: &Arc<AtomicBool>,
+    ctrl_c: &mut JoinHandle<()>,
 ) -> Result<(), String> {
     let url_refs: Vec<&str> = urls.iter().map(|u| u.as_str()).collect();
 
-    // Initial pass: fetch all URLs in parallel
     let initial_results = client
         .fetch_and_extract_batch_with_options(&url_refs, cli.concurrency, options)
         .await;
@@ -285,16 +299,9 @@ pub(crate) async fn run_watch_multi(
 
     let mut check_number = 0u64;
 
-    loop {
-        // Clamp to >=1s: `--watch-interval 0` would otherwise spin the
-        // fetch loop with zero delay and hammer the target.
-        tokio::time::sleep(std::time::Duration::from_secs(cli.watch_interval.max(1))).await;
+    let mut webhooks = Vec::new();
 
-        if cancelled.load(Ordering::Relaxed) {
-            eprintln!("[watch] Stopped");
-            break;
-        }
-
+    while !stopped_before_next_check(cli.watch_interval, ctrl_c, &mut webhooks).await {
         check_number += 1;
 
         let current_results = client
@@ -320,7 +327,6 @@ pub(crate) async fn run_watch_multi(
                             snapshots.insert(r.url, current);
                         }
                     } else {
-                        // URL failed initially, first successful fetch -- store as baseline
                         snapshots.insert(r.url, current);
                         same_count += 1;
                     }
@@ -354,7 +360,6 @@ pub(crate) async fn run_watch_multi(
                 eprintln!("  -> {url} (word delta: {delta:+})");
             }
 
-            // Fire --on-change once with all changes
             if let Some(ref cmd) = cli.on_change {
                 let payload = serde_json::json!({
                     "event": "watch_changes",
@@ -368,9 +373,8 @@ pub(crate) async fn run_watch_multi(
                 spawn_on_change(cmd, payload_json.as_bytes()).await;
             }
 
-            // Fire webhook once with aggregate payload
             if let Some(ref webhook_url) = cli.webhook {
-                fire_webhook(
+                webhooks.push(fire_webhook(
                     webhook_url,
                     &serde_json::json!({
                         "event": "watch_changes",
@@ -380,10 +384,37 @@ pub(crate) async fn run_watch_multi(
                         "same": same_count,
                         "changes": changed,
                     }),
-                );
+                ));
             }
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn ctrl_c_lets_a_webhook_in_flight_finish_first() {
+        let delivered = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&delivered);
+        let mut webhooks = vec![tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            flag.store(true, Ordering::Relaxed);
+        })];
+        let mut ctrl_c = tokio::spawn(async {});
+
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(60),
+            super::stopped_before_next_check(3600, &mut ctrl_c, &mut webhooks),
+        )
+        .await;
+
+        assert_eq!(stopped, Ok(true));
+        assert!(delivered.load(Ordering::Relaxed));
+    }
 }

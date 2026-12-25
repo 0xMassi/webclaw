@@ -1,9 +1,12 @@
 /// Change tracking between two extraction snapshots.
 /// Pure computation -- no I/O, WASM-safe.
 use std::collections::HashSet;
+use std::fmt::Write as _;
 
 use serde::Serialize;
-use similar::TextDiff;
+use similar::algorithms::IdentifyDistinct;
+use similar::udiff::UnifiedHunkHeader;
+use similar::{Algorithm, DiffOp, DiffableStr, capture_diff, capture_diff_slices, group_diff_ops};
 
 use crate::types::{ExtractionResult, Link};
 
@@ -61,18 +64,94 @@ fn compute_text_diff(old: &str, new: &str) -> Option<String> {
         return None;
     }
 
-    let diff = TextDiff::from_lines(old, new);
-    let unified = diff
-        .unified_diff()
-        .context_radius(3)
-        .header("old", "new")
-        .to_string();
-
-    if unified.is_empty() {
-        None
+    let old_lines = old.tokenize_lines();
+    let new_lines = new.tokenize_lines();
+    let ops = if old_lines.len().max(new_lines.len()) <= 100 {
+        capture_diff_slices(Algorithm::Myers, &old_lines, &new_lines)
     } else {
-        Some(unified)
+        let ids = IdentifyDistinct::<u32>::new(
+            &old_lines,
+            0..old_lines.len(),
+            &new_lines,
+            0..new_lines.len(),
+        );
+        same_shared_lines_ops(&ids).unwrap_or_else(|| {
+            capture_diff(
+                Algorithm::Myers,
+                ids.old_lookup(),
+                ids.old_range(),
+                ids.new_lookup(),
+                ids.new_range(),
+            )
+        })
+    };
+
+    Some(render_unified(&old_lines, &new_lines, ops))
+}
+
+fn same_shared_lines_ops(ids: &IdentifyDistinct<u32>) -> Option<Vec<DiffOp>> {
+    let (old, new) = (ids.old_lookup(), ids.new_lookup());
+    let (old_len, new_len) = (ids.old_range().len(), ids.new_range().len());
+    let mut in_old = vec![false; old_len + new_len];
+    let mut in_new = in_old.clone();
+    (0..old_len).for_each(|i| in_old[old[i] as usize] = true);
+    (0..new_len).for_each(|i| in_new[new[i] as usize] = true);
+    let shared_old = (0..old_len).filter(|&i| in_new[old[i] as usize]);
+    let shared_new = (0..new_len).filter(|&i| in_old[new[i] as usize]);
+    let old_order = shared_old.clone().map(|i| old[i]);
+    if !old_order.eq(shared_new.clone().map(|i| new[i])) {
+        return None;
     }
+
+    let mut ops = Vec::new();
+    let (mut old_index, mut new_index) = (0, 0);
+    for (old_match, new_match) in shared_old
+        .zip(shared_new)
+        .chain(std::iter::once((old_len, new_len)))
+    {
+        if old_match > old_index {
+            ops.push(DiffOp::Delete {
+                old_index,
+                old_len: old_match - old_index,
+                new_index,
+            });
+        }
+        if new_match > new_index {
+            ops.push(DiffOp::Insert {
+                old_index: old_match,
+                new_index,
+                new_len: new_match - new_index,
+            });
+        }
+        if old_match < old_len {
+            if let Some(DiffOp::Equal { len, .. }) = ops.last_mut() {
+                *len += 1;
+            } else {
+                ops.push(DiffOp::Equal {
+                    old_index: old_match,
+                    new_index: new_match,
+                    len: 1,
+                });
+            }
+        }
+        (old_index, new_index) = (old_match + 1, new_match + 1);
+    }
+    Some(ops)
+}
+
+fn render_unified(old: &[&str], new: &[&str], ops: Vec<DiffOp>) -> String {
+    let mut out = String::from("--- old\n+++ new\n");
+    for hunk in group_diff_ops(ops, 3) {
+        let _ = writeln!(out, "{}", UnifiedHunkHeader::new(&hunk));
+        for change in hunk.iter().flat_map(|op| op.iter_changes(old, new)) {
+            let _ = write!(out, "{}", change.tag());
+            out.push_str(change.value());
+            if change.missing_newline() {
+                out.push_str("\n\\ No newline at end of file\n");
+            }
+        }
+    }
+    out
 }
 
 /// Compare each metadata field, returning only those that changed.
@@ -304,6 +383,65 @@ mod tests {
             diff_text.contains("+line changed"),
             "should show added line"
         );
+    }
+
+    #[test]
+    fn test_rewritten_snapshot_does_not_compare_every_line_pair() {
+        const BLOCKS: usize = 100_000;
+        let old: String = (0..BLOCKS).map(|i| format!("a{i}\n\n")).collect();
+        let new: String = (0..BLOCKS).map(|i| format!("b{i}\n\n")).collect();
+        let lines = 2 * BLOCKS;
+        let expected = (0..BLOCKS).fold(
+            format!("--- old\n+++ new\n@@ -1,{lines} +1,{lines} @@\n"),
+            |text, i| text + &format!("-a{i}\n+b{i}\n \n"),
+        );
+
+        assert!(compute_text_diff(&old, &new) == Some(expected));
+    }
+
+    #[test]
+    fn test_text_diff_matches_plain_line_diff() {
+        let mut seed = 1u64;
+        let mut roll = |sides: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % sides
+        };
+        let mut same_shared_lines = 0;
+        for round in 0..600 {
+            let (mut old, mut new) = (String::new(), String::new());
+            for line in 0..90 + roll(80) {
+                let shared = ["\n", "a\n", "b\r\n", "c\n"][roll(4) as usize];
+                match roll(4) {
+                    0 => old.push_str(&format!("old {line}\n")),
+                    1 => new.push_str(&format!("new {line}\n")),
+                    2 if round % 2 == 0 && roll(20) == 0 => old.push_str(shared),
+                    _ => {
+                        old.push_str(shared);
+                        new.push_str(shared);
+                    }
+                }
+            }
+            if roll(2) == 0 {
+                new.push_str("no newline at the end");
+            }
+            let (old_lines, new_lines) = (old.tokenize_lines(), new.tokenize_lines());
+            let ids = IdentifyDistinct::new(
+                &old_lines,
+                0..old_lines.len(),
+                &new_lines,
+                0..new_lines.len(),
+            );
+            same_shared_lines += usize::from(same_shared_lines_ops(&ids).is_some());
+            let expected = similar::TextDiff::from_lines(&old, &new)
+                .unified_diff()
+                .header("old", "new")
+                .to_string();
+
+            assert_eq!(compute_text_diff(&old, &new), Some(expected));
+        }
+        assert!((300..600).contains(&same_shared_lines));
     }
 
     #[test]

@@ -656,6 +656,8 @@ curl -X POST https://api.webclaw.io/v1/scrape \
 
 The CLI and MCP server work locally without an account for the core extraction path.
 
+On several URLs, `--summarize`, `--extract-prompt` and `--extract-json` send the LLM one request at a time unless you pass `--concurrency`; set it no higher than the number of parallel requests your provider accepts.
+
 Use the hosted API at [webclaw.io](https://webclaw.io) when you need:
 
 - protected-site access without managing infrastructure

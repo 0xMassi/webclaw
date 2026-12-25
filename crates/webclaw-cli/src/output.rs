@@ -211,8 +211,7 @@ pub(crate) fn write_to_file(dir: &Path, filename: &str, content: &str) -> Result
     }
 
     write_whole(&dest, content).map_err(|e| format!("failed to write {}: {e}", dest.display()))?;
-    let word_count = content.split_whitespace().count();
-    eprintln!("Saved: {} ({word_count} words)", dest.display());
+    report_saved(&dest, content);
     Ok(())
 }
 
@@ -231,6 +230,11 @@ fn write_whole(dest: &Path, content: &str) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&part);
     }
     written
+}
+
+pub(crate) fn report_saved(dest: &Path, content: &str) {
+    let word_count = content.split_whitespace().count();
+    eprintln!("Saved: {} ({word_count} words)", dest.display());
 }
 
 /// Get raw HTML from an extraction result, falling back to markdown if unavailable.

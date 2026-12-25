@@ -15,13 +15,15 @@ mod output;
 mod warc_io;
 mod watch;
 
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::Parser;
+use tokio::task::JoinSet;
 use tracing_subscriber::EnvFilter;
 #[cfg(test)]
 use webclaw_core::Metadata;
@@ -896,6 +898,12 @@ async fn run_batch(cli: &Cli, entries: &[(String, Option<String>)]) -> Result<()
 
     let urls: Vec<&str> = entries.iter().map(|(u, _)| u.as_str()).collect();
     let options = build_extraction_options(cli);
+    if let Some(dir) = &cli.output_dir {
+        let saved = save_batch(cli, dir, &client, &Arc::new(options), entries).await;
+        close_browser(&config).await;
+        let (ok, errors) = saved?;
+        return finish_batch(cli, &urls, ok, errors).await;
+    }
     let mut results = client
         .fetch_and_extract_batch_with_options(&urls, cli.concurrency, &options)
         .await;
@@ -921,26 +929,7 @@ async fn run_batch(cli: &Cli, entries: &[(String, Option<String>)]) -> Result<()
         }
     }
 
-    let custom_names: std::collections::HashMap<&str, &str> = entries
-        .iter()
-        .filter_map(|(url, name)| name.as_deref().map(|n| (url.as_str(), n)))
-        .collect();
-
-    if let Some(ref dir) = cli.output_dir {
-        let mut saved = 0usize;
-        for r in &results {
-            if let Ok(ref extraction) = r.result {
-                let filename = custom_names
-                    .get(r.url.as_str())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| url_to_filename(&r.url, &cli.format));
-                let content = format_output(extraction, &cli.format, cli.metadata);
-                write_to_file(dir, &filename, &content)?;
-                saved += 1;
-            }
-        }
-        eprintln!("Saved {saved} files to {}", dir.display());
-    } else if let Some(sizes) = chunk_sizes(cli) {
+    if let Some(sizes) = chunk_sizes(cli) {
         let chunks: Vec<_> = results
             .iter()
             .filter_map(|r| {
@@ -957,20 +946,108 @@ async fn run_batch(cli: &Cli, entries: &[(String, Option<String>)]) -> Result<()
         print_batch_output(&results, &cli.format, cli.metadata);
     }
 
-    eprintln!(
-        "Fetched {} URLs ({} ok, {} errors)",
-        results.len(),
-        ok,
-        errors
-    );
+    finish_batch(cli, &urls, ok, errors).await
+}
+
+async fn save_batch(
+    cli: &Cli,
+    dir: &Path,
+    client: &Arc<FetchClient>,
+    options: &Arc<ExtractionOptions>,
+    entries: &[(String, Option<String>)],
+) -> Result<(usize, usize), String> {
+    let custom_names: HashMap<&str, &str> = entries
+        .iter()
+        .filter_map(|(url, name)| name.as_deref().map(|n| (url.as_str(), n)))
+        .collect();
+    let mut queue = entries.iter().enumerate();
+    let mut fetches = JoinSet::new();
+    let mut outcomes = BTreeMap::new();
+    let mut writers = HashMap::new();
+    let mut written = Ok(());
+    while written.is_ok() {
+        while fetches.len() < cli.concurrency.max(1)
+            && let Some((i, (url, _))) = queue.next()
+        {
+            let (client, options, url) = (Arc::clone(client), Arc::clone(options), url.clone());
+            fetches.spawn(async move {
+                let page = client.fetch_and_extract_with_options(&url, &options).await;
+                (i, page)
+            });
+        }
+        let Some(fetched) = fetches.join_next().await else {
+            break;
+        };
+        let Ok((i, page)) = fetched else {
+            continue;
+        };
+        let outcome = match page {
+            Ok(mut extraction) => {
+                if cli.citations {
+                    cite_pages([&mut extraction], false);
+                }
+                let url = entries[i].0.as_str();
+                let filename = custom_names
+                    .get(url)
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| url_to_filename(url, &cli.format));
+                let content = format_output(&extraction, &cli.format, cli.metadata);
+                written = save_unless_later(dir, &filename, &content, i, &mut writers);
+                Ok(detect_empty(&extraction))
+            }
+            Err(e) => Err(e),
+        };
+        outcomes.insert(i, outcome);
+    }
+    fetches.shutdown().await;
+
+    let mut errors = 0usize;
+    for (i, outcome) in &outcomes {
+        let url = &entries[*i].0;
+        match outcome {
+            Ok(reason) => warn_empty(url, reason),
+            Err(e) => {
+                eprintln!("error: {url} -- {e}");
+                errors += 1;
+            }
+        }
+    }
+    written?;
+    let saved = outcomes.len() - errors;
+    eprintln!("Saved {saved} files to {}", dir.display());
+    Ok((saved, errors))
+}
+
+fn save_unless_later(
+    dir: &Path,
+    filename: &str,
+    content: &str,
+    position: usize,
+    writers: &mut HashMap<PathBuf, usize>,
+) -> Result<(), String> {
+    let dest = dir.join(safe_relative_filename(filename)?);
+    let taken = dest.canonicalize().ok().and_then(|p| writers.get(&p));
+    if taken.is_some_and(|&writer| writer > position) {
+        report_saved(&dest, content);
+        return Ok(());
+    }
+    write_to_file(dir, filename, content)?;
+    if let Ok(path) = dest.canonicalize() {
+        writers.insert(path, position);
+    }
+    Ok(())
+}
+
+async fn finish_batch(cli: &Cli, urls: &[&str], ok: usize, errors: usize) -> Result<(), String> {
+    let total = ok + errors;
+    eprintln!("Fetched {total} URLs ({ok} ok, {errors} errors)");
 
     if let Some(ref webhook_url) = cli.webhook {
-        let urls: Vec<&str> = results.iter().map(|r| r.url.as_str()).collect();
         let handle = fire_webhook(
             webhook_url,
             &serde_json::json!({
                 "event": "batch_complete",
-                "total": results.len(),
+                "total": total,
                 "ok": ok,
                 "errors": errors,
                 "urls": urls,
@@ -980,7 +1057,7 @@ async fn run_batch(cli: &Cli, entries: &[(String, Option<String>)]) -> Result<()
     }
 
     if errors > 0 {
-        Err(format!("{errors} of {} URLs failed", results.len()))
+        Err(format!("{errors} of {total} URLs failed"))
     } else {
         Ok(())
     }

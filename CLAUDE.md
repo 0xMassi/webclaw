@@ -268,7 +268,8 @@ Bump `[workspace.package] version` in the root `Cargo.toml`, commit, then push
    `ubuntu-22.04` on purpose (glibc 2.35 — building on 24.04 emits a
    `GLIBC_2.38` requirement that won't start on Debian 12 / Ubuntu 22.04, see
    issue #73). Don't bump those to `ubuntu-latest`. musl targets build with
-   cargo-zigbuild and are glibc-independent.
+   cargo-zigbuild and are glibc-independent. Both Linux aarch64 targets build
+   natively on GitHub's ARM runners, with no cross toolchain.
 2. `release` — publishes the GitHub release + binary assets.
 3. `npm`, `docker`, `homebrew` — consume the release assets.
 

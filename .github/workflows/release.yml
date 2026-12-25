@@ -64,21 +64,21 @@ jobs:
           # Linux targets pin to ubuntu-22.04 (glibc 2.35), NOT ubuntu-latest
           # (24.04 = glibc 2.39): glibc is forward- but not backward-compatible,
           # so binaries built on 24.04 require GLIBC_2.38 and won't start on
-          # older LTS distros (Debian 12, Ubuntu 22.04). The aarch64 cross
-          # toolchain tracks the runner's distro too, so this lowers both
-          # targets. See #73. Don't bump to ubuntu-latest.
+          # older LTS distros (Debian 12, Ubuntu 22.04). aarch64 builds natively
+          # on the ARM image of the same release. See #73. Don't bump to
+          # ubuntu-latest.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-22.04
+            os: ubuntu-22.04-arm
           # musl static builds: glibc-independent, run on ANY Linux (Alpine,
           # Amazon Linux 2023, RHEL 9, old distros) where the gnu builds can't.
           # cargo-zigbuild links statically, so the host glibc is irrelevant —
-          # ubuntu-latest is fine. See #73.
+          # any Ubuntu image is fine. See #73.
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
           - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
+            os: ubuntu-24.04-arm
           - target: x86_64-pc-windows-msvc
             os: windows-latest
 
@@ -90,24 +90,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
         with:
           targets: ${{ matrix.target }}
-
-      # Cross-compilation support for aarch64-linux
-      # boring-sys2 builds BoringSSL from C source via cmake — needs cross-compiler + cmake
-      - name: Install cross-compilation tools
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu cmake
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
-          echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
-          echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++" >> $GITHUB_ENV
-          echo "CMAKE_SYSTEM_NAME=Linux" >> $GITHUB_ENV
-          echo "CMAKE_SYSTEM_PROCESSOR=aarch64" >> $GITHUB_ENV
-
-      # BoringSSL build tools for native targets
-      - name: Install cmake
-        if: matrix.target != 'aarch64-unknown-linux-gnu' && runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y cmake
 
       - name: Install NASM (Windows)
         if: runner.os == 'Windows'
@@ -123,13 +105,8 @@ jobs:
       - name: Setup zig + cargo-zigbuild (musl)
         if: contains(matrix.target, 'musl')
         run: |
-          python3 -m pip install --user --break-system-packages ziglang
-          mkdir -p "$HOME/.local/bin"
-          printf '#!/bin/sh\nexec python3 -m ziglang "$@"\n' > "$HOME/.local/bin/zig"
-          chmod +x "$HOME/.local/bin/zig"
+          python3 -m pip install --user --break-system-packages ziglang==0.17.1 cargo-zigbuild==0.25.1
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/zig" version
-          cargo install cargo-zigbuild --locked
 
       - name: Build
         shell: bash

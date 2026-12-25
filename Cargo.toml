@@ -34,3 +34,9 @@ unimplemented = "deny"
 # and shrinks release/Docker binaries (~35-50%) with minimal compile-time cost.
 lto = "thin"
 strip = "symbols"
+
+[profile.dev.package]
+html5ever = { opt-level = 3 }
+markup5ever = { opt-level = 3 }
+scraper = { opt-level = 3 }
+zlib-rs = { opt-level = 3 }

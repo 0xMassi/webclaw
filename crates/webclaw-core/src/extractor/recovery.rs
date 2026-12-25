@@ -1,6 +1,7 @@
 //! Post-extraction recovery of announcements, hero paragraphs, section headings,
 //! footer CTAs, and structured footer sitemaps.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::LazyLock as Lazy;
 
@@ -23,6 +24,18 @@ static A_SELECTOR: Lazy<Selector> = static_selector!("a");
 static ANNOUNCEMENT_SELECTOR: Lazy<Selector> = static_selector!("[role='region'][aria-label]");
 static FOOTER_SELECTOR: Lazy<Selector> = static_selector!("footer");
 static FOOTER_HEADING_SELECTOR: Lazy<Selector> = static_selector!("h2, h3, h4, h5, h6");
+
+#[cfg(test)]
+thread_local! {
+    static SEARCHED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn search(haystack: &str, needle: &str) -> Option<usize> {
+    let found = haystack.find(needle);
+    #[cfg(test)]
+    SEARCHED_BYTES.set(SEARCHED_BYTES.get() + found.unwrap_or(haystack.len()));
+    found
+}
 
 pub(super) fn is_inside_overlay(element: ElementRef<'_>) -> bool {
     element.ancestors().filter_map(ElementRef::wrap).any(|el| {
@@ -153,10 +166,8 @@ pub(super) fn recover_hero_paragraph(h1: ElementRef<'_>, markdown: &mut String) 
     }
 }
 
-/// Recover <h2> headings that were stripped because their wrapper div had a
-/// noise class like "header". If adjacent content from the same parent section
-/// IS in the markdown, the heading should be there too.
 pub(super) fn recover_section_headings(doc: &Html, markdown: &mut String) {
+    let mut absent = HashSet::new();
     for h2 in doc.select(&H2_SELECTOR).take(MAX_RECOVERY_HEADINGS) {
         let h2_text = h2.text().collect::<String>().trim().to_string();
         if h2_text.is_empty() || find_content_position(markdown, &h2_text).is_some() {
@@ -167,18 +178,16 @@ pub(super) fn recover_section_headings(doc: &Html, markdown: &mut String) {
             continue;
         }
 
-        let anchor = find_sibling_anchor_text(h2, markdown);
-        if let Some(anchor) = anchor {
+        if let Some(pos) = find_sibling_anchor(h2, markdown, &mut absent) {
             debug!(
                 heading = h2_text.as_str(),
                 "recovered stripped section heading"
             );
-            if let Some(pos) = find_content_position(markdown, &anchor) {
-                let line_start = markdown[..pos].rfind('\n').map_or(0, |p| p + 1);
-                let insert_pos = walk_back_past_orphans(markdown, line_start);
-                let heading_md = format!("## {h2_text}\n\n");
-                markdown.insert_str(insert_pos, &heading_md);
-            }
+            let line_start = markdown[..pos].rfind('\n').map_or(0, |p| p + 1);
+            let insert_pos = walk_back_past_orphans(markdown, line_start);
+            let heading_md = format!("## {h2_text}\n\n");
+            markdown.insert_str(insert_pos, &heading_md);
+            absent.retain(|text: &String| !heading_md.contains(text.as_str()));
         }
     }
 
@@ -216,42 +225,36 @@ pub(super) fn recover_section_headings(doc: &Html, markdown: &mut String) {
     }
 }
 
-/// Find text from a sibling element (in the same section) that IS in the markdown.
-/// This confirms the heading belongs to content we already captured.
-fn find_sibling_anchor_text(heading: ElementRef<'_>, markdown: &str) -> Option<String> {
+fn find_sibling_anchor(
+    heading: ElementRef<'_>,
+    markdown: &str,
+    absent: &mut HashSet<String>,
+) -> Option<usize> {
     let heading_text = heading.text().collect::<String>();
-
-    let mut node = heading.parent();
-    while let Some(parent) = node {
-        if let Some(parent_el) = ElementRef::wrap(parent) {
-            let tag = parent_el.value().name();
-            if tag == "section" || tag == "article" || tag == "main" || tag == "body" {
-                let candidates = parent_el
-                    .descendants()
-                    .filter_map(ElementRef::wrap)
-                    .filter(|el| matches!(el.value().name(), "p" | "h3" | "h4"))
-                    .take(MAX_ANCHOR_CANDIDATES);
-                for el in candidates {
-                    {
-                        let el_text: String = el
-                            .text()
-                            .collect::<String>()
-                            .split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        if el_text.is_empty() || heading_text.contains(&el_text) {
-                            continue;
-                        }
-                        if el_text.len() > 15 && find_content_position(markdown, &el_text).is_some()
-                        {
-                            return Some(el_text);
-                        }
-                    }
-                }
-                break;
-            }
+    let section = heading
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .find(|el| matches!(el.value().name(), "section" | "article" | "main" | "body"))?;
+    let candidates = section
+        .descendants()
+        .filter_map(ElementRef::wrap)
+        .filter(|el| matches!(el.value().name(), "p" | "h3" | "h4"))
+        .take(MAX_ANCHOR_CANDIDATES);
+    for el in candidates {
+        let text = el
+            .text()
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if text.len() <= 15 || heading_text.contains(&text) || absent.contains(&text) {
+            continue;
         }
-        node = parent.parent();
+        if search(markdown, &text).is_none() {
+            absent.insert(text);
+        } else if let Some(pos) = find_content_position(markdown, &text) {
+            return Some(pos);
+        }
     }
     None
 }
@@ -447,7 +450,7 @@ pub(super) fn find_content_position(markdown: &str, needle: &str) -> Option<usiz
     let last_link_close = markdown.rfind("](");
     let (mut scanned, mut last_bang, mut last_paren) = (0, None, None);
     let mut search_from = 0;
-    while let Some(pos) = markdown[search_from..].find(needle) {
+    while let Some(pos) = search(&markdown[search_from..], needle) {
         let abs_pos = search_from + pos;
         for i in scanned..abs_pos {
             if bytes[i] == b')' {
@@ -494,4 +497,40 @@ fn is_inside_structural_noise(el: ElementRef<'_>) -> bool {
         node = parent.parent();
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_headings_search_for_each_candidate_once() {
+        for open in ["", "<section>"] {
+            let body: String = (0..100)
+                .map(|i| format!("{open}<h2>Topic {i}</h2><p>Entry <b>number {i}</b> is here</p>"))
+                .collect();
+            let doc = Html::parse_document(&format!("<main>{body}</main>"));
+            let kept = "Nothing on this line matches the page.\n\n".repeat(50);
+            let mut markdown = kept.clone();
+            SEARCHED_BYTES.set(0);
+            recover_section_headings(&doc, &mut markdown);
+            assert_eq!(markdown, kept);
+            let passes = SEARCHED_BYTES.get() / kept.len();
+            assert!(passes <= 300, "read the markdown {passes} times");
+        }
+    }
+
+    #[test]
+    fn recovered_heading_can_become_the_anchor_of_a_later_one() {
+        let doc = Html::parse_document(
+            "<main><h2>First heading</h2><h2>The quarterly report in full</h2>\
+             <h2>Last heading</h2><p>The quarterly report</p><p>Body text that was kept</p></main>",
+        );
+        let mut markdown = String::from("Body text that was kept\n");
+        recover_section_headings(&doc, &mut markdown);
+        assert_eq!(
+            markdown,
+            "## First heading\n## Last heading\n\n## The quarterly report in full\n\n\nBody text that was kept\n"
+        );
+    }
 }

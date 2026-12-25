@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 
 use crate::data_island::{is_configuration_key, is_content_text, is_media_key};
 use crate::structured_data;
-use crate::text::find_ascii_ci;
+use crate::text::{PageText, find_ascii_ci};
 
 const MAX_TABLE_DEPTH: usize = 12;
 const MAX_TABLES_SPARSE: usize = 6;
@@ -81,7 +81,7 @@ const PREFERRED_ATTR_KEYS: &[&str] = &[
 /// - at least 5 items are missing from `existing_lower`.
 pub(crate) fn extract_record_tables(
     value: &Value,
-    existing_lower: &str,
+    existing_lower: &PageText,
     require_anchor: bool,
 ) -> Vec<String> {
     let max_tables = if require_anchor {
@@ -103,7 +103,7 @@ pub(crate) fn extract_record_tables(
 
 fn walk_for_tables(
     value: &Value,
-    existing_lower: &str,
+    existing_lower: &PageText,
     require_anchor: bool,
     max_tables: usize,
     depth: usize,
@@ -157,7 +157,7 @@ fn walk_for_tables(
 
 fn try_render_record_array(
     arr: &[Value],
-    existing_lower: &str,
+    existing_lower: &PageText,
     require_anchor: bool,
 ) -> Option<String> {
     let min_len = if require_anchor { 10 } else { 3 };
@@ -171,12 +171,10 @@ fn try_render_record_array(
         return None;
     }
 
-    // Reject chart time-series, gauge/dial configs, and UI toggle/option arrays.
     if sample.iter().take(5).any(|m| is_non_entity_record(m)) {
         return None;
     }
 
-    // Find primary display key present with clean string values in >= 60% of sampled rows.
     let primary_key = PRIMARY_KEYS.iter().copied().find(|&key| {
         let valid = sample
             .iter()
@@ -185,7 +183,6 @@ fn try_render_record_array(
         valid * 10 >= sample.len() * 6
     })?;
 
-    // Choose high-signal attribute columns (at least 1 required beyond primary_key).
     let attr_keys = select_attribute_columns(&sample, primary_key);
     if attr_keys.is_empty() {
         return None;
@@ -230,7 +227,6 @@ fn try_render_record_array(
         return None;
     }
 
-    // Drop attribute columns that are empty across every missing row.
     let active_cols: Vec<usize> = (0..attr_keys.len())
         .filter(|&col| missing_rows.iter().any(|(_, cells)| !cells[col].is_empty()))
         .collect();
@@ -630,7 +626,7 @@ fn escape_table_cell(s: &str) -> String {
 /// DOM extraction is sparse. Deduplicates against `existing_lower`.
 pub(crate) fn extract_json_ld_markdown_from_items(
     items: &[Value],
-    existing_lower: &str,
+    existing_lower: &PageText,
 ) -> Option<String> {
     if items.is_empty() {
         return None;
@@ -734,7 +730,7 @@ fn schema_types(map: &Map<String, Value>) -> Vec<String> {
 fn push_unique_line(
     out: &mut Vec<String>,
     text: &str,
-    existing_lower: &str,
+    existing_lower: &PageText,
     seen: &mut HashSet<String>,
 ) {
     let clean = collapse_ws(text);
@@ -750,7 +746,7 @@ fn push_unique_line(
 
 fn render_schema_article(
     node: &Map<String, Value>,
-    existing_lower: &str,
+    existing_lower: &PageText,
     seen: &mut HashSet<String>,
 ) -> Option<String> {
     let mut parts = Vec::new();
@@ -784,7 +780,7 @@ fn render_schema_article(
 
 fn render_schema_product(
     node: &Map<String, Value>,
-    existing_lower: &str,
+    existing_lower: &PageText,
     seen: &mut HashSet<String>,
 ) -> Option<String> {
     let mut parts = Vec::new();
@@ -909,7 +905,7 @@ fn scalar_to_string(v: &Value) -> Option<String> {
 
 fn render_schema_job_posting(
     node: &Map<String, Value>,
-    existing_lower: &str,
+    existing_lower: &PageText,
     seen: &mut HashSet<String>,
 ) -> Option<String> {
     let mut parts = Vec::new();
@@ -1058,7 +1054,7 @@ fn format_job_salary(val: Option<&Value>) -> Option<String> {
 
 fn render_schema_qa_page(
     node: &Map<String, Value>,
-    existing_lower: &str,
+    existing_lower: &PageText,
     seen: &mut HashSet<String>,
 ) -> Option<String> {
     let entity = node.get("mainEntity")?.as_object()?;
@@ -1108,7 +1104,7 @@ fn render_schema_qa_page(
 
 fn render_schema_discussion(
     node: &Map<String, Value>,
-    existing_lower: &str,
+    existing_lower: &PageText,
     seen: &mut HashSet<String>,
 ) -> Option<String> {
     let mut parts = Vec::new();
@@ -1158,7 +1154,7 @@ fn render_schema_discussion(
 
 fn render_schema_howto(
     node: &Map<String, Value>,
-    existing_lower: &str,
+    existing_lower: &PageText,
     seen: &mut HashSet<String>,
 ) -> Option<String> {
     let mut parts = Vec::new();
@@ -1219,7 +1215,7 @@ fn render_schema_howto(
 
 fn render_schema_faq(
     node: &Map<String, Value>,
-    existing_lower: &str,
+    existing_lower: &PageText,
     seen: &mut HashSet<String>,
 ) -> Option<String> {
     let entries = node.get("mainEntity")?.as_array()?;
@@ -1258,7 +1254,7 @@ fn render_schema_faq(
 
 fn render_schema_item_list(
     node: &Map<String, Value>,
-    existing_lower: &str,
+    existing_lower: &PageText,
     seen: &mut HashSet<String>,
 ) -> Option<String> {
     let items = node.get("itemListElement")?.as_array()?;
@@ -1295,7 +1291,7 @@ fn render_schema_item_list(
 
 fn render_schema_generic(
     node: &Map<String, Value>,
-    existing_lower: &str,
+    existing_lower: &PageText,
     seen: &mut HashSet<String>,
 ) -> Option<String> {
     let mut parts = Vec::new();
@@ -1320,7 +1316,7 @@ fn render_schema_generic(
 
 /// Pure-Rust extraction of readable prose from Next.js App Router RSC flight
 /// payloads (`self.__next_f.push([1, ...])`), deduplicated against `existing_lower`.
-pub(crate) fn extract_rsc_markdown(html: &str, existing_lower: &str) -> Option<String> {
+pub(crate) fn extract_rsc_markdown(html: &str, existing_lower: &PageText) -> Option<String> {
     if !html.contains("__next_f.push(") {
         return None;
     }
@@ -1347,7 +1343,7 @@ pub(crate) fn extract_rsc_markdown(html: &str, existing_lower: &str) -> Option<S
 
 fn walk_rsc_value(
     val: &Value,
-    existing_lower: &str,
+    existing_lower: &PageText,
     seen: &mut HashSet<String>,
     out: &mut Vec<String>,
     depth: usize,
@@ -1366,7 +1362,6 @@ fn walk_rsc_value(
             }
         }
         Value::Array(arr) => {
-            // React Flight element tuple: ["$", tag, key, props]
             if arr.len() >= 4 && arr[0].as_str() == Some("$") {
                 if let Some(tag) = arr[1].as_str()
                     && matches!(
@@ -1545,7 +1540,8 @@ mod tests {
             "description": "<p>Build ultra-fast web extraction pipelines in Rust and WebAssembly.</p>"
         })];
 
-        let md = extract_json_ld_markdown_from_items(&items, "").expect("should render JobPosting");
+        let md = extract_json_ld_markdown_from_items(&items, &PageText::new(""))
+            .expect("should render JobPosting");
         assert!(md.contains("## Staff Rust Engineer"));
         assert!(md.contains("Company: Webclaw Labs"));
         assert!(md.contains("Location: Milan, IT"));
@@ -1566,7 +1562,8 @@ mod tests {
                 "acceptedAnswer": { "@type": "Answer", "text": format!("<p>{long_answer}</p>") }
             }]
         })];
-        let md = extract_json_ld_markdown_from_items(&items, "").expect("should render FAQPage");
+        let md = extract_json_ld_markdown_from_items(&items, &PageText::new(""))
+            .expect("should render FAQPage");
         assert!(md.contains("zero missing sentences."));
     }
 
@@ -1585,7 +1582,8 @@ mod tests {
                 "availability": "https://schema.org/InStock"
             }
         })];
-        let md = extract_json_ld_markdown_from_items(&items, "").expect("should render Product");
+        let md = extract_json_ld_markdown_from_items(&items, &PageText::new(""))
+            .expect("should render Product");
         assert!(md.contains("## Pro Mechanical Keyboard"));
         assert!(md.contains("Brand: KeyCraft"));
         assert!(md.contains("SKU: KC-75-BLK"));
@@ -1616,8 +1614,8 @@ mod tests {
                 ]
             }),
         ];
-        let md =
-            extract_json_ld_markdown_from_items(&items, "").expect("should render QAPage+HowTo");
+        let md = extract_json_ld_markdown_from_items(&items, &PageText::new(""))
+            .expect("should render QAPage+HowTo");
         assert!(md.contains("## Why use thin LTO in Rust?"));
         assert!(md.contains("### Accepted Answer"));
         assert!(md.contains("cross-crate inlining"));

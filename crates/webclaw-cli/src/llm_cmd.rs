@@ -1,5 +1,7 @@
 //! LLM-backed CLI commands (`--summarize`, `--extract-prompt`, `--extract-json`, `--research`).
 
+use futures_util::StreamExt;
+use futures_util::stream;
 use webclaw_fetch::FetchClient;
 use webclaw_llm::LlmProvider;
 
@@ -130,8 +132,44 @@ pub(crate) async fn run_llm(cli: &Cli) -> Result<(), String> {
     Ok(())
 }
 
-/// Batch LLM extraction: fetch each URL, run LLM on extracted content, save/print results.
-/// URLs are processed sequentially to respect LLM provider rate limits.
+async fn fetch_and_run_llm(
+    cli: &Cli,
+    client: &FetchClient,
+    options: &webclaw_core::ExtractionOptions,
+    provider: &dyn LlmProvider,
+    schema: Option<&serde_json::Value>,
+    url: &str,
+) -> Result<LlmOutput, String> {
+    let extraction = client
+        .fetch_and_extract_with_options(url, options)
+        .await
+        .map_err(|e| format!("fetch failed: {e}"))?;
+    let text = &extraction.content.plain_text;
+    let model = cli.llm_model.as_deref();
+
+    if let Some(schema) = schema {
+        webclaw_llm::extract::extract_json(text, schema, provider, model)
+            .await
+            .map(LlmOutput::Json)
+    } else if let Some(ref prompt) = cli.extract_prompt {
+        webclaw_llm::extract::extract_with_prompt(text, prompt, provider, model)
+            .await
+            .map(LlmOutput::Json)
+    } else if let Some(sentences) = cli.summarize {
+        webclaw_llm::summarize::summarize(
+            &webclaw_core::to_llm_text(&extraction, Some(url)),
+            Some(sentences),
+            provider,
+            model,
+        )
+        .await
+        .map(LlmOutput::Text)
+    } else {
+        unreachable!("run_batch_llm called without LLM flags")
+    }
+    .map_err(|e| format!("LLM extraction failed: {e}"))
+}
+
 pub(crate) async fn run_batch_llm(
     cli: &Cli,
     entries: &[(String, Option<String>)],
@@ -140,9 +178,7 @@ pub(crate) async fn run_batch_llm(
     let client = FetchClient::new(config.clone()).map_err(|e| format!("client error: {e}"))?;
     let options = build_extraction_options(cli);
     let provider = build_llm_provider(cli).await?;
-    let model = cli.llm_model.as_deref();
 
-    // Pre-parse schema once if --extract-json is used
     let schema = if let Some(ref schema_input) = cli.extract_json {
         let schema_str = if let Some(path) = schema_input.strip_prefix('@') {
             std::fs::read_to_string(path)
@@ -158,7 +194,6 @@ pub(crate) async fn run_batch_llm(
         None
     };
 
-    // Build custom filename lookup from entries
     let custom_names: std::collections::HashMap<&str, &str> = entries
         .iter()
         .filter_map(|(url, name)| name.as_deref().map(|n| (url.as_str(), n)))
@@ -169,47 +204,27 @@ pub(crate) async fn run_batch_llm(
     let mut errors = 0usize;
     let mut all_results: Vec<serde_json::Value> = Vec::with_capacity(total);
 
+    let mut results = stream::iter(entries.iter().map(|(url, _)| {
+        fetch_and_run_llm(
+            cli,
+            &client,
+            &options,
+            provider.as_ref(),
+            schema.as_ref(),
+            url,
+        )
+    }))
+    .buffered(cli.concurrency.unwrap_or(1).max(1));
+
     for (i, (url, _)) in entries.iter().enumerate() {
         let idx = i + 1;
         eprint!("[{idx}/{total}] {url} ");
 
-        // Fetch and extract page content
-        let extraction = match client.fetch_and_extract_with_options(url, &options).await {
-            Ok(r) => r,
-            Err(e) => {
-                errors += 1;
-                let msg = format!("fetch failed: {e}");
-                eprintln!("-> error: {msg}");
-                all_results.push(serde_json::json!({ "url": url, "error": msg }));
-                continue;
-            }
+        let Some(result) = results.next().await else {
+            break;
         };
 
-        let text = &extraction.content.plain_text;
-
-        // Run the appropriate LLM operation
-        let llm_result = if let Some(ref schema) = schema {
-            webclaw_llm::extract::extract_json(text, schema, provider.as_ref(), model)
-                .await
-                .map(LlmOutput::Json)
-        } else if let Some(ref prompt) = cli.extract_prompt {
-            webclaw_llm::extract::extract_with_prompt(text, prompt, provider.as_ref(), model)
-                .await
-                .map(LlmOutput::Json)
-        } else if let Some(sentences) = cli.summarize {
-            webclaw_llm::summarize::summarize(
-                &webclaw_core::to_llm_text(&extraction, Some(url)),
-                Some(sentences),
-                provider.as_ref(),
-                model,
-            )
-            .await
-            .map(LlmOutput::Text)
-        } else {
-            unreachable!("run_batch_llm called without LLM flags")
-        };
-
-        match llm_result {
+        match result {
             Ok(output) => {
                 ok += 1;
 
@@ -225,7 +240,6 @@ pub(crate) async fn run_batch_llm(
                     }
                 };
 
-                // Count top-level fields/items for progress display
                 let detail = match &output {
                     LlmOutput::Json(v) => match v {
                         serde_json::Value::Object(m) => format!("{} fields", m.len()),
@@ -253,9 +267,8 @@ pub(crate) async fn run_batch_llm(
 
                 all_results.push(result_json);
             }
-            Err(e) => {
+            Err(msg) => {
                 errors += 1;
-                let msg = format!("LLM extraction failed: {e}");
                 eprintln!("-> error: {msg}");
                 all_results.push(serde_json::json!({ "url": url, "error": msg }));
             }

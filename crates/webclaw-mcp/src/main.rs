@@ -57,6 +57,7 @@ fn load_env_file() {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    webclaw_fetch::raise_open_file_limit();
     load_env_file();
 
     tracing_subscriber::fmt()

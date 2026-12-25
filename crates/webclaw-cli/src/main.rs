@@ -1035,6 +1035,7 @@ pub(crate) fn exit(code: i32) -> ! {
 
 #[tokio::main]
 async fn main() {
+    webclaw_fetch::raise_open_file_limit();
     run().await;
     #[cfg(feature = "browser")]
     webclaw_fetch::render::close_profiles().await;

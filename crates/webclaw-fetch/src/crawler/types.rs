@@ -25,7 +25,8 @@ pub struct CrawlConfig {
     /// one set it; callers that want the whole site pass `None`. Pair `None`
     /// with [`stream_only`](Self::stream_only) so memory stays flat.
     pub max_pages: Option<usize>,
-    /// Max concurrent in-flight requests.
+    /// Max concurrent in-flight requests. Reading a new host's robots.txt
+    /// takes one of these places, and only that host's pages wait for it.
     pub concurrency: usize,
     /// Minimum time between the starts of two requests to the same host
     /// (host and port, `http://` and `https://` together), shared by all

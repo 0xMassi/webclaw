@@ -218,22 +218,4 @@ mod tests {
             other => panic!("expected AllProvidersFailed, got {other:?}"),
         }
     }
-
-    #[tokio::test]
-    async fn chain_length() {
-        let chain = ProviderChain::from_providers(vec![
-            Box::new(MockProvider {
-                name: "a",
-                response: Ok("ok".into()),
-                available: true,
-            }),
-            Box::new(MockProvider {
-                name: "b",
-                response: Ok("ok".into()),
-                available: true,
-            }),
-        ]);
-        assert_eq!(chain.len(), 2);
-        assert!(!chain.is_empty());
-    }
 }

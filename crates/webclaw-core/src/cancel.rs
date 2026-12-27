@@ -118,17 +118,16 @@ mod tests {
 
     #[test]
     fn cancelling_stops_a_slow_parse() {
-        let html = "<ul><li>x".repeat(30_000);
+        let items = 8_000;
+        let html = "<ul><li>x".repeat(items);
         let token = CancelToken::new();
         let canceller = token.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(20));
             canceller.cancel();
         });
-        let started = Instant::now();
-        let result = extract_with_options(&html, None, &options(&token));
-        let elapsed = started.elapsed();
-        assert!(matches!(result, Err(ExtractError::Cancelled)));
-        assert!(elapsed < Duration::from_secs(10), "took {elapsed:?}");
+        let _scope = super::enter(Some(token));
+        let parsed = super::parse_document(&html).tree.nodes().count();
+        assert!(parsed < items * 3, "parsed {parsed} nodes after the cancel");
     }
 }

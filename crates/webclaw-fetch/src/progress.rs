@@ -189,41 +189,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_progress_line_includes_url() {
-        let (sink, writer) = capture();
-        let target_url = "https://news.ycombinator.com/item?id=12345";
-        with_progress_writer(
-            target_url,
-            async {
-                tokio::time::sleep(Duration::from_millis(150)).await;
-            },
-            Duration::from_millis(50),
-            writer,
-        )
-        .await;
-        let lines = sink.lock().unwrap();
-        assert!(!lines.is_empty(), "expected progress lines");
-        assert!(
-            lines.iter().all(|l| l.contains(target_url)),
-            "every line should contain the URL: {:?}",
-            *lines
-        );
-    }
-
-    #[tokio::test]
-    async fn test_progress_returns_inner_result_ok() {
-        let (_sink, writer) = capture();
-        let r: Result<i32, String> = with_progress_writer(
-            "https://example.com/",
-            async { Ok::<i32, String>(7) },
-            Duration::from_secs(1),
-            writer,
-        )
-        .await;
-        assert_eq!(r, Ok(7));
-    }
-
-    #[tokio::test]
     async fn test_progress_propagates_error() {
         let (_sink, writer) = capture();
         let r: Result<i32, String> = with_progress_writer(

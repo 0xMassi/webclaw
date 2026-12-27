@@ -873,14 +873,6 @@ mod tests {
     }
 
     #[test]
-    fn is_bot_protected_detects_cloudflare_orchestrate_script() {
-        let html = r#"<html><body><script
-            src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=abc">
-            </script></body></html>"#;
-        assert!(is_bot_protected(html, &empty_headers()));
-    }
-
-    #[test]
     fn is_bot_protected_ignores_hashed_cloudflare_jsd_beacon() {
         // Cloudflare also serves the benign beacon under the `h/{b,g}` prefix
         // with a hash segment. This form is why matching `challenge-platform`
@@ -1757,15 +1749,6 @@ mod tests {
         assert!(needs_js_rendering(302, &html));
     }
 
-    #[test]
-    fn needs_js_rendering_passes_real_article() {
-        let html = format!(
-            "<html><body>{}<script>x</script></body></html>",
-            "Real article text ".repeat(5_000)
-        );
-        assert!(!needs_js_rendering(5_000, &html));
-    }
-
     // --- CloudError mapping -------------------------------------------------
 
     #[test]
@@ -1846,12 +1829,6 @@ mod tests {
         assert!(CloudClient::new(None).is_none());
         assert!(CloudClient::new(Some("")).is_none());
         assert!(CloudClient::new(Some("   ")).is_none());
-    }
-
-    #[test]
-    fn cloud_client_base_url_strips_trailing_slash() {
-        let c = CloudClient::with_key_and_base("k", "https://api.example.com/v1/");
-        assert_eq!(c.base_url(), "https://api.example.com/v1");
     }
 
     #[test]

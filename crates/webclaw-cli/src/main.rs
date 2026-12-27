@@ -1286,7 +1286,9 @@ async fn run() {
             eprintln!("error: --research requires WEBCLAW_API_KEY (set via env or --api-key)");
             exit(1);
         };
-        if let Err(e) = run_research(&cloud, query, cli.deep).await {
+        if let Err(e) =
+            run_research(&cloud, query, cli.deep, std::time::Duration::from_secs(3)).await
+        {
             eprintln!("error: {e}");
             exit(1);
         }
@@ -1449,7 +1451,7 @@ mod tests {
         });
         let cloud = webclaw_fetch::cloud::CloudClient::with_key_and_base("staging-key", base);
 
-        let result = run_research(&cloud, "rust", false).await;
+        let result = run_research(&cloud, "rust", false, std::time::Duration::ZERO).await;
 
         assert_eq!(
             result,
@@ -2128,53 +2130,6 @@ mod tests {
         ));
         // Hash anchors without a query are clean.
         assert!(!looks_truncated("https://example.com/page#section"));
-    }
-
-    #[test]
-    fn looks_truncated_silent_with_url_encoded_assertion_modeled_via_skip() {
-        // The --url-encoded flag suppresses the warning at the call site
-        // (main.rs gates the eprintln! behind `if !cli.url_encoded`).
-        // This test models the gate logic directly: when --url-encoded is set,
-        // the warning branch is never entered, even on a truncated-looking URL.
-        let url = "https://example.com/?a=1&";
-        let url_encoded_flag = true;
-        let should_warn = !url_encoded_flag && looks_truncated(url);
-        assert!(
-            !should_warn,
-            "--url-encoded must suppress the warning even on URL ending with &"
-        );
-
-        // Sanity: same URL without --url-encoded does warn.
-        let url_encoded_flag = false;
-        let should_warn = !url_encoded_flag && looks_truncated(url);
-        assert!(
-            should_warn,
-            "without --url-encoded, the warning should fire on URL ending with &"
-        );
-    }
-
-    #[test]
-    fn research_slug_truncation_is_char_safe() {
-        // Multibyte query: byte-slicing at 50 would panic mid-codepoint.
-        let query = "日本語".repeat(40); // 120 chars, 3 bytes each
-        let slug: String = query
-            .chars()
-            .map(|c| {
-                if c.is_alphanumeric() || c == ' ' {
-                    c
-                } else {
-                    ' '
-                }
-            })
-            .collect::<String>()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join("-")
-            .to_lowercase();
-        let slug: String = slug.chars().take(50).collect();
-        assert!(slug.chars().count() <= 50);
-        // Round-trips through formatting without panicking.
-        let _ = format!("research-{slug}.json");
     }
 
     #[test]

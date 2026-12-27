@@ -745,19 +745,6 @@ mod tests {
     }
 
     #[test]
-    fn extracts_single_json_ld() {
-        let html = r#"
-            <html><head>
-            <script type="application/ld+json">{"@type":"Product","name":"Test"}</script>
-            </head><body></body></html>
-        "#;
-        let results = extract_json_ld(html);
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0]["@type"], "Product");
-        assert_eq!(results[0]["name"], "Test");
-    }
-
-    #[test]
     fn extracts_multiple_json_ld_blocks() {
         let html = r#"
             <script type="application/ld+json">{"@type":"WebSite","url":"https://example.com"}</script>

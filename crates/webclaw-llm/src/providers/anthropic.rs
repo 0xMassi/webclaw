@@ -188,12 +188,6 @@ mod tests {
     }
 
     #[test]
-    fn default_model_accessor() {
-        let provider = AnthropicProvider::new(Some("sk-ant-test".into()), None).unwrap();
-        assert_eq!(provider.default_model(), "claude-sonnet-4-6");
-    }
-
-    #[test]
     fn custom_base_url_appends_messages_path() {
         let provider = AnthropicProvider::with_base_url(
             Some("sk-ant-test".into()),

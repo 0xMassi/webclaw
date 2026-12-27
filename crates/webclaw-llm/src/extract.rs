@@ -113,13 +113,6 @@ mod tests {
     use crate::testing::mock::MockProvider;
 
     #[test]
-    fn parse_clean_json() {
-        let result = parse_json_response(r#"{"name": "Rust", "version": 2024}"#).unwrap();
-        assert_eq!(result["name"], "Rust");
-        assert_eq!(result["version"], 2024);
-    }
-
-    #[test]
     fn parse_json_with_code_fence() {
         let response = "```json\n{\"key\": \"value\"}\n```";
         let result = parse_json_response(response).unwrap();

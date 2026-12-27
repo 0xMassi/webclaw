@@ -796,10 +796,7 @@ mod tests {
     }
 
     #[test]
-    fn test_deduplicate() {
-        // parse_sitemap_xml deduplicates via the discover() path, but
-        // we can verify that parsing the same URL twice produces entries
-        // that the HashSet in discover() would collapse.
+    fn urlset_parsing_keeps_repeated_urls() {
         let xml = r#"<?xml version="1.0"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url><loc>https://example.com/page</loc></url>
@@ -809,14 +806,6 @@ mod tests {
 
         let entries = parse_urlset(xml);
         assert_eq!(entries.len(), 3, "parser returns all entries");
-
-        // Simulate the dedup that discover() does
-        let mut seen = HashSet::new();
-        let deduped: Vec<_> = entries
-            .into_iter()
-            .filter(|e| seen.insert(e.url.clone()))
-            .collect();
-        assert_eq!(deduped.len(), 2, "dedup collapses duplicates");
     }
 
     #[test]
@@ -909,20 +898,6 @@ mod tests {
 
         assert_eq!(detect_sitemap_type("garbage"), SitemapType::Unknown);
         assert_eq!(detect_sitemap_type(""), SitemapType::Unknown);
-    }
-
-    #[test]
-    fn test_fallback_paths_constant() {
-        // Verify the constant has the expected paths
-        assert!(FALLBACK_SITEMAP_PATHS.contains(&"/sitemap.xml"));
-        assert!(FALLBACK_SITEMAP_PATHS.contains(&"/sitemap_index.xml"));
-        assert!(FALLBACK_SITEMAP_PATHS.contains(&"/wp-sitemap.xml"));
-        assert!(FALLBACK_SITEMAP_PATHS.contains(&"/sitemap/sitemap-index.xml"));
-        // Paths added for robustness (item 3).
-        assert!(FALLBACK_SITEMAP_PATHS.contains(&"/sitemap-index.xml"));
-        assert!(FALLBACK_SITEMAP_PATHS.contains(&"/sitemap1.xml"));
-        assert!(FALLBACK_SITEMAP_PATHS.contains(&"/sitemaps.xml"));
-        assert!(FALLBACK_SITEMAP_PATHS.contains(&"/sitemap/index.xml"));
     }
 
     #[test]

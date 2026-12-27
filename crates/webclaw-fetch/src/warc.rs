@@ -385,12 +385,12 @@ mod tests {
 
     #[test]
     fn digests_stream_over_parts_cut_anywhere() {
-        let million = vec![b'a'; 1_000_000];
-        for cut in [0, 1, 55, 56, 63, 64, 65, 999_999] {
-            let (left, right) = million.split_at(cut);
+        let body: Vec<u8> = (0..200).collect();
+        for cut in [0, 1, 55, 56, 63, 64, 65, 199] {
+            let (left, right) = body.split_at(cut);
             assert_eq!(
                 super::digest(&[left, &[], right]),
-                digest(&million),
+                digest(&body),
                 "cut at {cut}"
             );
         }

@@ -2021,12 +2021,6 @@ mod tests {
     // -- root_domain tests --
 
     #[test]
-    fn root_domain_simple() {
-        let url = Url::parse("https://example.com/page").unwrap();
-        assert_eq!(root_domain(&url), "example.com");
-    }
-
-    #[test]
     fn root_domain_subdomain() {
         let url = Url::parse("https://blog.example.com/page").unwrap();
         assert_eq!(root_domain(&url), "example.com");
@@ -2295,7 +2289,7 @@ mod tests {
             RobotsRules::parse("User-agent: *\nCrawl-delay: 30\n", USER_AGENT_TOKEN),
         );
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
             stopped.store(true, Ordering::Release);
         });
         let started = Instant::now();

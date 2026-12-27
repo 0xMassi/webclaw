@@ -5,7 +5,38 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-28
+
+The first stable release. `scrape` now covers almost everything that used to need its own endpoint or tool, large pages and long runs finish faster, and the site-specific extractor commands are gone.
+
+### Removed
+- **Site-specific extractors.** The `webclaw extractors` and `webclaw vertical` commands, the MCP tools `list_extractors` and `vertical_scrape`, and the self-hosted routes `GET /v1/extractors` and `POST /v1/scrape/{name}` no longer exist. Scrape the page URL instead: Reddit, LinkedIn and YouTube pages keep their own handling inside a normal scrape, and product, job, question and article pages return their structured data. For typed fields of your choice, use `extract` with a schema.
+
+### Added
+- **One `scrape` call returns more kinds of result.** The MCP `scrape` tool also takes the formats `brand`, `summary` and `endpoints`. On the self-hosted server, `POST /v1/scrape` takes `markdown`, `text`, `llm`, `html`, `rawHtml`, `json`, `links`, `brand`, `summary`, `endpoints`, `extract` and `diff`, several at once, and a `urls` list for a batch. The separate `/v1/batch`, `/v1/extract`, `/v1/summarize`, `/v1/diff` and `/v1/brand` routes still work.
+- **The self-hosted server accepts camelCase names** for scrape and crawl options, such as `onlyMainContent`, `includeTags`, `maxDepth` and `includePaths`, next to the snake_case ones.
+- **More structured data from pages.** Job postings, question pages, discussions, how-tos, products and FAQs described in JSON-LD are read more fully, and so is data that pages embed for their own scripts. A page whose text has no main heading gets its `<title>` as one.
+
+### Changed
+- **Several URLs with `--summarize`, `--extract-prompt` or `--extract-json` follow `--concurrency`.** The flag was accepted and ignored. Without it, the LLM still gets one request at a time. 40 URLs at `--concurrency 10` went from 32 s to 3.3 s against a local test server.
+- **`--output-dir` saves each page as soon as it is done.** One slow URL no longer holds back the rest, and Ctrl-C keeps what was already fetched. Files are renamed into place, so a stopped run leaves no half-written file.
+- **`--only-main-content` picks one clear region.** It prefers `<main>`, and uses an `<article>` only when the page has a single outer one, so a teaser card ahead of the story or a list of cards is no longer taken for the page.
+- **Faster on large pages.** Long transcripts, pages with hundreds of headings or embedded records, `--include` on pages with many `<noscript>` tags, and comparisons of rewritten tables took time that grew with the square of the page. They now grow in line with it.
+- **Batches and crawls start sooner on the self-hosted server.** The hosts of a batch are checked at the same time, and a crawl that follows links to other hosts reads their robots.txt files side by side.
+- **Each sitemap is requested once per discovery.** Sites whose sitemaps list each other no longer cause hundreds of repeated requests.
+- **`npx create-webclaw` is careful with your settings.** It refuses to touch a settings file it cannot parse, replaces files in one step, keeps them private to your account, and writes to your user settings only.
+
+### Security
+- Text taken from a page can no longer send control sequences to your terminal or add lines to the header that `-f llm` output starts with, and more private IPv6 address forms are refused.
+- Dependency updates that clear published advisories, including the ZIP library used for Office files.
+
 ### Fixed
+- **Batches over many hosts no longer run out of open files.** The CLI, MCP server and self-hosted server raise their own limit when they start. At the macOS default of 256, a batch of 400 hosts lost 153 pages.
+- **A rendered page is read even when its load event never comes.** One image, frame or script that never answered used to cost the whole page after the full timeout. This concerns builds with the `browser` feature.
+- **`--watch` stops at once on Ctrl-C.** It used to wait for the next check, up to five minutes with the default interval. Webhooks already on their way are still delivered.
+- **An Ollama that accepts connections but never answers no longer holds things up.** The MCP server starts straight away, and the self-hosted server waits for it once instead of on every request.
+- **Spreadsheets with a stray cell far from the data stay small.** A run of blank rows or columns is written as one. A 32 KB file of this kind used to return 62 MB of text.
+- **`--research` uses the API address you set.** It always went to the default one, so `WEBCLAW_API_URL` had no effect on it.
 - **PDFs with many large pictures are read.** The size limit on unpacked PDF data also counted pictures, which are never used for text, so a 75-page paper with 1 MB of text was refused. Pictures are now dropped before the check, and the limit stays at 100 MB for everything else. Papers with embedded pictures also keep their line breaks and headings more often, because picture data is no longer read as page content.
 - **Brand extraction no longer returns escaped or partial font names.** Font names written with CSS escapes come back as plain text (`Source Sans 3`, `Söhne`), names inside entity-escaped styles are read correctly, and leftover fragments such as stray quotes, entities or font-service URL parameters are no longer listed as fonts.
 - **Reddit pages load again in the MCP `scrape`, `extract` and `summarize` tools, `--raw-html` and `search --scrape`.** They now read Reddit the same way as a normal CLI scrape. With a proxy pool, one attempt at a Reddit page uses one proxy from start to finish. When Reddit answers with its verification page, the result is an HTTP 403 error instead of a successful scrape of that page, and the page is not stored in the response cache.

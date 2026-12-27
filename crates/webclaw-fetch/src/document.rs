@@ -1,7 +1,7 @@
 /// Document extraction for DOCX, XLSX, XLS, and CSV files.
 /// Auto-detects document type from Content-Type headers or URL extension,
 /// then extracts text content as markdown — same pattern as PDF extraction.
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Seek};
 
 use tracing::debug;
 
@@ -295,8 +295,6 @@ fn extract_xls(bytes: &[u8]) -> Result<String, FetchError> {
     extract_spreadsheet(bytes, "XLS")
 }
 
-/// Shared spreadsheet extraction for both XLSX and XLS via calamine.
-/// Reads all sheets and formats each as a markdown table.
 fn extract_spreadsheet(bytes: &[u8], label: &str) -> Result<String, FetchError> {
     use calamine::Reader;
 
@@ -312,14 +310,8 @@ fn extract_spreadsheet(bytes: &[u8], label: &str) -> Result<String, FetchError> 
     let mut sections: Vec<String> = Vec::new();
 
     for name in &sheet_names {
-        let range = workbook
-            .worksheet_range(name)
+        let rows = sheet_rows(&mut workbook, name)
             .map_err(|e| FetchError::Build(format!("{label} sheet '{name}': {e}")))?;
-
-        let rows: Vec<Vec<String>> = range
-            .rows()
-            .map(|row| row.iter().map(cell_to_string).collect())
-            .collect();
 
         if rows.is_empty() {
             continue;
@@ -335,6 +327,70 @@ fn extract_spreadsheet(bytes: &[u8], label: &str) -> Result<String, FetchError> 
     }
 
     Ok(sections.join("\n\n"))
+}
+
+fn sheet_rows<RS: Read + Seek>(
+    workbook: &mut calamine::Sheets<RS>,
+    name: &str,
+) -> Result<Vec<Vec<String>>, calamine::Error> {
+    use calamine::{CellLimitExceeded, DataRef, MAX_CELLS, Reader, Sheets, XlsxError};
+
+    let mut cells: Vec<(usize, usize, String)> = Vec::new();
+    if let Sheets::Xlsx(xlsx) = workbook {
+        let mut reader = match xlsx.worksheet_cells_reader(name) {
+            Err(XlsxError::NotAWorksheet(_)) => return Ok(Vec::new()),
+            reader => reader?,
+        };
+        while let Some(cell) = reader.next_cell()? {
+            if *cell.get_value() != DataRef::Empty {
+                let (row, col) = cell.get_position();
+                let text = cell_to_string(cell.get_value().clone().into());
+                cells.push((row as usize, col as usize, text));
+            }
+        }
+    } else {
+        let range = workbook.worksheet_range(name)?;
+        cells.extend(
+            range
+                .used_cells()
+                .map(|(row, col, value)| (row, col, cell_to_string(value.clone()))),
+        );
+    }
+
+    let row_slots = collapse_blank_runs(cells.iter().map(|(row, _, text)| (*row, text)));
+    let col_slots = collapse_blank_runs(cells.iter().map(|(_, col, text)| (*col, text)));
+    let (Some(last_row), Some(last_col)) = (row_slots.last(), col_slots.last()) else {
+        return Ok(Vec::new());
+    };
+    let (height, width) = (last_row + 1, last_col + 1);
+    let requested = height.saturating_mul(width);
+    if requested > MAX_CELLS {
+        let max = MAX_CELLS;
+        return Err(XlsxError::from(CellLimitExceeded { requested, max }).into());
+    }
+
+    let mut rows = vec![vec![String::new(); width]; height];
+    for (row, col, text) in cells {
+        rows[row_slots[row]][col_slots[col]] = text;
+    }
+    Ok(rows)
+}
+
+fn collapse_blank_runs<'a>(cells: impl Iterator<Item = (usize, &'a String)>) -> Vec<usize> {
+    let mut first = usize::MAX;
+    let mut filled = Vec::new();
+    for (position, text) in cells {
+        first = first.min(position);
+        if position >= filled.len() {
+            filled.resize(position + 1, false);
+        }
+        filled[position] |= !text.is_empty();
+    }
+    let mut slots = vec![0; filled.len()];
+    for i in first.saturating_add(1)..filled.len() {
+        slots[i] = slots[i - 1] + usize::from(filled[i - 1] || filled[i]);
+    }
+    slots
 }
 
 fn check_zip_inflated_size(bytes: &[u8], label: &str) -> Result<(), FetchError> {
@@ -370,19 +426,18 @@ fn check_zip_inflated_size(bytes: &[u8], label: &str) -> Result<(), FetchError> 
     Ok(())
 }
 
-/// Convert a calamine cell value to a display string.
-fn cell_to_string(cell: &calamine::Data) -> String {
+fn cell_to_string(cell: calamine::Data) -> String {
     use calamine::Data;
     match cell {
         Data::Empty => String::new(),
-        Data::String(s) => s.clone(),
+        Data::String(s) => s,
         Data::Int(n) => n.to_string(),
-        Data::Float(f) => format_float(*f),
+        Data::Float(f) => format_float(f),
         Data::Bool(b) => b.to_string(),
         Data::Error(e) => format!("#{e:?}"),
         Data::DateTime(dt) => format!("{dt}"),
-        Data::DateTimeIso(s) => s.clone(),
-        Data::DurationIso(s) => s.clone(),
+        Data::DateTimeIso(s) => s,
+        Data::DurationIso(s) => s,
     }
 }
 
@@ -535,9 +590,11 @@ mod tests {
         h
     }
 
-    #[test]
-    fn minimal_xlsx_extracts_as_a_markdown_table() {
+    fn xlsx_with(sheet_data: &str) -> Vec<u8> {
         use std::io::Write;
+        let sheet = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{sheet_data}</sheetData></worksheet>"#
+        );
         let parts = [
             (
                 "[Content_Types].xml",
@@ -555,10 +612,7 @@ mod tests {
                 "xl/_rels/workbook.xml.rels",
                 r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
             ),
-            (
-                "xl/worksheets/sheet1.xml",
-                r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>item</t></is></c><c r="B1" t="inlineStr"><is><t>price</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>tea</t></is></c><c r="B2"><v>3</v></c></row></sheetData></worksheet>"#,
-            ),
+            ("xl/worksheets/sheet1.xml", &sheet),
         ];
         let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for (name, body) in parts {
@@ -566,10 +620,53 @@ mod tests {
                 .unwrap();
             w.write_all(body.as_bytes()).unwrap();
         }
-        let xlsx = w.finish().unwrap().into_inner();
+        w.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn minimal_xlsx_extracts_as_a_markdown_table() {
+        let xlsx = xlsx_with(
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>item</t></is></c><c r="B1" t="inlineStr"><is><t>price</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>tea</t></is></c><c r="B2"><v>3</v></c></row>"#,
+        );
         let md = extract_xlsx(&xlsx).unwrap();
         assert!(md.contains("## Sheet: Prices"), "{md}");
         assert!(md.contains("tea") && md.contains('3'), "{md}");
+    }
+
+    #[test]
+    fn xlsx_far_cell_leaves_one_blank_row_and_column() {
+        let xlsx = xlsx_with(
+            r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c></row><row r="2000"><c r="ZZ2000"><v>3</v></c></row>"#,
+        );
+        assert_eq!(
+            extract_xlsx(&xlsx).unwrap(),
+            "## Sheet: Prices\n\n| 1 | 2 |  |  |\n| --- | --- | --- | --- |\n|  |  |  |  |\n|  |  |  | 3 |"
+        );
+    }
+
+    #[test]
+    fn xlsx_formulas_filled_down_with_no_text_leave_one_blank_row() {
+        let blanks: String = (2..=2000)
+            .map(|r| format!(r#"<row r="{r}"><c r="A{r}" t="str"><v></v></c></row>"#))
+            .collect();
+        let xlsx = xlsx_with(&format!(
+            r#"<row r="1"><c r="A1"><v>1</v></c></row>{blanks}"#
+        ));
+        assert_eq!(
+            extract_xlsx(&xlsx).unwrap(),
+            "## Sheet: Prices\n\n| 1 |\n| --- |\n|  |"
+        );
+    }
+
+    #[test]
+    fn xlsx_single_blank_rows_and_columns_are_kept() {
+        let xlsx = xlsx_with(
+            r#"<row r="1"><c r="A1"><v>1</v></c><c r="C1"><v>2</v></c></row><row r="3"><c r="A3"><v>3</v></c><c r="C3"><v>4</v></c></row>"#,
+        );
+        assert_eq!(
+            extract_xlsx(&xlsx).unwrap(),
+            "## Sheet: Prices\n\n| 1 |  | 2 |\n| --- | --- | --- |\n|  |  |  |\n| 3 |  | 4 |"
+        );
     }
 
     fn zip_with(name: &str, data: &[u8]) -> Vec<u8> {

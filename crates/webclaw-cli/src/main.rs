@@ -966,7 +966,7 @@ async fn save_batch(
     let mut writers = HashMap::new();
     let mut written = Ok(());
     while written.is_ok() {
-        while fetches.len() < cli.concurrency.max(1)
+        while fetches.len() < cli.concurrency().max(1)
             && let Some((i, (url, _))) = queue.next()
         {
             let (client, options, url) = (Arc::clone(client), Arc::clone(options), url.clone());

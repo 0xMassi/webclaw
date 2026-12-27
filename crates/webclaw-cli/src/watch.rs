@@ -256,7 +256,7 @@ pub(crate) async fn run_watch_multi(
 
     // Initial pass: fetch all URLs in parallel
     let initial_results = client
-        .fetch_and_extract_batch_with_options(&url_refs, cli.concurrency, options)
+        .fetch_and_extract_batch_with_options(&url_refs, cli.concurrency(), options)
         .await;
 
     let mut snapshots = std::collections::HashMap::new();
@@ -298,7 +298,7 @@ pub(crate) async fn run_watch_multi(
         check_number += 1;
 
         let current_results = client
-            .fetch_and_extract_batch_with_options(&url_refs, cli.concurrency, options)
+            .fetch_and_extract_batch_with_options(&url_refs, cli.concurrency(), options)
             .await;
 
         let mut changed: Vec<serde_json::Value> = Vec::new();

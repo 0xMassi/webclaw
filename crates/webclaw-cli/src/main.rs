@@ -614,7 +614,7 @@ async fn run_crawl(cli: &Cli) -> Result<(), String> {
         max_depth: cli.depth,
         max_pages: (cli.max_pages > 0).then_some(cli.max_pages),
         stream_only: stream_jsonl,
-        concurrency: cli.concurrency,
+        concurrency: cli.concurrency(),
         delay: std::time::Duration::from_millis(cli.delay),
         path_prefix: cli.path_prefix.clone(),
         use_sitemap: cli.sitemap,
@@ -897,7 +897,7 @@ async fn run_batch(cli: &Cli, entries: &[(String, Option<String>)]) -> Result<()
     let urls: Vec<&str> = entries.iter().map(|(u, _)| u.as_str()).collect();
     let options = build_extraction_options(cli);
     let mut results = client
-        .fetch_and_extract_batch_with_options(&urls, cli.concurrency, &options)
+        .fetch_and_extract_batch_with_options(&urls, cli.concurrency(), &options)
         .await;
     if cli.citations {
         cite_pages(

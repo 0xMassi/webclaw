@@ -25,6 +25,7 @@ tokio = { workspace = true }
 clap = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = "2"
+futures-util = "0.3"
 shlex = "1"
 
 [lints]

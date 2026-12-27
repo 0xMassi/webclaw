@@ -373,9 +373,11 @@ pub(crate) struct Cli {
     #[arg(long, default_value = "20")]
     pub(crate) max_pages: usize,
 
-    /// Max concurrent requests [default: 5]
-    #[arg(long, default_value = "5")]
-    pub(crate) concurrency: usize,
+    /// Max concurrent requests [default: 5]. With --summarize, --extract-prompt
+    /// or --extract-json on several URLs: how many URLs are fetched and sent to
+    /// the LLM at once [default: 1]
+    #[arg(long)]
+    pub(crate) concurrency: Option<usize>,
 
     /// Minimum time between two page requests to the same host in ms, shared
     /// by all workers; the first page waits this long after robots.txt and
@@ -630,6 +632,12 @@ impl From<Browser> for BrowserProfile {
             Browser::Safari26 => BrowserProfile::Safari26,
             Browser::Random => BrowserProfile::Random,
         }
+    }
+}
+
+impl Cli {
+    pub(crate) fn concurrency(&self) -> usize {
+        self.concurrency.unwrap_or(5)
     }
 }
 

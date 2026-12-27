@@ -33,10 +33,9 @@ pub use types::{CrawlConfig, CrawlResult, CrawlState, PageResult, PageSink};
 
 use frontier::{
     ANSWERED_AFTER, Ask, Frontier, Page, Quiet, dedup_key, pace_key, page_key, root_domain,
-    without_fragment,
 };
 pub(crate) use frontier::{
-    as_https, is_page_path, normalize, origin_key, path_allowed, validate_glob,
+    as_https, is_page_path, normalize, origin_key, path_allowed, validate_glob, without_fragment,
 };
 #[cfg(test)]
 use frontier::{glob_match, pattern_match};

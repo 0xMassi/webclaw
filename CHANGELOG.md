@@ -5,7 +5,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
-## [1.0.0] - 2026-12-28
+## [1.0.0] - 2026-12-27
 
 The first stable release. `scrape` now covers almost everything that used to need its own endpoint or tool, large pages and long runs finish faster, and the site-specific extractor commands are gone.
 

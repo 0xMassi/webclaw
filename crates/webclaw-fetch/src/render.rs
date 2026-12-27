@@ -13,8 +13,8 @@ use chromiumoxide::cdp::browser_protocol::fetch::{
     FulfillRequestParams, HeaderEntry,
 };
 use chromiumoxide::cdp::browser_protocol::network::{
-    CookieParam, ErrorReason, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent,
-    EventResponseReceived, GetCookiesParams, ResourceType, SetCookieParams,
+    CookieParam, ErrorReason, EventDataReceived, EventLoadingFailed, EventLoadingFinished,
+    EventRequestWillBeSent, EventResponseReceived, GetCookiesParams, ResourceType, SetCookieParams,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
     CaptureScreenshotFormat, PrintToPdfParams, PrintToPdfTransferMode,
@@ -30,6 +30,7 @@ use tracing::warn;
 use url::Url;
 
 mod export;
+mod load;
 mod network;
 mod profile;
 mod solve;
@@ -42,6 +43,7 @@ pub use profile::close_profiles;
 pub use profile::wait_for_terminate_and_close_profiles;
 
 use export::{copy_mhtml, copy_pdf};
+use load::{LoadWatch, MIN_WORDS, load_stalled, started_html};
 use network::network_quiet;
 #[cfg(test)]
 use network::{MAX_RESPONSES, char_floor, is_credential, redact_query};
@@ -521,6 +523,12 @@ impl Renderer {
     /// Render `url` and return the DOM after its scripts ran. The result has
     /// status 200 and no headers; extract it with [`crate::FetchClient::extract`].
     ///
+    /// A page whose `load` event is held up, by an image or an async script
+    /// that never answers for instance, is read without it: once its text has
+    /// grown and nothing has moved for 4 seconds, or as it is after three
+    /// quarters of `options.timeout`. A page still being parsed then, such as
+    /// one that waits for a blocking script, fails when the time runs out.
+    ///
     /// With `prefetched`, the browser gets that response for the page itself
     /// (body and headers, `Set-Cookie` included) instead of requesting it
     /// again, so a page already fetched over HTTP costs only its scripts and
@@ -599,7 +607,7 @@ impl Renderer {
                     viewport: None,
                     stop: None,
                 },
-                async |page| page.content().await,
+                async |page| started_html(page).await,
             )
             .await?;
         let page = FetchResult {
@@ -636,7 +644,7 @@ impl Renderer {
                     viewport: None,
                     stop: Some(stop.clone()),
                 },
-                async |page| page.content().await,
+                async |page| started_html(page).await,
             )
             .await;
         let location = stop.lock().ok().and_then(|stop| stop.clone());
@@ -666,7 +674,8 @@ impl Renderer {
     }
 
     /// Render `url` in a 1280x720 viewport and capture it once its content
-    /// has settled, under the same rules as [`Renderer::render`].
+    /// has settled, under the same rules as [`Renderer::render`], except that
+    /// it waits for the page's images up to three quarters of `options.timeout`.
     /// `options.block` is ignored: a screenshot loads everything.
     pub async fn screenshot(
         &self,
@@ -909,6 +918,7 @@ impl Renderer {
         }
         let main_frame = page.mainframe().await.map_err(browser_error)?;
         let navigating = main_frame.clone();
+        let loading = main_frame.clone();
         let mut responses = page
             .event_listener::<EventResponseReceived>()
             .await
@@ -993,6 +1003,12 @@ impl Renderer {
         }
 
         let settled_words = settle_floor(prefetched.as_ref().map(|p| p.html));
+        let export = viewport.is_some();
+        let least_words = match prefetched {
+            _ if export || options.wait_for.is_some() => 0,
+            Some(_) => settled_words,
+            None => 1,
+        };
         let mut main_document =
             prefetched.map(|p| (base64(p.html.as_bytes()), response_headers(p.headers)));
         let origin = target.origin();
@@ -1071,18 +1087,50 @@ impl Renderer {
         };
         let _ = page.execute(blocked_non_http_urls()).await;
         let outcome = tokio::time::timeout(limit, async {
-            page.goto(url.as_str()).await.map_err(browser_error)?;
+            let mut settle = options.timeout / 3;
+            let watch = LoadWatch::new(
+                (!export).then_some(settled_words),
+                least_words,
+                options.timeout,
+                deadline,
+            );
+            let sent = page
+                .event_listener::<EventRequestWillBeSent>()
+                .await
+                .map_err(browser_error)?;
+            let received = page
+                .event_listener::<EventResponseReceived>()
+                .await
+                .map_err(browser_error)?;
+            let data = page
+                .event_listener::<EventDataReceived>()
+                .await
+                .map_err(browser_error)?;
+            tokio::select! {
+                biased;
+                loaded = page.goto(url.as_str()) => {
+                    loaded.map_err(browser_error)?;
+                }
+                words = load_stalled(&page, watch, loading, sent, received, data) => {
+                    if words < least_words {
+                        return Err(FetchError::Build(format!(
+                            "rendering {url} stalled before it showed more text than its HTTP response"
+                        )));
+                    }
+                    settle = settle.min(deadline.saturating_duration_since(Instant::now()));
+                }
+            }
             solved(&page).await?;
             match capture.zip(quiet.take()) {
                 Some((capture, (sent, finished, failed))) => {
                     let _ = tokio::time::timeout(
-                        options.timeout / 3,
+                        settle,
                         network_quiet(capture, sent, finished, failed),
                     )
                     .await;
                 }
                 None => tokio::select! {
-                    _ = page.wait_for_network_almost_idle_with_timeout(options.timeout / 3) => {}
+                    _ = page.wait_for_network_almost_idle_with_timeout(settle) => {}
                     _ = text_settled(&page, settled_words) => {}
                 },
             }
@@ -1842,16 +1890,27 @@ fn verdict(renders: u32, helped: u32) -> Option<bool> {
     }
 }
 fn settle_floor(http_html: Option<&str>) -> usize {
-    http_html.map_or(0, webclaw_core::quality::visible_word_count) + 50
+    http_html.map_or(0, webclaw_core::quality::visible_word_count) + MIN_WORDS
+}
+
+const TEXT_PROBE: &str = "(() => { const t = document.body ? document.body.innerText : ''; \
+                          return [t.length, t.split(/\\s+/).filter(Boolean).length]; })()";
+
+async fn parsed_text(page: &chromiumoxide::Page) -> Option<(usize, usize)> {
+    const UNFINISHED: &str = "document.readyState === 'loading' || document.URL === 'about:blank' \
+                              || document.querySelector('meta[http-equiv=refresh i][content*=url i]')";
+    page.evaluate(format!("{UNFINISHED} ? null : {TEXT_PROBE}"))
+        .await
+        .ok()?
+        .into_value()
+        .ok()
 }
 
 async fn text_settled(page: &chromiumoxide::Page, min_words: usize) {
-    const PROBE: &str = "(() => { const t = document.body ? document.body.innerText : ''; \
-                         return [t.length, t.split(/\\s+/).filter(Boolean).length]; })()";
     let mut last = None;
     let mut steady = 0;
     loop {
-        let probe = page.evaluate(PROBE).await.ok();
+        let probe = page.evaluate(TEXT_PROBE).await.ok();
         let sample = probe.and_then(|r| r.into_value::<(usize, usize)>().ok());
         steady = match (sample, last) {
             (Some((chars, words)), Some(before)) if chars == before && words >= min_words => {
@@ -4634,6 +4693,90 @@ mod tests {
                 .any(|r| r.url.ends_with("/api") && r.body.as_deref() == Some(r#"{"ok":true}"#)),
             "{network:?}"
         );
+    }
+
+    async fn stalling_proxy() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://localhost:{}", proxy.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = proxy.accept().await {
+                tokio::spawn(async move {
+                    let mut buffer = [0; 4096];
+                    let n = socket.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..n]).to_string();
+                    if request.contains("/hang") {
+                        std::future::pending::<()>().await;
+                    }
+                    let body = stalled_html();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        url
+    }
+
+    fn stalled_html() -> String {
+        format!(
+            r#"<html><body><p>{}</p><img src="/hang.png"><script>window.x = 1;</script></body></html>"#,
+            "word ".repeat(80)
+        )
+    }
+
+    fn stalled_options() -> RenderOptions {
+        RenderOptions {
+            timeout: std::time::Duration::from_secs(9),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "launches Chrome and needs public DNS"]
+    async fn a_page_whose_image_never_answers_still_gives_its_text_and_its_screenshot() {
+        let renderer = Renderer::launch(Some(&stalling_proxy().await))
+            .await
+            .expect("Chrome launches");
+        let options = stalled_options();
+        let url = "http://example.com:8080/page";
+        let text = renderer.render(url, None, &options).await;
+        let shot = renderer
+            .screenshot(url, &options, super::ScreenshotOptions::default())
+            .await;
+        let silent = renderer
+            .render("http://example.com:8080/hang", None, &options)
+            .await;
+        renderer.close().await;
+        assert!(text.expect("the text is read").html.contains("word word"));
+        assert!(shot.expect("the screenshot is taken").image.len() > 1000);
+        let silent = silent.expect_err("a silent server fails").to_string();
+        assert!(silent.ends_with(" timed out"), "{silent}");
+    }
+
+    #[tokio::test]
+    #[ignore = "launches Chrome and needs public DNS"]
+    async fn a_stalled_render_that_adds_nothing_leaves_the_host_verdict_alone() {
+        let config = super::RenderConfig {
+            pool: Arc::new(super::RenderPool::new(
+                super::BrowserSource::Launch {
+                    proxy: Some(stalling_proxy().await),
+                },
+                stalled_options().timeout,
+            )),
+            always: true,
+            wait_for: None,
+            block: crate::Block::default(),
+            solve: false,
+        };
+        let pool = &config.pool;
+        let fetched = page("http://example.com:8080/page", &stalled_html(), 200);
+        let rendered = pool.render_if_needed(&fetched, 80, &config, &[]).await;
+        pool.close().await;
+        assert!(rendered.is_none(), "the HTTP copy is as good");
+        assert!(pool.hosts.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

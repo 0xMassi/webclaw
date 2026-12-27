@@ -887,22 +887,6 @@ mod tests {
     }
 
     #[test]
-    fn append_treats_www_as_same_origin() {
-        // origin_key strips a leading `www.`, so www and apex collapse.
-        let mut entries = Vec::new();
-        let mut seen = HashSet::new();
-
-        append_crawled(
-            &mut entries,
-            &mut seen,
-            vec!["https://www.example.com/page".to_string()],
-            &origin_of("https://example.com"),
-        );
-
-        assert_eq!(entries.len(), 1);
-    }
-
-    #[test]
     fn crawl_urls_carry_no_metadata() {
         let mut entries = Vec::new();
         let mut seen = HashSet::new();

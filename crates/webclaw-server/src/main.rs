@@ -17,6 +17,7 @@
 
 mod auth;
 mod error;
+mod llm;
 mod routes;
 mod state;
 
@@ -90,6 +91,7 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    webclaw_fetch::raise_open_file_limit();
     let args = Args::parse();
 
     fmt()

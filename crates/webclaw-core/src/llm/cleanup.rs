@@ -670,39 +670,39 @@ pub(crate) fn collapse_word_lists(input: &str) -> String {
     out
 }
 
-/// Scan a word list to find where a name/identifier dump begins.
-/// Uses a sliding window: when 15+ consecutive words have no function words, that's a dump.
 fn find_dump_start(words: &[&str]) -> Option<usize> {
     if words.len() < 25 {
         return None;
     }
     let window = 15;
     let mut consecutive_non_prose = 0;
-    for (i, word) in words.iter().enumerate() {
+    let mut prose_in_remaining = 0;
+    let mut dump_start = None;
+    for (start, word) in words.iter().enumerate().rev() {
         if is_prose_function_word(&word.to_lowercase()) {
             consecutive_non_prose = 0;
+            prose_in_remaining += 1;
         } else {
             consecutive_non_prose += 1;
             if consecutive_non_prose >= window {
-                let start = i + 1 - window;
-                // Verify the rest of the line is also a dump
-                let remaining = &words[start..];
-                let prose_in_remaining = remaining
-                    .iter()
-                    .filter(|w| is_prose_function_word(&w.to_lowercase()))
-                    .count();
-                let ratio = prose_in_remaining as f64 / remaining.len() as f64;
+                let ratio = prose_in_remaining as f64 / (words.len() - start) as f64;
                 if ratio < 0.05 {
-                    return Some(start);
+                    dump_start = Some(start);
                 }
             }
         }
     }
-    None
+    dump_start
 }
 
-/// Common English function words that indicate prose structure.
+#[cfg(test)]
+thread_local! {
+    static CHECKED_WORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn is_prose_function_word(word: &str) -> bool {
+    #[cfg(test)]
+    CHECKED_WORDS.set(CHECKED_WORDS.get() + 1);
     matches!(
         word,
         "the"
@@ -1078,6 +1078,40 @@ mod tests {
     fn normal_prose_not_collapsed() {
         let input = "This is a perfectly normal paragraph with lots of words but they are all lowercase prose that should not be collapsed because it's actual content.";
         assert_eq!(collapse_word_lists(input), input);
+    }
+
+    #[test]
+    fn long_line_checks_each_word_once() {
+        let sentence = "der Stadtrat beschloss am Montag neue Regeln und the Rat of Bonn sagte dazu nichts aber viele Leute hofften weiter auf mehr Geld vom Land ";
+        let input = sentence.repeat(200);
+        let words = input.split_whitespace().count();
+        CHECKED_WORDS.set(0);
+        assert_eq!(collapse_word_lists(&input), input);
+        assert_eq!(CHECKED_WORDS.get(), words);
+    }
+
+    #[test]
+    fn dump_starts_at_the_first_window_with_few_function_words_after_it() {
+        let start = |prose: usize, gap: usize, more_prose: usize, tail: usize| {
+            let runs = [
+                ("the", prose),
+                ("Name", gap),
+                ("the", more_prose),
+                ("Name", tail),
+            ];
+            let words: Vec<&str> = runs
+                .iter()
+                .flat_map(|&(word, count)| std::iter::repeat_n(word, count))
+                .collect();
+            find_dump_start(&words)
+        };
+        assert_eq!(start(5, 15, 1, 4), None);
+        assert_eq!(start(5, 15, 1, 5), Some(5));
+        assert_eq!(start(5, 14, 0, 0), None);
+        assert_eq!(start(5, 14, 1, 14), None);
+        assert_eq!(start(3, 20, 5, 30), Some(28));
+        assert_eq!(start(0, 24, 0, 0), None);
+        assert_eq!(start(0, 25, 0, 0), Some(0));
     }
 
     // -- Adjacent description dedup --

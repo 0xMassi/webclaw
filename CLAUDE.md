@@ -147,8 +147,9 @@ Integration tests live under `crates/*/tests/` (`webclaw-core/tests/content_cont
 (honors `TARGETS_FILE` and the proxy env vars). Note the `--ignored`; without
 it the benchmark is skipped.
 
-CI (`.github/workflows/ci.yml`, with `RUSTFLAGS=--cfg reqwest_unstable`) runs four jobs — match them locally before pushing:
+CI (`.github/workflows/ci.yml`, with `RUSTFLAGS=--cfg reqwest_unstable`) runs on PRs and on pushes to `main` and `staging`; those pushes fill the caches PRs start from. Match its jobs locally before pushing:
 - `cargo test --workspace`
+- `cargo test -p webclaw-fetch --features browser --lib render`
 - `cargo fmt --check --all` + `cargo clippy --all -- -D warnings` (warnings fail CI)
 - `cargo check --target wasm32-unknown-unknown -p webclaw-core` **with and without** `--no-default-features` (guards the WASM-safe rule)
 - `cargo doc --no-deps --workspace`
@@ -264,11 +265,14 @@ Cutting a release is a **tag push** — `.github/workflows/release.yml` does the
 Bump `[workspace.package] version` in the root `Cargo.toml`, commit, then push
 `vX.Y.Z`. Jobs, in order:
 
+0. `preflight` — checks the tag against the version set. Then `checks` (format,
+   lint, tests) and `build` run side by side; `release` needs both to pass.
 1. `build` — cross-compiles 7 targets. Linux gnu targets are pinned to
    `ubuntu-22.04` on purpose (glibc 2.35 — building on 24.04 emits a
    `GLIBC_2.38` requirement that won't start on Debian 12 / Ubuntu 22.04, see
    issue #73). Don't bump those to `ubuntu-latest`. musl targets build with
-   cargo-zigbuild and are glibc-independent.
+   cargo-zigbuild and are glibc-independent. Both Linux aarch64 targets build
+   natively on GitHub's ARM runners, with no cross toolchain.
 2. `release` — publishes the GitHub release + binary assets.
 3. `npm`, `docker`, `homebrew` — consume the release assets.
 

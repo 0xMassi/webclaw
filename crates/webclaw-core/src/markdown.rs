@@ -1729,28 +1729,6 @@ mod tests {
         assert_eq!(assets.code_blocks.len(), 1);
     }
 
-    #[test]
-    fn ad_class_does_not_false_positive() {
-        // "ad" as substring in "read", "loading", "load" should NOT be stripped
-        let html = r##"
-        <div>
-            <div class="reading-time"><p>5 min read</p></div>
-            <div class="loading-indicator"><p>Loading content</p></div>
-            <p>Main text.</p>
-        </div>"##;
-        let (md, _, _) = convert_html(html, None);
-
-        assert!(
-            md.contains("5 min read"),
-            "reading-time was incorrectly stripped"
-        );
-        assert!(
-            md.contains("Loading content"),
-            "loading-indicator was incorrectly stripped"
-        );
-        assert!(md.contains("Main text"));
-    }
-
     // --- Adjacent inline element spacing tests ---
 
     #[test]

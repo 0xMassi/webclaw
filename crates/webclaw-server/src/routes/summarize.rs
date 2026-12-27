@@ -3,7 +3,7 @@
 use axum::{Json, extract::State};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use webclaw_llm::{ProviderChain, summarize::summarize};
+use webclaw_llm::summarize::summarize;
 
 use crate::{error::ApiError, state::AppState};
 
@@ -47,13 +47,13 @@ pub async fn summarize_route(
 }
 
 /// Summarize already-formatted page text using the configured local/provider
-/// [`ProviderChain`].
+/// [`webclaw_llm::ProviderChain`].
 pub(crate) async fn summarize_content(
     content: &str,
     max_sentences: Option<usize>,
     model: Option<&str>,
 ) -> Result<String, ApiError> {
-    let chain = ProviderChain::default().await;
+    let chain = crate::llm::provider_chain().await;
     if chain.is_empty() {
         return Err(ApiError::Llm(
             "no LLM providers configured (set OLLAMA_HOST, OPENAI_API_KEY, or ANTHROPIC_API_KEY / ORCAROUTER_API_KEY)"

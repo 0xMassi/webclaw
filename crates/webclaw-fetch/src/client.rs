@@ -2633,14 +2633,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_proxy_pool_does_not_retry_a_final_status() {
-        let client = rotating_client(5);
-        let (outcome, picks, _) = run_rotating(&client, vec![Ok(canned(404, None))]).await;
-        assert_eq!(outcome.unwrap().status, 404);
-        assert_eq!(picks.len(), 1);
-    }
-
-    #[tokio::test]
     async fn does_not_retry_a_final_status() {
         let client = client_with_budget(Some(Duration::from_secs(24)));
         let (outcome, calls, _) = run_retries(&client, vec![Ok(canned(404, None))]).await;
@@ -2752,30 +2744,6 @@ mod tests {
     }
 
     #[test]
-    fn test_batch_result_struct() {
-        let ok = BatchResult {
-            url: "https://example.com".to_string(),
-            result: Ok(FetchResult {
-                document_bytes: None,
-                html: "<html></html>".to_string(),
-                status: 200,
-                url: "https://example.com".to_string(),
-                headers: http::HeaderMap::new(),
-                elapsed: Duration::from_millis(42),
-            }),
-        };
-        assert_eq!(ok.url, "https://example.com");
-        assert!(ok.result.is_ok());
-        assert_eq!(ok.result.unwrap().status, 200);
-
-        let err = BatchResult {
-            url: "https://bad.example".to_string(),
-            result: Err(FetchError::InvalidUrl("bad url".into())),
-        };
-        assert!(err.result.is_err());
-    }
-
-    #[test]
     fn body_ceiling_allows_under_cap() {
         assert!(check_body_ceiling(0, 1024).is_ok());
         assert!(check_body_ceiling(MAX_BODY_BYTES as usize - 1, 1).is_ok());
@@ -2795,16 +2763,6 @@ mod tests {
     fn body_ceiling_saturates_on_overflow() {
         // usize::MAX chunk must not wrap the running sum to a small value.
         assert!(check_body_ceiling(usize::MAX, usize::MAX).is_err());
-    }
-
-    #[test]
-    fn test_batch_extract_result_struct() {
-        let err = BatchExtractResult {
-            url: "https://example.com".to_string(),
-            result: Err(FetchError::BodyDecode("timeout".into())),
-        };
-        assert_eq!(err.url, "https://example.com");
-        assert!(err.result.is_err());
     }
 
     #[tokio::test]

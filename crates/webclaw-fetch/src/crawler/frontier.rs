@@ -217,9 +217,7 @@ pub(super) fn root_domain(url: &Url) -> String {
     }
 }
 
-/// Normalize a URL for dedup: strip fragment, remove trailing slash (except root "/"),
-/// lowercase scheme + host. Preserves query params and path case.
-pub(super) fn without_fragment(url: &Url) -> String {
+pub(crate) fn without_fragment(url: &Url) -> String {
     let mut url = url.clone();
     url.set_fragment(None);
     url.to_string()

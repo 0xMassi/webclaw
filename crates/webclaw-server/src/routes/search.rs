@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 use axum::{Json, extract::State};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use webclaw_llm::{CompletionRequest, LlmProvider, Message, ProviderChain, strip_thinking_tags};
+use webclaw_llm::{CompletionRequest, LlmProvider, Message, strip_thinking_tags};
 
 use crate::{error::ApiError, state::AppState};
 
@@ -102,7 +102,7 @@ pub async fn search(
         })));
     }
 
-    let chain = ProviderChain::default().await;
+    let chain = crate::llm::provider_chain().await;
     if chain.is_empty() {
         return Err(ApiError::Llm(
             "research mode requires an LLM provider (set OLLAMA_HOST, OPENAI_API_KEY, GEMINI_API_KEY, ANTHROPIC_API_KEY, ATLASCLOUD_API_KEY, or ORCAROUTER_API_KEY)"

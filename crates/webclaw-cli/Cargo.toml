@@ -24,7 +24,9 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 clap = { workspace = true }
 tracing-subscriber = { workspace = true }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-regex = "1"
 url = "2"
+futures-util = "0.3"
 shlex = "1"
+
+[lints]
+workspace = true

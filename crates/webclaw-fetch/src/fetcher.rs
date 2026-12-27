@@ -45,8 +45,9 @@ pub trait Fetcher: Send + Sync {
     /// Extractors branch on response status and body shape.
     async fn fetch(&self, url: &str) -> Result<FetchResult, FetchError>;
 
-    /// Fetch a thread from its original permalink. Managed fetchers already
-    /// handle feed selection and page fallback as part of their normal fetch.
+    /// Fetch any Reddit page from its original URL: a thread, a listing or a
+    /// search. Managed fetchers already handle feed selection and page
+    /// fallback as part of their normal fetch.
     async fn fetch_reddit_thread(&self, url: &str) -> Result<FetchResult, FetchError> {
         self.fetch(url).await
     }

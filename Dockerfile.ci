@@ -31,5 +31,7 @@ ENV WEBCLAW_HOST=0.0.0.0
 # (and thus no QEMU emulation for the arm64 platform).
 COPY --chmod=755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
+USER 10001:10001
+
 ENTRYPOINT ["docker-entrypoint.sh"]
 CMD ["webclaw", "--help"]

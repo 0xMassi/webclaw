@@ -3,9 +3,13 @@
 /// LinkedIn's SPA stores all data in `<code>` tags as HTML-escaped JSON.
 /// The `included` array contains typed entities: Update (post), Comment,
 /// Profile, etc. We parse these to reconstruct post + comments as markdown.
+use std::fmt::Write as _;
+
 use serde_json::Value;
 use tracing::debug;
 use webclaw_core::{Content, ExtractionResult, Metadata};
+
+use crate::html_entities::html_unescape;
 
 /// Check if a URL is a LinkedIn post/activity.
 pub fn is_linkedin_post(url: &str) -> bool {
@@ -136,10 +140,10 @@ pub fn extract_linkedin_post(html: &str, url: &str) -> Option<ExtractionResult> 
                 .and_then(|v| v.as_str())
         {
             if !post_author.is_empty() {
-                markdown.push_str(&format!("# {post_author}\n\n"));
+                let _ = write!(markdown, "# {post_author}\n\n");
             }
             if !post_headline.is_empty() {
-                markdown.push_str(&format!("*{post_headline}*\n\n"));
+                let _ = write!(markdown, "*{post_headline}*\n\n");
             }
             markdown.push_str("---\n\n");
             // Unescape literal \n from JSON
@@ -185,7 +189,7 @@ pub fn extract_linkedin_post(html: &str, url: &str) -> Option<ExtractionResult> 
     if !comments.is_empty() {
         markdown.push_str("---\n\n## Comments\n\n");
         for (name, text) in &comments {
-            markdown.push_str(&format!("- **{name}**: {text}\n\n"));
+            let _ = write!(markdown, "- **{name}**: {text}\n\n");
         }
     }
 
@@ -228,52 +232,4 @@ pub fn extract_linkedin_post(html: &str, url: &str) -> Option<ExtractionResult> 
         domain_data: None,
         structured_data: vec![],
     })
-}
-
-/// Unescape HTML entities (named + numeric decimal).
-fn html_unescape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '&' {
-            out.push(c);
-            continue;
-        }
-        // Collect until ';'
-        let mut entity = String::new();
-        for c2 in chars.by_ref() {
-            if c2 == ';' {
-                break;
-            }
-            entity.push(c2);
-            if entity.len() > 10 {
-                break;
-            }
-        }
-        match entity.as_str() {
-            "quot" => out.push('"'),
-            "amp" => out.push('&'),
-            "lt" => out.push('<'),
-            "gt" => out.push('>'),
-            "apos" => out.push('\''),
-            s if s.starts_with('#') => {
-                let num = &s[1..];
-                if let Ok(n) = num.parse::<u32>()
-                    && let Some(ch) = char::from_u32(n)
-                {
-                    out.push(ch);
-                    continue;
-                }
-                out.push('&');
-                out.push_str(&entity);
-                out.push(';');
-            }
-            _ => {
-                out.push('&');
-                out.push_str(&entity);
-                out.push(';');
-            }
-        }
-    }
-    out
 }

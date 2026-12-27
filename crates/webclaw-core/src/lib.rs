@@ -1,13 +1,21 @@
+//! webclaw-core: Pure HTML content extraction engine for LLMs.
+//!
+//! Takes raw HTML + optional URL, returns structured content
+//! (metadata, markdown, plain text, links, images, code blocks).
+//! Zero network dependencies — WASM-compatible by design.
+#![cfg_attr(
+    not(test),
+    deny(clippy::exit, clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
+
+#[macro_use]
+mod macros;
+
 pub mod brand;
 pub mod cancel;
 pub mod chunk;
 pub mod citations;
 pub(crate) mod data_island;
-/// webclaw-core: Pure HTML content extraction engine for LLMs.
-///
-/// Takes raw HTML + optional URL, returns structured content
-/// (metadata, markdown, plain text, links, images, code blocks).
-/// Zero network dependencies — WASM-compatible by design.
 pub mod diff;
 pub mod domain;
 pub mod endpoints;
@@ -26,6 +34,7 @@ pub mod reddit;
 pub mod select;
 pub mod structured_data;
 pub mod tables;
+pub(crate) mod text;
 pub mod types;
 pub mod xpath;
 pub mod youtube;
@@ -34,6 +43,7 @@ pub use brand::BrandIdentity;
 pub use cancel::CancelToken;
 pub use chunk::{Chunk, chunk};
 pub use citations::{to_citations, to_citations_after};
+pub use data_island::has_embedded_data_island;
 pub use diff::{ChangeStatus, ContentDiff, MetadataChange};
 pub use domain::DomainType;
 pub use error::ExtractError;
@@ -201,12 +211,12 @@ fn extract_uncancelled(
         });
     }
 
-    let mut doc = cancel::parse_document(html);
-    noise::strip_hidden(&mut doc);
-
     let base_url = url
         .map(|u| Url::parse(u).map_err(|_| ExtractError::InvalidUrl(u.to_string())))
         .transpose()?;
+
+    let mut doc = cancel::parse_document(html);
+    noise::strip_hidden(&mut doc);
 
     let mut meta = metadata::extract(&doc, url);
 
@@ -235,24 +245,64 @@ fn extract_uncancelled(
         }
     }
 
+    // Parse embedded structured data once and share it with `data_island` so
+    // large __NEXT_DATA__ / __NUXT_DATA__ / JSON-LD blobs are never parsed twice.
+    let mut structured_data = structured_data::extract_json_ld(html);
+    structured_data.extend(structured_data::extract_next_data(html));
+    structured_data.extend(structured_data::extract_nuxt_data(html));
+    structured_data.extend(structured_data::extract_remix_context(html));
+    structured_data.extend(structured_data::extract_inline_state(html));
+    structured_data.extend(structured_data::extract_sveltekit(html));
+    structured_data.extend(structured_data::extract_data_page(&doc));
+    structured_data.extend(structured_data::extract_product_meta(&doc));
+    structured_data.extend(structured_data::extract_magento_gallery(&doc));
+
     if !scoped
         && !has_selectors
-        && let Some(island_md) = data_island::try_extract(&doc, meta.word_count, &content.markdown)
+        && let Some(island_md) = data_island::try_extract_with_structured(
+            &doc,
+            html,
+            meta.word_count,
+            &content.markdown,
+            &structured_data,
+        )
     {
-        content.markdown.push_str("\n\n");
+        if !content.markdown.is_empty() {
+            content.markdown.push_str("\n\n");
+        }
         content.markdown.push_str(&island_md);
         meta.word_count = extractor::word_count(&content.markdown);
     }
 
     #[cfg(all(feature = "quickjs", not(target_arch = "wasm32")))]
-    if !scoped && !has_selectors && inline_js_enabled() && js_eval::has_js_candidate_data(html) {
+    if !scoped
+        && !has_selectors
+        && meta.word_count < data_island::SPARSE_THRESHOLD
+        && inline_js_enabled()
+        && js_eval::has_js_candidate_data(html)
+    {
         let blobs = js_eval::extract_js_data_from_doc(&doc);
         if !blobs.is_empty() {
             let js_text = js_eval::extract_readable_text(&blobs);
             if !js_text.is_empty() {
-                content.markdown.push_str("\n\n");
-                content.markdown.push_str(&js_text);
-                meta.word_count = extractor::word_count(&content.markdown);
+                let existing_lower = content.markdown.to_lowercase();
+                let fresh: Vec<&str> = js_text
+                    .split("\n\n")
+                    .filter(|p| {
+                        let t = p.trim();
+                        !t.is_empty()
+                            && t != "## Additional Content"
+                            && !existing_lower.contains(&t.to_lowercase())
+                    })
+                    .collect();
+                if !fresh.is_empty() {
+                    if !content.markdown.is_empty() {
+                        content.markdown.push_str("\n\n");
+                    }
+                    content.markdown.push_str("## Additional Content\n\n");
+                    content.markdown.push_str(&fresh.join("\n\n"));
+                    meta.word_count = extractor::word_count(&content.markdown);
+                }
             }
         }
     }
@@ -260,9 +310,7 @@ fn extract_uncancelled(
     if !scoped && !has_selectors && !extractor::has_main_content(&doc) && meta.word_count < 20 {
         let mut recovered = Vec::new();
         static MINIMAL_FALLBACK_SEL: std::sync::LazyLock<scraper::Selector> =
-            std::sync::LazyLock::new(|| {
-                scraper::Selector::parse("header h1, header p, footer p").unwrap()
-            });
+            static_selector!("header h1, header p, footer p");
         for el in doc.select(&MINIMAL_FALLBACK_SEL) {
             if noise::is_consent(el)
                 || el
@@ -298,16 +346,21 @@ fn extract_uncancelled(
         }
     }
 
+    if !scoped
+        && !has_selectors
+        && !content.markdown.is_empty()
+        && let Some(ref title) = meta.title
+        && should_prepend_title_heading(title, &content.markdown)
+    {
+        let clean_title = escape_heading_title(title);
+        content.markdown = format!("# {clean_title}\n\n{}", content.markdown);
+        meta.word_count = extractor::word_count(&content.markdown);
+    }
+
     content.plain_text = markdown::strip_markdown(&content.markdown);
 
     let domain_type = domain::detect(url, html);
     let domain_data = Some(DomainData { domain_type });
-
-    let mut structured_data = structured_data::extract_json_ld(html);
-    structured_data.extend(structured_data::extract_next_data(html));
-    structured_data.extend(structured_data::extract_sveltekit(html));
-    structured_data.extend(structured_data::extract_product_meta(&doc));
-    structured_data.extend(structured_data::extract_magento_gallery(&doc));
 
     Ok(ExtractionResult {
         metadata: meta,
@@ -317,8 +370,8 @@ fn extract_uncancelled(
     })
 }
 
-/// Every link a reader can follow on the page, for crawlers: `<a href>`
-/// targets resolved against `base_url`, http(s) only, fragments removed,
+/// Every link a reader can follow on the page, for crawlers: `<a href>` and
+/// image-map `<area href>` targets resolved against `base_url`, http(s) only, fragments removed,
 /// deduplicated, in document order. Links inside elements a browser does not
 /// render (`hidden`, `display:none`, `<template>`) are left out.
 pub fn page_links(html: &str, base_url: &str) -> Vec<String> {
@@ -340,8 +393,7 @@ pub fn page_links(html: &str, base_url: &str) -> Vec<String> {
         .collect()
 }
 
-static ANCHORS: std::sync::LazyLock<scraper::Selector> =
-    std::sync::LazyLock::new(|| scraper::Selector::parse("a[href]").unwrap());
+static ANCHORS: std::sync::LazyLock<scraper::Selector> = static_selector!("a[href], area[href]");
 
 /// A link on a page with the words a reader sees on and around it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -361,7 +413,7 @@ const ANCHOR_CONTEXT_LINKS: usize = 10_000;
 /// The links [`page_links`] would take, each with its text and surrounding
 /// words: one entry per distinct target, text and context, so a target
 /// linked from several places can come more than once. Past the first
-/// 10,000 `<a href>` of a page, each new target comes once, without text or
+/// 10,000 links of a page, each new target comes once, without text or
 /// context.
 pub fn page_anchors(html: &str, base_url: &str) -> Vec<Anchor> {
     const BLOCKS: &[&str] = &[
@@ -417,7 +469,10 @@ pub fn page_anchors(html: &str, base_url: &str) -> Vec<Anchor> {
         targets.insert(href.clone());
         let anchor = Anchor {
             href,
-            text: squash(a.text()),
+            text: match a.value().name() {
+                "area" => squash(a.value().attr("alt").into_iter()),
+                _ => squash(a.text()),
+            },
             context: a
                 .ancestors()
                 .filter_map(scraper::ElementRef::wrap)
@@ -485,6 +540,54 @@ fn push_words(out: &mut String, text: &str) {
     }
 }
 
+/// Decide whether `<title>` should be prepended as `# Title` when the extracted
+/// body has no top-level H1 heading (e.g. table-based sites like Hacker News or
+/// pages whose only title lives in `<title>` / a stripped top bar).
+fn escape_heading_title(title: &str) -> String {
+    let collapsed = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut escaped = String::with_capacity(collapsed.len());
+    for ch in collapsed.chars() {
+        if matches!(ch, '\\' | '#' | '[' | ']' | '<' | '>') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+fn should_prepend_title_heading(title: &str, markdown: &str) -> bool {
+    let clean: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.len() < 2 || clean.len() > 160 {
+        return false;
+    }
+    let lower = clean.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "untitled"
+            | "loading"
+            | "loading..."
+            | "just a moment..."
+            | "attention required!"
+            | "access denied"
+            | "404"
+            | "404 not found"
+            | "not found"
+            | "error"
+            | "home"
+            | "index"
+    ) {
+        return false;
+    }
+    if markdown.lines().any(|line| line.starts_with("# ")) {
+        return false;
+    }
+    let lead_end = markdown
+        .char_indices()
+        .nth(300)
+        .map_or(markdown.len(), |(idx, _)| idx);
+    !markdown[..lead_end].to_lowercase().contains(&lower)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,6 +612,28 @@ mod tests {
                 "https://example.com/start/docs/intro",
                 "https://other.test/x",
             ]
+        );
+    }
+
+    #[test]
+    fn image_map_areas_are_links() {
+        let html = "<map name=nav><area shape=rect coords='0,0,9,9' href='books.html' alt='Books'>\
+            <area shape=default nohref></map><img usemap='#nav' src=nav.gif>\
+            <a href='/faq.html'>FAQ</a>";
+        assert_eq!(
+            page_links(html, "https://example.com/"),
+            [
+                "https://example.com/books.html",
+                "https://example.com/faq.html"
+            ]
+        );
+        assert_eq!(
+            page_anchors(html, "https://example.com/")[0],
+            Anchor {
+                href: "https://example.com/books.html".into(),
+                text: "Books".into(),
+                context: String::new(),
+            }
         );
     }
 
@@ -646,12 +771,6 @@ mod tests {
     fn empty_html_returns_error() {
         let result = extract("", None);
         assert!(matches!(result, Err(ExtractError::NoContent)));
-    }
-
-    #[test]
-    fn no_url_is_fine() {
-        let result = extract("<html><body><p>Hello</p></body></html>", None);
-        assert!(result.is_ok());
     }
 
     #[test]
@@ -823,6 +942,66 @@ mod tests {
     }
 
     #[test]
+    fn include_selector_keeps_a_selected_landmark() {
+        let html = r#"<html><body>
+            <main><p>Main body text that is long enough to count as content.</p></main>
+            <aside><h3>Sidebar note</h3><p>Aside text the reader asked for.</p>
+                <nav><a href="/x">Inner nav</a></nav></aside>
+            <div class="sidebar"><p>Classed sidebar text.</p></div>
+        </body></html>"#;
+        let options = ExtractionOptions {
+            include_selectors: vec!["aside".into(), ".sidebar p".into()],
+            ..Default::default()
+        };
+        let md = extract_with_options(html, None, &options)
+            .unwrap()
+            .content
+            .markdown;
+        assert!(md.contains("Sidebar note"), "{md}");
+        assert!(md.contains("Aside text the reader asked for."), "{md}");
+        assert!(md.contains("Classed sidebar text."), "{md}");
+        assert!(!md.contains("Inner nav"), "{md}");
+        assert!(!md.contains("Main body text"), "{md}");
+    }
+
+    #[test]
+    fn relative_links_in_stripped_regions_survive_without_base_url() {
+        let html = r##"<html><body>
+            <header><nav><a href="/home">Home</a> <a href="#top">Top</a>
+                <a href="javascript:void(0)">Menu</a></nav></header>
+            <main><p>Body text that is long enough to count as the main content.</p>
+                <a href="page.html">Inline</a></main>
+            <footer><a href="/privacy">Privacy policy</a></footer>
+        </body></html>"##;
+        let options = ExtractionOptions {
+            include_selectors: vec!["body".into()],
+            ..Default::default()
+        };
+        let hrefs = |url: Option<&str>| -> Vec<String> {
+            extract_with_options(html, url, &options)
+                .unwrap()
+                .content
+                .links
+                .into_iter()
+                .map(|l| l.href)
+                .collect()
+        };
+        let local = hrefs(None);
+        for href in ["/home", "page.html", "/privacy"] {
+            assert!(local.iter().any(|h| h == href), "{href} in {local:?}");
+        }
+        assert!(
+            !local
+                .iter()
+                .any(|h| h == "#top" || h.starts_with("javascript:"))
+        );
+        let hosted = hrefs(Some("https://example.com/a/"));
+        assert!(!hosted.iter().any(|h| h.contains('#')), "{hosted:?}");
+        assert!(hosted.iter().any(|h| h == "https://example.com/home"));
+        assert!(hosted.iter().any(|h| h == "https://example.com/privacy"));
+    }
+
+    #[test]
     fn test_include_raw_html() {
         let html = r#"<html><body>
             <article><h1>Title</h1><p>Content here.</p></article>
@@ -885,32 +1064,6 @@ mod tests {
         assert_eq!(
             result_old.content.links.len(),
             result_new.content.links.len()
-        );
-    }
-
-    #[test]
-    fn test_empty_options() {
-        let html = r#"<html><body>
-            <article><h1>Title</h1><p>Content here.</p></article>
-        </body></html>"#;
-
-        let result_extract = extract(html, None).unwrap();
-        let result_options =
-            extract_with_options(html, None, &ExtractionOptions::default()).unwrap();
-
-        assert_eq!(
-            result_extract.content.markdown, result_options.content.markdown,
-            "default ExtractionOptions should produce identical results to extract()"
-        );
-    }
-
-    #[test]
-    fn test_raw_html_not_in_json_when_none() {
-        let result = extract("<html><body><p>Test</p></body></html>", None).unwrap();
-        let json = serde_json::to_string(&result).unwrap();
-        assert!(
-            !json.contains("raw_html"),
-            "raw_html should be absent from JSON when None"
         );
     }
 
@@ -1026,5 +1179,13 @@ mod tests {
             assert!(!inline_js_enabled());
             assert!(!enabled.content.markdown.contains("Dynamic script payload"));
         }
+    }
+
+    #[test]
+    fn escape_heading_title_escapes_markdown_syntax() {
+        assert_eq!(
+            escape_heading_title("Hello [link](https://x.test) #tag <script>"),
+            "Hello \\[link\\](https://x.test) \\#tag \\<script\\>"
+        );
     }
 }

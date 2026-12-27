@@ -140,18 +140,16 @@ async fn call_serper(
         .send()
         .await?;
 
+    const MAX_SERPER_BODY_BYTES: u64 = 10 * 1024 * 1024;
     let status = resp.status();
+    let bytes = crate::client::read_wreq_body_capped(resp, MAX_SERPER_BODY_BYTES).await?;
     if !status.is_success() {
         let code = status.as_u16();
-        let text = resp.text().await.unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
         return Err(FetchError::Build(format!("serper returned {code}: {text}")));
     }
 
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| FetchError::BodyDecode(format!("serper response read error: {e}")))?;
-    serde_json::from_str::<Value>(&text)
+    serde_json::from_slice::<Value>(&bytes)
         .map_err(|e| FetchError::BodyDecode(format!("serper response parse error: {e}")))
 }
 
@@ -215,7 +213,7 @@ async fn scrape_results(client: &FetchClient, results: &mut [SearchResult]) {
                 Ok(p) => p,
                 Err(_) => return None,
             };
-            match client.fetch(&link).await {
+            match client.fetch_smart(&link).await {
                 Ok(fetched) => match webclaw_core::extract(&fetched.html, Some(&fetched.url)) {
                     Ok(extraction) => Some(extraction.content.markdown),
                     Err(e) => {

@@ -1,25 +1,63 @@
 /// Extract content from JSON data islands embedded in `<script>` tags.
 ///
-/// Many modern SPAs (React, Next.js, Nuxt) ship server-rendered page data
-/// as JSON inside script tags rather than in visible DOM elements. This module
-/// walks those JSON blobs and recovers text content as a fallback when normal
-/// DOM extraction yields sparse results.
+/// Many modern SPAs (React, Next.js, Nuxt, Remix, Inertia) ship server-rendered
+/// page data as JSON inside script tags or inline state rather than in visible
+/// DOM elements — or replace SSR tables with virtualized viewports in Chrome.
+/// This module walks those validated payloads and recovers missing text and
+/// structured records cleanly without running a browser.
+mod records;
+
+#[cfg(all(feature = "quickjs", not(target_arch = "wasm32")))]
+pub(crate) use records::is_rsc_readable_text;
+
+use std::fmt::Write as _;
 use std::sync::LazyLock as Lazy;
 
 use scraper::{Html, Selector};
 use tracing::debug;
 
-static SCRIPT_JSON_SELECTOR: Lazy<Selector> =
-    Lazy::new(|| Selector::parse("script[type='application/json']").unwrap());
-static PAGE_PROPS_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("[data-page]").unwrap());
+#[cfg(test)]
+use crate::structured_data;
+use crate::text::{PageText, find_ascii_ci};
 
-/// Below this word count, try data islands for supplemental content.
-/// Set high enough to cover marketing homepages with partial SSR (e.g., Notion
-/// SSR-renders ~300 words but has ~800 words in __NEXT_DATA__).
-const SPARSE_THRESHOLD: usize = 500;
+static SCRIPT_JSON_SELECTOR: Lazy<Selector> = static_selector!("script[type='application/json']");
+static PAGE_PROPS_SELECTOR: Lazy<Selector> = static_selector!("[data-page]");
+
+/// Below this word count, try full data-island recovery (prose, JSON-LD,
+/// RSC flight data, inline state, and record tables).
+/// Above this word count, only recover anchored missing rows from virtualized
+/// record tables (e.g. Chrome showing 15 viewport rows while `__NEXT_DATA__`
+/// contains all 50).
+pub(crate) const SPARSE_THRESHOLD: usize = 500;
 
 /// Cap total extracted chunks to bound memory and CPU on adversarial inputs.
 const MAX_CHUNKS: usize = 1000;
+
+/// Fast, allocation-free check for whether raw HTML contains any known embedded
+/// structured-data island (`__NEXT_DATA__`, `__NUXT_DATA__`, `application/json`,
+/// `application/ld+json`, `data-page=`, Next.js RSC `self.__next_f`, Remix,
+/// Apollo, or initial state assignments).
+pub fn has_embedded_data_island(html: &str) -> bool {
+    const EXACT_MARKERS: [&str; 14] = [
+        "__NEXT_DATA__",
+        "__NUXT_DATA__",
+        "data-page=",
+        "__next_f.push(",
+        "window.__remixContext",
+        "window.__reactRouterContext",
+        "window.__APOLLO_STATE__",
+        "window.__INITIAL_STATE__",
+        "window.__PRELOADED_STATE__",
+        "window.__REACT_QUERY_STATE__",
+        "window.__TANSTACK_QUERY_STATE__",
+        "window.__RELAY_STORE__",
+        "window.__PREACT_DATA__",
+        "window.__NUXT__",
+    ];
+    EXACT_MARKERS.iter().any(|m| html.contains(m))
+        || find_ascii_ci(html, "application/ld+json").is_some()
+        || find_ascii_ci(html, "application/json").is_some()
+}
 
 /// A chunk of text extracted from a JSON data island, with optional heading.
 #[derive(Debug)]
@@ -28,24 +66,59 @@ struct TextChunk {
     body: String,
 }
 
-/// Try to extract content from JSON data islands when DOM extraction is sparse.
-/// Deduplicates against existing markdown so we only add genuinely new content.
-/// Handles: application/json script tags, SvelteKit kit.start() data, and
-/// other inline JS data patterns.
-pub fn try_extract(doc: &Html, dom_word_count: usize, existing_markdown: &str) -> Option<String> {
-    if dom_word_count >= SPARSE_THRESHOLD {
+/// Try to extract missing content from embedded data islands, reusing
+/// already-parsed `structured_data` items (JSON-LD, `__NEXT_DATA__`,
+/// `__NUXT_DATA__`, Remix, Apollo/initial state, Inertia `[data-page]`) so
+/// large JSON blobs are never parsed twice in a single extraction pass.
+pub fn try_extract_with_structured(
+    doc: &Html,
+    html: &str,
+    dom_word_count: usize,
+    existing_markdown: &str,
+    structured_data: &[serde_json::Value],
+) -> Option<String> {
+    if !has_embedded_data_island(html) {
         return None;
     }
 
-    let mut all_chunks: Vec<TextChunk> = Vec::new();
-    let existing_lower = existing_markdown.to_lowercase();
+    let mut existing_lower = existing_markdown.to_lowercase();
+    let sparse = dom_word_count < SPARSE_THRESHOLD;
 
-    // 1. Standard JSON data islands (application/json script tags)
-    for script in doc.select(&SCRIPT_JSON_SELECTOR) {
-        if is_configuration_key(script.value().attr("id").unwrap_or("")) {
+    if !sparse {
+        return try_extract_virtualized_tables(
+            doc,
+            &PageText::new(&existing_lower),
+            structured_data,
+        );
+    }
+    let page_text = PageText::new(&existing_lower);
+
+    let mut all_chunks: Vec<TextChunk> = Vec::new();
+    let mut table_sections: Vec<String> = Vec::new();
+    const MAX_SPARSE_TABLES: usize = 6;
+
+    for val in structured_data {
+        if val.get("@context").is_some() || val.get("@type").is_some() {
             continue;
         }
-        if all_chunks.len() >= MAX_CHUNKS {
+        if table_sections.len() < MAX_SPARSE_TABLES {
+            table_sections.extend(records::extract_record_tables(val, &page_text, false));
+            table_sections.truncate(MAX_SPARSE_TABLES);
+        }
+        if all_chunks.len() < MAX_CHUNKS {
+            walk_json(val, &mut all_chunks, 0);
+        }
+    }
+
+    for script in doc.select(&SCRIPT_JSON_SELECTOR) {
+        let script_id = script.value().attr("id").unwrap_or("");
+        if script_id == "__NEXT_DATA__"
+            || script_id == "__NUXT_DATA__"
+            || is_configuration_key(script_id)
+        {
+            continue;
+        }
+        if all_chunks.len() >= MAX_CHUNKS && table_sections.len() >= MAX_SPARSE_TABLES {
             break;
         }
 
@@ -58,17 +131,24 @@ pub fn try_extract(doc: &Html, dom_word_count: usize, existing_markdown: &str) -
             continue;
         };
 
-        let mut chunks = Vec::new();
-        walk_json(&value, &mut chunks, 0);
+        if table_sections.len() < MAX_SPARSE_TABLES {
+            table_sections.extend(records::extract_record_tables(&value, &page_text, false));
+            table_sections.truncate(MAX_SPARSE_TABLES);
+        }
 
-        if !chunks.is_empty() {
-            debug!(
-                script_id = script.value().attr("id").unwrap_or(""),
-                data_target = script.value().attr("data-target").unwrap_or(""),
-                chunks = chunks.len(),
-                "extracted text from data island"
-            );
-            all_chunks.extend(chunks);
+        if all_chunks.len() < MAX_CHUNKS {
+            let mut chunks = Vec::new();
+            walk_json(&value, &mut chunks, 0);
+
+            if !chunks.is_empty() {
+                debug!(
+                    script_id,
+                    data_target = script.value().attr("data-target").unwrap_or(""),
+                    chunks = chunks.len(),
+                    "extracted text from data island"
+                );
+                all_chunks.extend(chunks);
+            }
         }
     }
 
@@ -81,48 +161,70 @@ pub fn try_extract(doc: &Html, dom_word_count: usize, existing_markdown: &str) -
         else {
             continue;
         };
+        if table_sections.len() < MAX_SPARSE_TABLES {
+            table_sections.extend(records::extract_record_tables(&props, &page_text, false));
+            table_sections.truncate(MAX_SPARSE_TABLES);
+        }
         walk_props(&props, &mut all_chunks, 0);
     }
 
-    // Note: SvelteKit data islands are handled in structured_data.rs
-    // (extracted as structured JSON, not markdown chunks)
-
-    if all_chunks.is_empty() {
-        return None;
-    }
-
-    // Enforce limit after collecting from all scripts
     all_chunks.truncate(MAX_CHUNKS);
 
-    // Dedup: remove chunks whose text already appears in DOM markdown
     let mut seen = std::collections::HashSet::new();
     all_chunks.retain(|c| {
-        // Must have heading or body
         let key = if !c.body.is_empty() {
-            c.body.clone()
+            c.body.as_str()
         } else if let Some(ref h) = c.heading {
-            h.clone()
+            h.as_str()
         } else {
             return false;
         };
-        if !seen.insert(key.clone()) {
+        if !seen.insert(key.to_string()) {
             return false;
         }
-        // Skip if the text already exists in the DOM-extracted content
-        !existing_lower.contains(&key.to_lowercase())
+        !page_text.contains(&key.to_lowercase())
     });
-
-    if all_chunks.is_empty() {
-        return None;
-    }
 
     let mut md = String::new();
     for chunk in &all_chunks {
         if let Some(ref h) = chunk.heading {
-            md.push_str(&format!("\n## {h}\n\n"));
+            let _ = write!(md, "\n## {h}\n\n");
         }
         md.push_str(&chunk.body);
         md.push_str("\n\n");
+    }
+
+    let mut seen_tables = std::collections::HashSet::new();
+    for table in &table_sections {
+        if seen_tables.insert(table.as_str()) {
+            md.push_str(table);
+            md.push('\n');
+        }
+    }
+
+    if !md.is_empty() {
+        existing_lower.push('\n');
+        existing_lower.push_str(&md.to_lowercase());
+    }
+    if let Some(ld_md) = records::extract_json_ld_markdown_from_items(
+        structured_data,
+        &PageText::new(&existing_lower),
+    ) {
+        if !md.is_empty() {
+            md.push('\n');
+        }
+        existing_lower.push('\n');
+        existing_lower.push_str(&ld_md.to_lowercase());
+        md.push_str(&ld_md);
+        md.push('\n');
+    }
+
+    if let Some(rsc_md) = records::extract_rsc_markdown(html, &PageText::new(&existing_lower)) {
+        if !md.is_empty() {
+            md.push('\n');
+        }
+        md.push_str(&rsc_md);
+        md.push('\n');
     }
 
     let md = md.trim().to_string();
@@ -134,24 +236,102 @@ pub fn try_extract(doc: &Html, dom_word_count: usize, existing_markdown: &str) -
     }
 }
 
+/// Convenience wrapper for callers/tests that don't pass pre-parsed `structured_data`.
+#[cfg(test)]
+pub fn try_extract(
+    doc: &Html,
+    html: &str,
+    dom_word_count: usize,
+    existing_markdown: &str,
+) -> Option<String> {
+    let mut sd = structured_data::extract_json_ld(html);
+    sd.extend(structured_data::extract_next_data(html));
+    sd.extend(structured_data::extract_nuxt_data(html));
+    sd.extend(structured_data::extract_remix_context(html));
+    sd.extend(structured_data::extract_inline_state(html));
+    try_extract_with_structured(doc, html, dom_word_count, existing_markdown, &sd)
+}
+
+/// Recover missing rows from large entity record tables when the rendered DOM
+/// already has >= `SPARSE_THRESHOLD` words (e.g. virtualized tables in Chrome
+/// where only ~15 viewport rows are mounted in DOM while `__NEXT_DATA__` holds
+/// the full 50-row dataset).
+fn try_extract_virtualized_tables(
+    doc: &Html,
+    existing_lower: &PageText,
+    structured_data: &[serde_json::Value],
+) -> Option<String> {
+    let mut tables = Vec::new();
+    for val in structured_data {
+        if tables.len() >= 2 {
+            break;
+        }
+        if val.get("@context").is_some() || val.get("@type").is_some() {
+            continue;
+        }
+        tables.extend(records::extract_record_tables(val, existing_lower, true));
+    }
+    for script in doc.select(&SCRIPT_JSON_SELECTOR) {
+        if tables.len() >= 2 {
+            break;
+        }
+        let script_id = script.value().attr("id").unwrap_or("");
+        if script_id == "__NEXT_DATA__"
+            || script_id == "__NUXT_DATA__"
+            || is_configuration_key(script_id)
+        {
+            continue;
+        }
+        let json_text = script.text().collect::<String>();
+        if json_text.len() < 500 {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&json_text) else {
+            continue;
+        };
+        tables.extend(records::extract_record_tables(&value, existing_lower, true));
+    }
+    tables.truncate(2);
+    if tables.is_empty() {
+        return None;
+    }
+    debug!(
+        tables = tables.len(),
+        "recovered missing rows from virtualized data island table"
+    );
+    Some(tables.join("\n").trim().to_string())
+}
+
 /// Application dictionaries and instrumentation are not page content.
+/// Zero-allocation ASCII check (called on every JSON key in large data islands).
 pub(crate) fn is_configuration_key(key: &str) -> bool {
-    let key = key.trim_matches('_').to_ascii_lowercase();
-    // Exact application dictionaries, not arbitrary product fields containing
-    // words such as "configuration" or "metrics".
-    matches!(
-        key.as_str(),
-        "i18n"
-            | "translations"
-            | "dictionary"
-            | "telemetry"
-            | "initiali18nstore"
-            | "delayinitiali18nstore"
-            | "privacy_config"
-            | "npm_package_config"
-            | "region_config"
-            | "metricscontext"
-    )
+    let key = key.trim_matches('_');
+    const CONFIG_KEYS: [&str; 22] = [
+        "i18n",
+        "translations",
+        "dictionary",
+        "telemetry",
+        "initiali18nstore",
+        "delayinitiali18nstore",
+        "nexti18next",
+        "privacy_config",
+        "npm_package_config",
+        "region_config",
+        "metricscontext",
+        "gapageviewprops",
+        "namespacesrequired",
+        "featureflags",
+        "experimentcode",
+        "data-linaria-css",
+        "data-web-worker-manifest",
+        "data-initializer-bootstrap",
+        "data-injector-instances",
+        "data-is-async-scripts",
+        "data-flagger_cdn_experiments",
+        "webpack",
+    ];
+    CONFIG_KEYS.iter().any(|k| key.eq_ignore_ascii_case(k))
+        || (key.len() >= 12 && key.as_bytes()[..12].eq_ignore_ascii_case(b"data-flagger"))
 }
 
 /// Recursively walk a JSON value and extract text content.
@@ -271,10 +451,9 @@ fn extract_contentful_node(
             let content = map.get("content")?.as_array()?;
             let mut parts = Vec::new();
             for child in content {
-                if let Some(chunk) = child
-                    .as_object()
-                    .and_then(|m| m.get("nodeType").and_then(|v| v.as_str()))
-                    .and_then(|nt| extract_contentful_node(child.as_object().unwrap(), nt))
+                if let Some(obj) = child.as_object()
+                    && let Some(nt) = obj.get("nodeType").and_then(|v| v.as_str())
+                    && let Some(chunk) = extract_contentful_node(obj, nt)
                 {
                     if let Some(h) = &chunk.heading {
                         parts.push(format!("## {h}"));
@@ -475,19 +654,18 @@ fn extract_text_field(
 }
 
 /// JSON keys that hold image/media/asset data — skip recursing into these
-/// to avoid extracting CMS alt text as content.
-fn is_media_key(key: &str) -> bool {
-    let k = key.to_lowercase();
-    k == "alt"
-        || k.contains("image")
-        || k.contains("poster")
-        || k.contains("video")
-        || k.contains("thumbnail")
-        || k.contains("icon")
-        || k.contains("logo")
-        || k == "src"
-        || k == "url"
-        || k == "href"
+/// to avoid extracting CMS alt text as content. Zero-allocation ASCII check.
+pub(crate) fn is_media_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("alt")
+        || key.eq_ignore_ascii_case("src")
+        || key.eq_ignore_ascii_case("url")
+        || key.eq_ignore_ascii_case("href")
+        || find_ascii_ci(key, "image").is_some()
+        || find_ascii_ci(key, "poster").is_some()
+        || find_ascii_ci(key, "video").is_some()
+        || find_ascii_ci(key, "thumbnail").is_some()
+        || find_ascii_ci(key, "icon").is_some()
+        || find_ascii_ci(key, "logo").is_some()
 }
 
 /// CMS internal titles like "/home Customer Stories: Logo" or
@@ -511,7 +689,7 @@ fn is_cms_internal_title(s: &str) -> bool {
 }
 
 /// Heuristic: is this string actual content (not an ID, URL, class name, etc.)?
-fn is_content_text(s: &str) -> bool {
+pub(crate) fn is_content_text(s: &str) -> bool {
     let s = s.trim();
     if s.len() < 15 {
         return false;
@@ -563,7 +741,7 @@ mod tests {
         </body></html>"#;
 
         let doc = Html::parse_document(html);
-        let result = try_extract(&doc, 0, "").unwrap();
+        let result = try_extract(&doc, html, 0, "").unwrap();
 
         assert!(result.contains("Ship faster with secure CI/CD"));
         assert!(result.contains("Automate builds, tests, and deployments"));
@@ -578,7 +756,7 @@ mod tests {
         </body></html>"#;
 
         let doc = Html::parse_document(html);
-        assert!(try_extract(&doc, 500, "").is_none());
+        assert!(try_extract(&doc, html, 500, "").is_none());
     }
 
     #[test]
@@ -601,7 +779,7 @@ mod tests {
         </body></html>"#;
 
         let doc = Html::parse_document(html);
-        let result = try_extract(&doc, 0, "").unwrap();
+        let result = try_extract(&doc, html, 0, "").unwrap();
         assert!(result.contains("> GitHub frees us from maintaining our own infrastructure."));
         assert!(result.contains("CTO at Example Corp"));
     }
@@ -617,7 +795,7 @@ mod tests {
         let doc = Html::parse_document(html);
         let existing =
             "# Already in DOM heading\n\nThis text already appears in the DOM markdown output.";
-        assert!(try_extract(&doc, 10, existing).is_none());
+        assert!(try_extract(&doc, html, 10, existing).is_none());
     }
 
     #[test]
@@ -630,13 +808,79 @@ mod tests {
         </body></html>"#;
 
         let doc = Html::parse_document(html);
-        let result = try_extract(&doc, 0, "").unwrap();
+        let result = try_extract(&doc, html, 0, "").unwrap();
         // Should appear only once
         assert_eq!(
             result
                 .matches("Same body content across multiple entries")
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn recovers_missing_rows_from_virtualized_table_even_above_sparse_threshold() {
+        let html = r#"<html><body>
+        <script id="__NEXT_DATA__" type="application/json">
+        {"props":{"pageProps":{"protocols":[
+            {"name":"Lido","category":"Liquid Staking","tvl":{"default":{"tvl":13790000000.0}},"rank":1},
+            {"name":"Aave","category":"Lending","tvl":{"default":{"tvl":13370000000.0}},"rank":2},
+            {"name":"EigenLayer","category":"Restaking","tvl":{"default":{"tvl":9800000000.0}},"rank":3},
+            {"name":"EtherFi","category":"Liquid Restaking","tvl":{"default":{"tvl":6200000000.0}},"rank":4},
+            {"name":"Pendle","category":"Yield","tvl":{"default":{"tvl":4500000000.0}},"rank":5},
+            {"name":"Ethena","category":"Basis Trading","tvl":{"default":{"tvl":4100000000.0}},"rank":6},
+            {"name":"Morpho","category":"Lending","tvl":{"default":{"tvl":3900000000.0}},"rank":7},
+            {"name":"Spark","category":"Lending","tvl":{"default":{"tvl":3500000000.0}},"rank":8},
+            {"name":"Jito","category":"Liquid Staking","tvl":{"default":{"tvl":2900000000.0}},"rank":9},
+            {"name":"Kamino","category":"Lending","tvl":{"default":{"tvl":2100000000.0}},"rank":10}
+        ]}}}
+        </script>
+        </body></html>"#;
+        let doc = Html::parse_document(html);
+        // Simulate Chrome virtualized DOM: 800 words already rendered with Lido + Aave visible,
+        // but the remaining 8 rows culled off-viewport.
+        let existing = "Top DeFi protocols: Lido ($13.79B) and Aave ($13.37B).";
+        let recovered = try_extract(&doc, html, 800, existing).unwrap();
+        assert!(recovered.contains("EigenLayer"), "{recovered}");
+        assert!(recovered.contains("Kamino"), "{recovered}");
+        assert!(recovered.contains("$9.80B"), "{recovered}");
+        // Already-visible rows must not be duplicated
+        assert!(!recovered.contains("| Lido |"), "{recovered}");
+        assert!(!recovered.contains("| Aave |"), "{recovered}");
+    }
+
+    #[test]
+    fn recovers_schema_org_json_ld_when_dom_is_sparse() {
+        let html = r#"<html><head>
+        <script type="application/ld+json">
+        {"@context":"https://schema.org","@type":"Product","name":"Chrono Watch Pro","description":"Titanium mechanical chronograph rated to 200 meters with sapphire crystal.","offers":{"price":"1299","priceCurrency":"USD"},"aggregateRating":{"ratingValue":"4.8","reviewCount":312}}
+        </script>
+        </head><body><div id="app"></div></body></html>"#;
+        let doc = Html::parse_document(html);
+        let recovered = try_extract(&doc, html, 5, "").unwrap();
+        assert!(recovered.contains("## Chrono Watch Pro"), "{recovered}");
+        assert!(
+            recovered.contains("Titanium mechanical chronograph"),
+            "{recovered}"
+        );
+        assert!(recovered.contains("Price: 1299 USD"), "{recovered}");
+        assert!(
+            recovered.contains("Rating: 4.8 (312 reviews)"),
+            "{recovered}"
+        );
+    }
+
+    #[test]
+    fn recovers_nextjs_rsc_text_statically_without_quickjs() {
+        let html = r#"<html><body><div id="__next"></div>
+        <script>self.__next_f.push([1,"1a:[\"$\",\"main\",null,{\"children\":[\"$\",\"p\",null,{\"children\":\"Real server component article content extracted cleanly in pure Rust.\"}]}]\n"])</script>
+        </body></html>"#;
+        let doc = Html::parse_document(html);
+        let recovered = try_extract(&doc, html, 0, "").unwrap();
+        assert!(
+            recovered
+                .contains("Real server component article content extracted cleanly in pure Rust."),
+            "{recovered}"
         );
     }
 }

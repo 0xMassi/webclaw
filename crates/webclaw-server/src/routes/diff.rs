@@ -33,7 +33,7 @@ pub enum PreviousSnapshot {
 }
 
 impl PreviousSnapshot {
-    fn into_extraction(self) -> ExtractionResult {
+    pub(crate) fn into_extraction(self) -> ExtractionResult {
         match self {
             Self::Full(r) => r,
             Self::Minimal { markdown, metadata } => ExtractionResult {
@@ -79,7 +79,9 @@ pub async fn diff_route(
 
     let current = state.fetch().fetch_and_extract(url.as_str()).await?;
     let previous = req.previous.into_extraction();
-    let result = diff(&previous, &current);
+    let result = tokio::task::spawn_blocking(move || diff(&previous, &current))
+        .await
+        .map_err(|e| ApiError::Extract(format!("diff worker failed: {e}")))?;
 
     Ok(Json(json!({
         "url": req.url,

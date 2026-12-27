@@ -1,6 +1,4 @@
 /// OpenAI provider — works with api.openai.com and any OpenAI-compatible endpoint.
-use std::time::Duration;
-
 use async_trait::async_trait;
 use serde_json::json;
 
@@ -8,7 +6,7 @@ use crate::clean::strip_thinking_tags;
 use crate::error::LlmError;
 use crate::provider::{CompletionRequest, LlmProvider};
 
-use super::load_api_key;
+use super::{load_api_key, shared_http_client};
 
 pub struct OpenAiProvider {
     client: reqwest::Client,
@@ -16,6 +14,7 @@ pub struct OpenAiProvider {
     base_url: String,
     default_model: String,
     response_format: OpenAiResponseFormat,
+    provider_name: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,20 +67,28 @@ impl OpenAiProvider {
         base_url: Option<String>,
         model: Option<String>,
     ) -> Option<Self> {
+        Self::with_name("openai", key_override, base_url, model)
+    }
+
+    pub(super) fn with_name(
+        provider_name: &'static str,
+        key_override: Option<String>,
+        base_url: Option<String>,
+        model: Option<String>,
+    ) -> Option<Self> {
         let key = load_api_key(key_override, "OPENAI_API_KEY")?;
 
         Some(Self {
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(120))
-                .connect_timeout(Duration::from_secs(10))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+            client: shared_http_client(),
             key,
             base_url: base_url
                 .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
-                .unwrap_or_else(|| "https://api.openai.com/v1".into()),
+                .unwrap_or_else(|| "https://api.openai.com/v1".into())
+                .trim_end_matches('/')
+                .to_string(),
             default_model: model.unwrap_or_else(|| "gpt-4o-mini".into()),
             response_format: OpenAiResponseFormat::from_env(),
+            provider_name,
         })
     }
 
@@ -139,7 +146,8 @@ impl LlmProvider for OpenAiProvider {
             let status = resp.status();
             let safe_text = super::error_snippet(resp).await;
             return Err(LlmError::ProviderError(format!(
-                "openai returned {status}: {safe_text}"
+                "{} returned {status}: {safe_text}",
+                self.provider_name
             )));
         }
 
@@ -149,9 +157,10 @@ impl LlmProvider for OpenAiProvider {
             .as_str()
             .map(String::from)
             .ok_or_else(|| {
-                LlmError::InvalidJson(
-                    "missing choices[0].message.content in openai response".into(),
-                )
+                LlmError::InvalidJson(format!(
+                    "missing choices[0].message.content in {} response",
+                    self.provider_name
+                ))
             })?;
 
         Ok(strip_thinking_tags(&raw))
@@ -162,7 +171,7 @@ impl LlmProvider for OpenAiProvider {
     }
 
     fn name(&self) -> &str {
-        "openai"
+        self.provider_name
     }
 }
 

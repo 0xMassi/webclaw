@@ -3,8 +3,6 @@
 /// top-level `systemInstruction`, conversation turns live in `contents` (with the
 /// assistant role renamed to `model`), and generation knobs sit under
 /// `generationConfig`. API-key auth is sent as an `x-goog-api-key` header.
-use std::time::Duration;
-
 use async_trait::async_trait;
 use serde_json::json;
 
@@ -12,7 +10,7 @@ use crate::clean::strip_thinking_tags;
 use crate::error::LlmError;
 use crate::provider::{CompletionRequest, LlmProvider};
 
-use super::load_api_key;
+use super::{load_api_key, shared_http_client};
 
 const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 /// Default model. Gemini 2.5 Flash/Pro are "thinking" models: internal reasoning
@@ -50,11 +48,7 @@ impl GeminiProvider {
         let key = load_api_key(key_override, "GEMINI_API_KEY")?;
 
         Some(Self {
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(120))
-                .connect_timeout(Duration::from_secs(10))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+            client: shared_http_client(),
             key,
             base_url: base_url
                 .or_else(|| std::env::var("GEMINI_BASE_URL").ok())

@@ -21,5 +21,4 @@ pub mod health;
 pub mod map;
 pub mod scrape;
 pub mod search;
-pub mod structured;
 pub mod summarize;

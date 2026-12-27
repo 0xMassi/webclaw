@@ -13,31 +13,32 @@ use rquickjs::{Context, Runtime};
 use scraper::{Html, Selector};
 use tracing::debug;
 
-static SCRIPT_SELECTOR: Lazy<Selector> = Lazy::new(|| Selector::parse("script").unwrap());
-static HTML_TAG_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"<[^>]+>").unwrap());
+static SCRIPT_SELECTOR: Lazy<Selector> = static_selector!("script");
+static HTML_TAG_RE: Lazy<Regex> = static_regex!(r"<[^>]+>");
 const JS_EVAL_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Markers that, if absent from the HTML, prove the QuickJS scan cannot find
-/// any data blob. The scan only ever surfaces `globalThis.__*` object/array
-/// properties, and the seeded `__next_f` only emits when non-empty. Every
-/// realistic way an inline script populates such a global goes through one of
-/// these substrings (`window.`/`self.__next` assignments, or the
-/// `__NEXT_DATA__`/`__NUXT__`/`application/json` payload conventions). If none
-/// are present, running the VM is guaranteed to return zero blobs, so skipping
-/// it is output-neutral. Conservative by design: any of these may appear in
-/// non-script HTML too, which only makes us skip *less* often, never more.
-const JS_CANDIDATE_MARKERS: [&str; 5] = [
-    "window.",
-    "__NEXT_DATA__",
-    "__NUXT__",
-    "application/json",
-    "self.__next",
-];
+/// any JS-assigned data blob. JSON data islands (`application/json`,
+/// `__NEXT_DATA__`, `__NUXT_DATA__`, and Next.js `self.__next_f`) are already
+/// parsed statically in pure Rust without launching QuickJS.
+const JS_CANDIDATE_MARKERS: [&str; 3] = ["window.__", "self.__", "globalThis.__"];
 
-/// Returns true if the HTML plausibly contains JS-assigned data the QuickJS
-/// scan could surface. When false, the VM is provably a no-op and is skipped.
+/// Returns true if the HTML plausibly contains JS-assigned `window.__*` data
+/// that QuickJS could surface (and that pure-Rust static parsing did not
+/// already handle).
 pub fn has_js_candidate_data(html: &str) -> bool {
-    JS_CANDIDATE_MARKERS.iter().any(|m| html.contains(m))
+    if JS_CANDIDATE_MARKERS.iter().any(|m| {
+        if *m == "self.__" {
+            // Skip if the only `self.__` occurrences are `self.__next_f` (already parsed in Rust).
+            html.match_indices("self.__")
+                .any(|(idx, _)| !html[idx..].starts_with("self.__next_f"))
+        } else {
+            html.contains(m)
+        }
+    }) {
+        return true;
+    }
+    html.contains("__NUXT__")
 }
 
 /// A blob of data extracted from JS execution.
@@ -63,30 +64,47 @@ pub fn extract_js_data_from_doc(doc: &Html) -> Vec<JsDataBlob> {
         .select(&SCRIPT_SELECTOR)
         .filter(|el| {
             let v = el.value();
-            // Skip external scripts and ES modules
+            // Skip external scripts and non-classic-JS script types (JSON, JSON-LD, ES modules, importmaps).
             if v.attr("src").is_some() {
                 return false;
             }
-            if v.attr("type").is_some_and(|t| t == "module") {
-                return false;
+            if let Some(t) = v.attr("type") {
+                let t = t.trim();
+                if !t.is_empty()
+                    && !t.eq_ignore_ascii_case("text/javascript")
+                    && !t.eq_ignore_ascii_case("application/javascript")
+                    && !t.eq_ignore_ascii_case("text/ecmascript")
+                    && !t.eq_ignore_ascii_case("application/ecmascript")
+                {
+                    return false;
+                }
             }
             true
         })
         .map(|el| el.text().collect::<String>())
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| {
+            let t = s.trim();
+            !t.is_empty() && t.contains("__") && !t.starts_with("(self.__next_f")
+        })
         .collect();
 
     if scripts.is_empty() {
         return Vec::new();
     }
 
-    let rt = Runtime::new().expect("QuickJS runtime creation failed");
+    let Ok(rt) = Runtime::new() else {
+        tracing::warn!("QuickJS runtime creation failed; skipping inline JS extraction");
+        return Vec::new();
+    };
     rt.set_memory_limit(64 * 1024 * 1024); // 64 MB
     rt.set_max_stack_size(1024 * 1024); // 1 MB
     let deadline = Instant::now() + JS_EVAL_TIMEOUT;
     rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
 
-    let ctx = Context::full(&rt).expect("QuickJS context creation failed");
+    let Ok(ctx) = Context::full(&rt) else {
+        tracing::warn!("QuickJS context creation failed; skipping inline JS extraction");
+        return Vec::new();
+    };
 
     ctx.with(|ctx| {
         // Set up minimal browser stubs so scripts don't crash on missing globals.
@@ -451,26 +469,15 @@ fn extract_next_f_text(raw_json: &str) -> Vec<String> {
     }
 
     let mut texts = Vec::new();
-
-    // Each line is `id:TYPE|payload` — parse the JSON payloads
-    for line in wire.lines() {
-        // Find the payload after the first `|` or `:` marker
-        let payload = if let Some(pos) = line.find('|') {
-            &line[pos + 1..]
-        } else {
-            continue;
-        };
-
-        // Try to parse as JSON array (RSC element representation)
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) {
-            walk_rsc_tree(&value, &mut texts, 0);
-        }
+    for value in crate::structured_data::parse_rsc_flight_lines(&wire) {
+        walk_rsc_tree(&value, &mut texts, 0);
     }
 
     texts
 }
 
-/// Walk an RSC tree element extracting children text content.
+/// Walk an RSC tree element extracting children text content while skipping
+/// non-content elements (`script`, `style`, `link`, `meta`, `svg`) and CSS props.
 fn walk_rsc_tree(value: &serde_json::Value, out: &mut Vec<String>, depth: usize) {
     if depth > 20 {
         return;
@@ -478,23 +485,57 @@ fn walk_rsc_tree(value: &serde_json::Value, out: &mut Vec<String>, depth: usize)
 
     match value {
         serde_json::Value::String(s) => {
-            if let Some(clean) = filter_readable(s) {
+            if crate::data_island::is_rsc_readable_text(s)
+                && let Some(clean) = filter_readable(s)
+            {
                 out.push(clean);
             }
         }
         serde_json::Value::Array(arr) => {
+            if arr.len() >= 4 && arr[0].as_str() == Some("$") {
+                if let Some(tag) = arr[1].as_str()
+                    && matches!(
+                        tag,
+                        "script"
+                            | "style"
+                            | "link"
+                            | "meta"
+                            | "noscript"
+                            | "svg"
+                            | "path"
+                            | "template"
+                            | "iframe"
+                            | "head"
+                    )
+                {
+                    return;
+                }
+                walk_rsc_tree(&arr[3], out, depth + 1);
+                return;
+            }
             for item in arr {
                 walk_rsc_tree(item, out, depth + 1);
             }
         }
         serde_json::Value::Object(map) => {
-            // RSC elements have "children" that contain text
             if let Some(children) = map.get("children") {
                 walk_rsc_tree(children, out, depth + 1);
             }
-            // Also check other fields
             for (key, v) in map {
-                if key == "children" {
+                if key == "children"
+                    || crate::data_island::is_media_key(key)
+                    || crate::data_island::is_configuration_key(key)
+                    || matches!(
+                        key.as_str(),
+                        "className"
+                            | "style"
+                            | "dangerouslySetInnerHTML"
+                            | "rel"
+                            | "as"
+                            | "crossOrigin"
+                            | "nonce"
+                    )
+                {
                     continue;
                 }
                 walk_rsc_tree(v, out, depth + 1);

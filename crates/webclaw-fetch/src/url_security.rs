@@ -176,10 +176,13 @@ fn never_allowed(ip: IpAddr) -> bool {
                 || ip == ALIBABA_METADATA
         }
         IpAddr::V6(ip) => {
+            let s = ip.segments();
             ip.is_unspecified()
                 || ip.is_loopback()
                 || ip.is_multicast()
-                || (ip.segments()[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xffc0) == 0xfec0
+                || (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0)
                 || ip == AWS_METADATA_V6
                 || embedded_ipv4(ip)
                     .or_else(|| nat64_ipv4(ip))
@@ -276,6 +279,8 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
         || ip.is_multicast()
         || (s[0] & 0xfe00) == 0xfc00
         || (s[0] & 0xffc0) == 0xfe80
+        || (s[0] & 0xffc0) == 0xfec0
+        || (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0)
         || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0)
         || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
         || (s[0] == 0x2001 && s[1] == 0x0000)
@@ -424,6 +429,8 @@ mod tests {
             Ipv6Addr::UNSPECIFIED,
             "fc00::1".parse().unwrap(),
             "fe80::1".parse().unwrap(),
+            "fec0::1".parse().unwrap(),
+            "::ffff:0:127.0.0.1".parse().unwrap(),
             "64:ff9b::7f00:1".parse().unwrap(),
             "::ffff:127.0.0.1".parse().unwrap(),
             "2002:7f00:1::".parse().unwrap(),

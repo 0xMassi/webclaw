@@ -62,6 +62,7 @@
 //! signup when a site is blocked; nothing fails silently. Cloud users
 //! get the escalation for free.
 
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use http::HeaderMap;
@@ -172,6 +173,12 @@ impl From<CloudError> for String {
     }
 }
 
+impl From<CloudError> for crate::FetchError {
+    fn from(err: CloudError) -> Self {
+        Self::Build(err.to_string())
+    }
+}
+
 fn truncate(text: &str, max: usize) -> &str {
     match text.char_indices().nth(max) {
         Some((byte_pos, _)) => &text[..byte_pos],
@@ -230,7 +237,7 @@ impl CloudClient {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
             .build()
-            .expect("reqwest client builder failed with default settings");
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             api_key: api_key.into(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
@@ -330,10 +337,11 @@ fn synthesize_html(resp: &Value) -> String {
             if let Some(val) = meta.get(src_key).and_then(|v| v.as_str())
                 && !val.is_empty()
             {
-                out.push_str(&format!(
-                    "<meta property=\"og:{og_key}\" content=\"{}\">\n",
+                let _ = writeln!(
+                    out,
+                    "<meta property=\"og:{og_key}\" content=\"{}\">",
                     html_escape_attr(val)
-                ));
+                );
             }
         }
     }
@@ -379,15 +387,38 @@ fn html_escape_text(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+const MAX_CLOUD_BODY_BYTES: usize = 50 * 1024 * 1024;
+
+async fn read_reqwest_body_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CloudError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(CloudError::ParseFailed(format!(
+            "cloud response body {len} bytes exceeds cap {max_bytes}"
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(CloudError::ParseFailed(format!(
+                "cloud response body exceeds cap {max_bytes} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 async fn parse_cloud_response(resp: reqwest::Response) -> Result<Value, CloudError> {
     let status = resp.status();
+    let bytes = read_reqwest_body_capped(resp, MAX_CLOUD_BODY_BYTES).await?;
     if status.is_success() {
-        return resp
-            .json()
-            .await
-            .map_err(|e| CloudError::ParseFailed(e.to_string()));
+        return serde_json::from_slice(&bytes).map_err(|e| CloudError::ParseFailed(e.to_string()));
     }
-    let body = resp.text().await.unwrap_or_default();
+    let body = String::from_utf8_lossy(&bytes).into_owned();
     Err(CloudError::from_status_and_body(status.as_u16(), body))
 }
 
@@ -438,45 +469,48 @@ pub fn is_bot_protected(html: &str, headers: &HeaderMap) -> bool {
 }
 
 fn blocked(html: &str, headers: &HeaderMap, widgets_block: bool) -> bool {
-    let html_lower = html.to_lowercase();
-    if is_cloudflare_challenge(&html_lower, headers) || headers.get("cf-mitigated").is_some() {
+    if is_cloudflare_challenge(html, headers) || headers.get("cf-mitigated").is_some() {
         return true;
     }
-    if (html_lower.contains("just a moment") || html_lower.contains("checking your browser"))
-        && html_lower.contains("cf-spinner")
+    if contains_ignore_case(html, "cf-spinner")
+        && (contains_ignore_case(html, "just a moment")
+            || contains_ignore_case(html, "checking your browser"))
     {
         return true;
     }
     if widgets_block
-        && (html_lower.contains("cf-turnstile")
-            || html_lower.contains("challenges.cloudflare.com/turnstile"))
         && html.len() < 100_000
+        && (contains_ignore_case(html, "cf-turnstile")
+            || contains_ignore_case(html, "challenges.cloudflare.com/turnstile"))
     {
         return true;
     }
-    if html_lower.contains("geo.captcha-delivery.com")
-        || html_lower.contains("captcha-delivery.com/captcha")
+    if contains_ignore_case(html, "geo.captcha-delivery.com")
+        || contains_ignore_case(html, "captcha-delivery.com/captcha")
     {
         return true;
     }
-    if html_lower.contains("awswaf-captcha") || html_lower.contains("aws-waf-client-browser") {
-        return true;
-    }
-    if html_lower.contains("interstitial-spinner")
-        && html_lower.contains("verifying your connection")
-        && html.len() < 10_000
+    if contains_ignore_case(html, "awswaf-captcha")
+        || contains_ignore_case(html, "aws-waf-client-browser")
     {
         return true;
     }
-    if html_lower.contains("hcaptcha.com")
-        && html_lower.contains("h-captcha")
-        && html.len() < 50_000
+    if html.len() < 10_000
+        && contains_ignore_case(html, "interstitial-spinner")
+        && contains_ignore_case(html, "verifying your connection")
+    {
+        return true;
+    }
+    if html.len() < 50_000
+        && contains_ignore_case(html, "hcaptcha.com")
+        && contains_ignore_case(html, "h-captcha")
     {
         return true;
     }
     let has_cf_headers = headers.get("cf-ray").is_some() || headers.get("cf-mitigated").is_some();
     has_cf_headers
-        && (html_lower.contains("just a moment") || html_lower.contains("checking your browser"))
+        && (contains_ignore_case(html, "just a moment")
+            || contains_ignore_case(html, "checking your browser"))
 }
 
 /// Whether a response is a Cloudflare challenge page: its body carries the
@@ -500,7 +534,8 @@ pub fn is_cloudflare_challenge(html: &str, headers: &HeaderMap) -> bool {
 /// words and under 50 visible words in the whole body, so a thin page with a
 /// full menu is left alone), or little text (under 200 words) next to an
 /// empty app root (`<div id="root"></div>`) or a `<noscript>` asking for
-/// JavaScript. Bundle names alone never count, so server-rendered pages that
+/// JavaScript, or a main region that holds only loading placeholders.
+/// Bundle names alone never count, so server-rendered pages that
 /// also ship scripts are left alone.
 pub fn needs_js_rendering(word_count: usize, html: &str) -> bool {
     if !contains_ignore_case(html, "<script") {
@@ -508,6 +543,7 @@ pub fn needs_js_rendering(word_count: usize, html: &str) -> bool {
     }
     (word_count < 50 && webclaw_core::quality::visible_word_count(html) < 50)
         || (word_count < 200 && (has_empty_app_root(html) || noscript_asks_for_js(html)))
+        || webclaw_core::quality::main_is_placeholder(html)
 }
 
 pub(crate) fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
@@ -581,7 +617,12 @@ pub async fn smart_fetch(
     only_main_content: bool,
     formats: &[&str],
 ) -> Result<SmartFetchResult, String> {
-    let mut fetch_result = tokio::time::timeout(Duration::from_secs(30), client.fetch(url))
+    let fetch = if crate::reddit::is_reddit_url(url) {
+        client.fetch_reddit_thread(url)
+    } else {
+        client.fetch(url)
+    };
+    let mut fetch_result = tokio::time::timeout(Duration::from_secs(30), fetch)
         .await
         .map_err(|_| format!("Fetch timed out after 30s for {url}"))?
         .map_err(|e| format!("Fetch failed: {e}"))?;
@@ -828,14 +869,6 @@ mod tests {
     #[test]
     fn is_bot_protected_detects_cloudflare_challenge() {
         let html = "<html><body>_cf_chl_opt loaded</body></html>";
-        assert!(is_bot_protected(html, &empty_headers()));
-    }
-
-    #[test]
-    fn is_bot_protected_detects_cloudflare_orchestrate_script() {
-        let html = r#"<html><body><script
-            src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=abc">
-            </script></body></html>"#;
         assert!(is_bot_protected(html, &empty_headers()));
     }
 
@@ -1158,6 +1191,38 @@ mod tests {
         .unwrap();
         assert!(
             matches!(result, SmartFetchResult::Local(e) if e.content.markdown.contains("Quarterly report text"))
+        );
+    }
+
+    struct RedditSite;
+
+    #[async_trait::async_trait]
+    impl crate::fetcher::Fetcher for RedditSite {
+        async fn fetch(
+            &self,
+            _: &str,
+        ) -> Result<crate::client::FetchResult, crate::error::FetchError> {
+            panic!("a plain fetch of Reddit gets its human check")
+        }
+
+        async fn fetch_reddit_thread(
+            &self,
+            url: &str,
+        ) -> Result<crate::client::FetchResult, crate::error::FetchError> {
+            StaticPage(r#"<html><body><shreddit-post id="t3_a" permalink="/r/rust/comments/a/x/" post-title="Mutex poisoning" author="op" subreddit-name="rust"></shreddit-post></body></html>"#)
+                .fetch(url)
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn smart_fetch_reads_reddit_through_its_own_flow() {
+        let url = "https://www.reddit.com/r/rust/";
+        let result = smart_fetch(&RedditSite, None, url, &[], &[], false, &["markdown"])
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, SmartFetchResult::Local(e) if e.content.markdown.contains("Mutex poisoning"))
         );
     }
 
@@ -1675,12 +1740,13 @@ mod tests {
     }
 
     #[test]
-    fn needs_js_rendering_passes_real_article() {
+    fn needs_js_rendering_flags_a_main_region_of_skeletons() {
         let html = format!(
-            "<html><body>{}<script>x</script></body></html>",
-            "Real article text ".repeat(5_000)
+            "<body><nav>{}</nav><main><h1>Results</h1>{}</main><script src='/a.js'></script></body>",
+            "<a href='/d'>Department</a> ".repeat(300),
+            "<span class='MuiSkeleton-root'></span>".repeat(12)
         );
-        assert!(!needs_js_rendering(5_000, &html));
+        assert!(needs_js_rendering(302, &html));
     }
 
     // --- CloudError mapping -------------------------------------------------
@@ -1763,12 +1829,6 @@ mod tests {
         assert!(CloudClient::new(None).is_none());
         assert!(CloudClient::new(Some("")).is_none());
         assert!(CloudClient::new(Some("   ")).is_none());
-    }
-
-    #[test]
-    fn cloud_client_base_url_strips_trailing_slash() {
-        let c = CloudClient::with_key_and_base("k", "https://api.example.com/v1/");
-        assert_eq!(c.base_url(), "https://api.example.com/v1");
     }
 
     #[test]

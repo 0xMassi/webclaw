@@ -1,8 +1,13 @@
-/// PDF text extraction for webclaw.
-///
-/// Uses pdf-extract (backed by lopdf) to pull text from PDF bytes.
-/// No OCR -- text-based PDFs only. In Auto mode, PDFs with no extracted
-/// non-whitespace text return EmptyPdf.
+//! PDF text extraction for webclaw.
+//!
+//! Uses pdf-extract (backed by lopdf) to pull text from PDF bytes.
+//! No OCR -- text-based PDFs only. In Auto mode, PDFs with no extracted
+//! non-whitespace text return EmptyPdf.
+#![cfg_attr(
+    not(test),
+    deny(clippy::exit, clippy::panic, clippy::unwrap_used, clippy::expect_used)
+)]
+
 pub mod error;
 
 pub use error::PdfError;
@@ -70,14 +75,12 @@ pub fn extract_pdf(bytes: &[u8], mode: PdfMode) -> Result<PdfResult, PdfError> {
         return Err(PdfError::InvalidPdf("missing PDF header".into()));
     }
 
-    let repaired;
-    let (bytes, doc) = match Document::load_mem(bytes) {
-        Ok(doc) => (bytes, doc),
+    let mut doc = match Document::load_mem(bytes) {
+        Ok(doc) => doc,
         Err(e) => {
             let invalid = || PdfError::InvalidPdf(e.to_string());
-            repaired = repair_xref_offsets(bytes).ok_or_else(invalid)?;
-            let doc = Document::load_mem(&repaired).map_err(|_| invalid())?;
-            (repaired.as_slice(), doc)
+            let repaired = repair_xref_offsets(bytes).ok_or_else(invalid)?;
+            Document::load_mem(&repaired).map_err(|_| invalid())?
         }
     };
 
@@ -92,13 +95,13 @@ pub fn extract_pdf(bytes: &[u8], mode: PdfMode) -> Result<PdfResult, PdfError> {
             "PDF is encrypted and needs a password".into(),
         ));
     }
+    drop_images(&mut doc);
     check_stream_inflation_cap(&doc)?;
     let metadata = read_metadata(&doc);
-    drop(doc);
 
     debug!(pages = page_count, "PDF document loaded");
 
-    let text = match std::panic::catch_unwind(|| spaced_text(bytes)) {
+    let text = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| spaced_text(&doc))) {
         Ok(Ok(text)) => text,
         Ok(Err(SpacedTextError::TooLarge)) => {
             return Err(PdfError::InvalidPdf(format!(
@@ -107,13 +110,11 @@ pub fn extract_pdf(bytes: &[u8], mode: PdfMode) -> Result<PdfResult, PdfError> {
         }
         _ => {
             tracing::warn!("PDF layout extraction failed; trying text-only extraction");
-            let doc = Document::load_mem(bytes).map_err(|e| PdfError::InvalidPdf(e.to_string()))?;
             let pages: Vec<_> = doc.get_pages().into_keys().collect();
-            let extracted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                doc.extract_text(&pages)
-            }))
-            .map_err(|_| PdfError::ExtractionFailed("text parser panicked".into()))?
-            .map_err(|e| PdfError::ExtractionFailed(e.to_string()))?;
+            let extracted =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| doc.extract_text(&pages)))
+                    .map_err(|_| PdfError::ExtractionFailed("text parser panicked".into()))?
+                    .map_err(|e| PdfError::ExtractionFailed(e.to_string()))?;
             if extracted.len() > MAX_EXTRACTED_TEXT_BYTES {
                 return Err(PdfError::InvalidPdf(format!(
                     "PDF extracted text exceeds {MAX_EXTRACTED_TEXT_BYTES} bytes"
@@ -139,6 +140,16 @@ pub fn extract_pdf(bytes: &[u8], mode: PdfMode) -> Result<PdfResult, PdfError> {
         page_count,
         metadata,
     })
+}
+
+fn drop_images(doc: &mut Document) {
+    for obj in doc.objects.values_mut() {
+        if let Object::Stream(stream) = obj
+            && matches!(stream.dict.get(b"Subtype"), Ok(Object::Name(name)) if name == b"Image")
+        {
+            stream.set_plain_content(Vec::new());
+        }
+    }
 }
 
 fn check_stream_inflation_cap(doc: &Document) -> Result<(), PdfError> {
@@ -227,13 +238,9 @@ enum SpacedTextError {
     Output,
 }
 
-fn spaced_text(bytes: &[u8]) -> Result<String, SpacedTextError> {
-    let mut doc = Document::load_mem(bytes).map_err(|_| SpacedTextError::Output)?;
-    if doc.is_encrypted() {
-        doc.decrypt("").map_err(|_| SpacedTextError::Output)?;
-    }
+fn spaced_text(doc: &Document) -> Result<String, SpacedTextError> {
     let mut output = SpacedText::default();
-    if let Err(err) = pdf_extract::output_doc(&doc, &mut output) {
+    if let Err(err) = pdf_extract::output_doc(doc, &mut output) {
         if output.overflow {
             return Err(SpacedTextError::TooLarge);
         }
@@ -515,15 +522,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_pdf_metadata_default() {
-        let meta = PdfMetadata::default();
-        assert!(meta.title.is_none());
-        assert!(meta.author.is_none());
-        assert!(meta.subject.is_none());
-        assert!(meta.creator.is_none());
-    }
-
-    #[test]
     fn test_to_markdown_with_title() {
         let result = PdfResult {
             text: "Hello world.\n\nSecond paragraph.".into(),
@@ -751,19 +749,6 @@ mod tests {
     }
 
     #[test]
-    fn test_pdf_header_is_allowed_within_spec_window() {
-        // ISO 32000 permits the header to appear within the first 1024 bytes.
-        // This remains invalid as a whole document, but it must pass our
-        // lightweight header precheck and reach lopdf's parser.
-        let mut bytes = vec![b' '; 32];
-        bytes.extend_from_slice(b"%PDF-1.7\n");
-        let result = extract_pdf(&bytes, PdfMode::Auto);
-        assert!(
-            matches!(result, Err(PdfError::InvalidPdf(msg)) if !msg.contains("missing PDF header"))
-        );
-    }
-
-    #[test]
     fn test_pdf_header_at_last_allowed_offset_reaches_parser() {
         let mut bytes = vec![b' '; PDF_HEADER_WINDOW - 1];
         bytes.extend_from_slice(b"%PDF-1.7\n");
@@ -776,16 +761,6 @@ mod tests {
     #[test]
     fn test_pdf_header_immediately_after_spec_window_is_rejected() {
         let mut bytes = vec![b' '; PDF_HEADER_WINDOW];
-        bytes.extend_from_slice(b"%PDF-1.7\n");
-        let result = extract_pdf(&bytes, PdfMode::Auto);
-        assert!(
-            matches!(result, Err(PdfError::InvalidPdf(msg)) if msg.contains("missing PDF header"))
-        );
-    }
-
-    #[test]
-    fn test_pdf_header_after_spec_window_is_rejected() {
-        let mut bytes = vec![b' '; PDF_HEADER_WINDOW + 1];
         bytes.extend_from_slice(b"%PDF-1.7\n");
         let result = extract_pdf(&bytes, PdfMode::Auto);
         assert!(
@@ -851,6 +826,48 @@ mod tests {
         assert!(
             matches!(result, Err(PdfError::InvalidPdf(msg)) if msg.contains("inflates past") || msg.contains("inflate past"))
         );
+    }
+
+    #[test]
+    fn pictures_do_not_count_against_the_inflation_cap() {
+        use pdf_extract::{Stream, dictionary};
+        let mut doc = Document::load_mem(&flate_pdf(
+            b"q /Im1 Do Q BT /F1 12 Tf 10 700 Td (Text after a large picture) Tj ET",
+        ))
+        .unwrap();
+        let picture = doc.add_object(Stream::new(
+            dictionary! {"Type" => "XObject", "Subtype" => "Image", "Filter" => "FlateDecode"},
+            zlib(&vec![b' '; MAX_INFLATED_PDF_BYTES as usize + 1]),
+        ));
+        let resources = doc
+            .objects
+            .values_mut()
+            .filter_map(|obj| obj.as_dict_mut().ok())
+            .find(|dict| dict.has(b"Font"))
+            .unwrap();
+        resources.set("XObject", dictionary! {"Im1" => picture});
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let result = extract_pdf(&bytes, PdfMode::Auto).unwrap();
+        assert_eq!(result.text.trim(), "Text after a large picture");
+    }
+
+    #[test]
+    fn page_content_labelled_as_a_picture_is_never_inflated() {
+        let mut doc =
+            Document::load_mem(&flate_pdf(&vec![b' '; MAX_INFLATED_PDF_BYTES as usize + 1]))
+                .unwrap();
+        for obj in doc.objects.values_mut() {
+            if let Object::Stream(stream) = obj {
+                stream.dict.set("Subtype", "Image");
+            }
+        }
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        assert!(matches!(
+            extract_pdf(&bytes, PdfMode::Auto),
+            Err(PdfError::EmptyPdf)
+        ));
     }
 
     fn encrypt_with_empty_user_password(bytes: &[u8]) -> Vec<u8> {

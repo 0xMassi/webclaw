@@ -85,11 +85,13 @@ brew install webclaw
 
 Download macOS, Linux, and Windows binaries from [GitHub Releases](https://github.com/0xMassi/webclaw/releases).
 
+The prebuilt CLI ships without the `browser` feature. For local Chrome rendering or network capture, add `--features browser` to the [Cargo install command](#cargo) for `webclaw-cli`. Run `webclaw --version` to check for `+browser`.
+
 #### Windows (x64)
 
 The prebuilt ZIP is the easiest installation and does not require Rust. On the
-[v0.7.11 release page](https://github.com/0xMassi/webclaw/releases/tag/v0.7.11),
-download `webclaw-v0.7.11-x86_64-pc-windows-msvc.zip`. Extract it in File Explorer,
+[v1.0.0 release page](https://github.com/0xMassi/webclaw/releases/tag/v1.0.0),
+download `webclaw-v1.0.0-x86_64-pc-windows-msvc.zip`. Extract it in File Explorer,
 open PowerShell in the extracted folder containing `webclaw.exe`, and run:
 
 ```powershell
@@ -112,7 +114,7 @@ directory if bindgen cannot find it, for example:
 
 ```powershell
 $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
-cargo install --git https://github.com/0xMassi/webclaw.git --tag v0.7.11 --locked webclaw-cli
+cargo install --git https://github.com/0xMassi/webclaw.git --tag v1.0.0 --locked webclaw-cli
 webclaw --version
 ```
 
@@ -131,8 +133,8 @@ docker run --rm ghcr.io/0xmassi/webclaw https://example.com
 ### Cargo
 
 ```bash
-cargo install --git https://github.com/0xMassi/webclaw.git --tag v0.7.11 --locked webclaw-cli
-cargo install --git https://github.com/0xMassi/webclaw.git --tag v0.7.11 --locked webclaw-mcp
+cargo install --git https://github.com/0xMassi/webclaw.git --tag v1.0.0 --locked webclaw-cli
+cargo install --git https://github.com/0xMassi/webclaw.git --tag v1.0.0 --locked webclaw-mcp
 ```
 
 If building from source fails because native build tools are missing, install the platform prerequisites:
@@ -313,6 +315,8 @@ webclaw https://example.com --cdp-url ws://localhost:9222/devtools/browser/<id> 
 ```
 
 `auto` renders when the page loads scripts and the HTTP response has almost no text, or little text next to an empty app root or a "please enable JavaScript" notice, and it keeps the rendered result only when it has more content.
+
+An image, a frame or an async script that never answers does not hold a page up to `--timeout`. webclaw reads the text once rendering has added some and the page has been still for 4 seconds: no new text and nothing arriving over the network. When rendering has added nothing, it waits up to a third of `--timeout` and keeps the HTTP result. Screenshots, PDFs and MHTML files wait for the images up to three quarters of `--timeout`, then save the page without the missing ones. A blocking script that never answers, or a stylesheet with a script after it, stops the page itself from loading, so that render still fails when the time runs out. Text that a page adds after 4 still seconds is missed; `--wait-for` catches it.
 
 The browser webclaw launches presents itself as regular Chrome: every page, frame and worker sends and reads your Chrome's own User-Agent, without the "Headless" that headless Chrome adds, so it matches the client hints Chrome sends. Some sites serve a headless browser an error or a pre-rendered page. A browser you connect with `--cdp-url` keeps its own User-Agent.
 
@@ -571,8 +575,6 @@ Find it on [skills.sh](https://www.skills.sh/0xMassi/webclaw-skill/webclaw).
 | `search` | Search the web and scrape results | Hosted API |
 | `research` | Multi-source research workflow | Hosted API |
 | `usage` | Show the cloud account's plan and credit balance | Hosted API |
-| `list_extractors` | List the site-specific extractors and the URLs each one handles | Yes |
-| `vertical_scrape` | Run a site-specific extractor and return typed JSON for that site | Yes, bot-protected sites need `WEBCLAW_API_KEY` |
 
 ---
 
@@ -655,6 +657,8 @@ curl -X POST https://api.webclaw.io/v1/scrape \
 ## Local First, Hosted When Needed
 
 The CLI and MCP server work locally without an account for the core extraction path.
+
+On several URLs, `--summarize`, `--extract-prompt` and `--extract-json` send the LLM one request at a time unless you pass `--concurrency`; set it no higher than the number of parallel requests your provider accepts.
 
 Use the hosted API at [webclaw.io](https://webclaw.io) when you need:
 

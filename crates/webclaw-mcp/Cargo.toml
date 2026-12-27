@@ -29,3 +29,6 @@ dirs = "6.0.0"
 default = ["quickjs"]
 quickjs = ["webclaw-core/quickjs", "webclaw-fetch/quickjs"]
 browser = ["webclaw-fetch/browser"]
+
+[lints]
+workspace = true

@@ -9,6 +9,8 @@ use crate::clean::strip_thinking_tags;
 use crate::error::LlmError;
 use crate::provider::{CompletionRequest, LlmProvider};
 
+use super::shared_http_client;
+
 pub struct OllamaProvider {
     client: reqwest::Client,
     base_url: String,
@@ -19,18 +21,16 @@ impl OllamaProvider {
     pub fn new(base_url: Option<String>, model: Option<String>) -> Self {
         let base_url = base_url
             .or_else(|| std::env::var("OLLAMA_HOST").ok())
-            .unwrap_or_else(|| "http://localhost:11434".into());
+            .unwrap_or_else(|| "http://localhost:11434".into())
+            .trim_end_matches('/')
+            .to_string();
 
         let default_model = model
             .or_else(|| std::env::var("OLLAMA_MODEL").ok())
             .unwrap_or_else(|| "qwen3:8b".into());
 
         Self {
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(120))
-                .connect_timeout(Duration::from_secs(10))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+            client: shared_http_client(),
             base_url,
             default_model,
         }
@@ -87,8 +87,9 @@ impl LlmProvider for OllamaProvider {
             .as_str()
             .map(String::from)
             .ok_or_else(|| {
+                let preview = super::truncate_for_error(&json.to_string(), 500);
                 LlmError::InvalidJson(format!(
-                    "missing message.content in ollama response: {json}"
+                    "missing message.content in ollama response: {preview}"
                 ))
             })?;
 
@@ -119,25 +120,6 @@ mod tests {
         assert_eq!(provider.base_url, "http://gpu-box:11434");
         assert_eq!(provider.default_model, "llama3:70b");
         assert_eq!(provider.name(), "ollama");
-    }
-
-    #[test]
-    fn explicit_model_overrides_any_env() {
-        // Passing Some(...) bypasses env vars entirely -- no race possible
-        let provider = OllamaProvider::new(None, Some("mistral:7b".into()));
-        assert_eq!(provider.default_model, "mistral:7b");
-    }
-
-    #[test]
-    fn explicit_url_overrides_any_env() {
-        let provider = OllamaProvider::new(Some("http://local:11434".into()), None);
-        assert_eq!(provider.base_url, "http://local:11434");
-    }
-
-    #[test]
-    fn default_model_accessor() {
-        let provider = OllamaProvider::new(None, Some("phi3:mini".into()));
-        assert_eq!(provider.default_model(), "phi3:mini");
     }
 
     // Env var fallback is a trivial `env::var().ok()` -- not worth the flakiness

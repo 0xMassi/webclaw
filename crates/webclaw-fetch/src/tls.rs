@@ -299,9 +299,6 @@ pub fn chrome_client_hints(user_agent: &str) -> Option<[(&'static str, String); 
 }
 
 fn chrome_tls() -> TlsOptions {
-    // permute_extensions is off so the explicit extension_permutation sticks.
-    // Real Chrome permutes, but indeed.com's WAF allowlists bogdanfinn's
-    // fixed order, so matching that gets us through.
     TlsOptions::builder()
         .cipher_list(CHROME_CIPHERS)
         .sigalgs_list(CHROME_SIGALGS)

@@ -24,7 +24,8 @@ impl OrcaRouterProvider {
         let model = model
             .or_else(|| std::env::var("ORCAROUTER_MODEL").ok())
             .unwrap_or_else(|| "orcarouter/auto".into());
-        let inner = OpenAiProvider::new(Some(key), Some(base_url), Some(model))?;
+        let inner =
+            OpenAiProvider::with_name("orcarouter", Some(key), Some(base_url), Some(model))?;
         Some(Self { inner })
     }
 

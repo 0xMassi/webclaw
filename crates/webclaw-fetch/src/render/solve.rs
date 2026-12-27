@@ -31,12 +31,9 @@ fn challenge(html: &str) -> Option<Challenge> {
     (WIDGET.is_match(html) && !has_token(html)).then_some(Challenge::Widget)
 }
 
-static WIDGET: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(
-        r#"(?is)<script\b[^>]*\bsrc\s*=\s*["']?[^"'>\s]*challenges\.cloudflare\.com/turnstile/|<[a-z][a-z0-9-]*\b[^>]*\bclass\s*=\s*["'](?:[^"']*\s)?cf-turnstile(?:\s[^"']*)?["']"#,
-    )
-    .expect("a valid pattern")
-});
+static WIDGET: LazyLock<regex::Regex> = static_regex!(
+    r#"(?is)<script\b[^>]*\bsrc\s*=\s*["']?[^"'>\s]*challenges\.cloudflare\.com/turnstile/|<[a-z][a-z0-9-]*\b[^>]*\bclass\s*=\s*["'](?:[^"']*\s)?cf-turnstile(?:\s[^"']*)?["']"#
+);
 
 fn has_token(html: &str) -> bool {
     ["\"cf-turnstile-response\"", "\"g-recaptcha-response\""]

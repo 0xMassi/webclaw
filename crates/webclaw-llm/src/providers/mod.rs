@@ -5,7 +5,24 @@ pub mod ollama;
 pub mod openai;
 pub mod orcarouter;
 
+use std::sync::LazyLock;
+use std::time::Duration;
+
 use crate::error::LlmError;
+
+/// Shared `reqwest::Client` (Arc-backed connection pool) reused across all LLM
+/// providers so constructing a `ProviderChain` does not spin up four separate
+/// TLS/HTTP connection pools.
+pub(crate) fn shared_http_client() -> reqwest::Client {
+    static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    });
+    CLIENT.clone()
+}
 
 /// Load an API key from an explicit override or an environment variable.
 /// Returns `None` if neither is set or the value is empty.
@@ -43,14 +60,30 @@ pub(crate) async fn response_json_capped(
 }
 
 pub(crate) async fn error_snippet(mut resp: reqwest::Response) -> String {
+    const MAX_SNIPPET_BYTES: usize = 4096;
     let mut bytes = Vec::new();
-    while bytes.len() < 4096 {
+    while bytes.len() < MAX_SNIPPET_BYTES {
         match resp.chunk().await {
-            Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+            Ok(Some(chunk)) => {
+                let remaining = MAX_SNIPPET_BYTES - bytes.len();
+                bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            }
             _ => break,
         }
     }
     String::from_utf8_lossy(&bytes).chars().take(500).collect()
+}
+
+/// Cap an untrusted payload snippet included in error messages so huge
+/// malformed responses never bloat errors or logs.
+pub(crate) fn truncate_for_error(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let preview: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
+    }
 }
 
 #[cfg(test)]

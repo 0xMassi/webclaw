@@ -5,6 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+- **Scraping a YouTube video returns its transcript again.** Since 1.0.0 a scrape of a watch page or `youtu.be` link returned only the title, channel and description. The transcript now follows them under a `## Transcript` heading, in the video's spoken language (French captions for a French video, not an auto-translation), with a timestamp every minute. It applies to the MCP `scrape` and `batch` tools, the CLI and the self-hosted server, for markdown, text, llm and json output without CSS selectors. When YouTube refuses the local request and `WEBCLAW_API_KEY` is set, the MCP server gets the transcript from the hosted API.
+
 ## [1.0.0] - 2026-12-27
 
 The first stable release. `scrape` now covers almost everything that used to need its own endpoint or tool, large pages and long runs finish faster, and the site-specific extractor commands are gone.

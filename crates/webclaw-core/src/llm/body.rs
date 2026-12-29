@@ -168,7 +168,8 @@ fn dedup_repeated_phrases(input: &str) -> String {
             continue;
         }
 
-        if in_code_block || trimmed.is_empty() || trimmed.starts_with('#') {
+        if in_code_block || trimmed.is_empty() || trimmed.starts_with('#') || is_table_row(trimmed)
+        {
             out.push_str(line);
             out.push('\n');
             continue;
@@ -575,9 +576,16 @@ fn merge_stat_lines(input: &str) -> String {
     out.trim().to_string()
 }
 
-/// Lines that should never be merged: headings, list items, code fences.
+// The Markdown renderer wraps every row in pipes. Repeated cells and
+// separator markers carry column positions, even when they look like prose repeats.
+fn is_table_row(line: &str) -> bool {
+    line.starts_with('|') && line.ends_with('|') && line.len() > 1
+}
+
+/// Lines that should never be merged into a paragraph.
 fn is_structural_line(line: &str) -> bool {
-    line.starts_with('#')
+    is_table_row(line)
+        || line.starts_with('#')
         || line.starts_with("- ")
         || line.starts_with("* ")
         || line.starts_with("```")

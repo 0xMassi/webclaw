@@ -5,6 +5,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+- **Scraping a YouTube video returns its transcript again.** Since 1.0.0 a scrape of a watch page or `youtu.be` link returned only the title, channel and description. The transcript now follows them under a `## Transcript` heading, in the video's spoken language (French captions for a French video, not an auto-translation), with a timestamp every minute. It applies to the MCP `scrape` and `batch` tools, the CLI and the self-hosted server, for markdown, text, llm and json output without CSS selectors. When YouTube refuses the local request and `WEBCLAW_API_KEY` is set, the MCP server gets the transcript from the hosted API.
+- **Amazon's "Continue shopping" page counts as blocked.** The CLI and the MCP `scrape` tool returned it as an ordinary page with no product in it. Now it fails like other block pages, and with `WEBCLAW_API_KEY` set the request goes to the hosted API instead.
+- **Hosted fallback waits for the API's answer.** When the CLI or MCP server hands a protected page to the hosted API, it now waits up to 150 s instead of 120 s. A slow bot-challenge solve can take the hosted API up to about 135 s, and the client used to give up first and report a generic timeout instead of the API's actual result.
+- **Tables keep every cell in `llm` output.** Repeated cells and separator rows were merged away as if they were repeated prose, which shifted columns. Table rows now pass through unchanged.
+
+### Added
+- **[US Amazon product data](examples/amazon-us-product/)** example: set a US delivery ZIP with page actions so Amazon shows US prices.
+
 ## [1.0.0] - 2026-12-27
 
 The first stable release. `scrape` now covers almost everything that used to need its own endpoint or tool, large pages and long runs finish faster, and the site-specific extractor commands are gone.

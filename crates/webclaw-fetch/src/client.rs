@@ -973,11 +973,32 @@ impl FetchClient {
 
     /// [`Self::extract`], then, with `FetchConfig::render` set, render the
     /// page when it seems to need JavaScript and keep whichever extraction
-    /// has more text. Returns the page that extraction came from.
+    /// has more text. A whole YouTube watch page also gets its transcript.
+    /// Returns the page that extraction came from.
     ///
     /// Runs synchronous CPU-bound extraction (HTML/DOM/QuickJS/PDF/DOCX) on
     /// Tokio's blocking pool so async worker threads are never starved.
     pub async fn extract_page(
+        &self,
+        fetched: FetchResult,
+        options: &webclaw_core::ExtractionOptions,
+    ) -> (
+        FetchResult,
+        Result<webclaw_core::ExtractionResult, FetchError>,
+    ) {
+        let (page, mut extracted) = self.extract_rendered(fetched, options).await;
+        if let Ok(extraction) = &mut extracted
+            && options.include_selectors.is_empty()
+            && options.exclude_selectors.is_empty()
+            && !options.only_main_content
+            && webclaw_core::youtube::is_youtube_url(&page.url)
+        {
+            crate::youtube::add_transcript(self, &page.url, extraction).await;
+        }
+        (page, extracted)
+    }
+
+    async fn extract_rendered(
         &self,
         fetched: FetchResult,
         options: &webclaw_core::ExtractionOptions,

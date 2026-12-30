@@ -80,7 +80,9 @@ use tracing::{debug, info, warn};
 // ---------------------------------------------------------------------------
 
 const API_BASE_DEFAULT: &str = "https://api.webclaw.io/v1";
-const DEFAULT_TIMEOUT_SECS: u64 = 120;
+const HOSTED_SCRAPE_CEILING_SECS: u64 = 135;
+const DEFAULT_TIMEOUT_SECS: u64 = 150;
+const _: () = assert!(DEFAULT_TIMEOUT_SECS > HOSTED_SCRAPE_CEILING_SECS);
 
 const SIGNUP_URL: &str = "https://webclaw.io/signup";
 const PRICING_URL: &str = "https://webclaw.io/pricing";
@@ -501,6 +503,12 @@ fn blocked(html: &str, headers: &HeaderMap, widgets_block: bool) -> bool {
     {
         return true;
     }
+    if html.len() < 100_000
+        && contains_ignore_case(html, "validatecaptcha\"")
+        && !contains_ignore_case(html, "id=\"productTitle\"")
+    {
+        return true;
+    }
     if html.len() < 50_000
         && contains_ignore_case(html, "hcaptcha.com")
         && contains_ignore_case(html, "h-captcha")
@@ -603,8 +611,10 @@ pub enum SmartFetchResult {
 
 /// Try local fetch + extract first. On bot protection or detected
 /// JS-render, fall back to `cloud.scrape(...)` with the caller's
-/// formats. Returns `Err(String)` so existing call sites that expect
-/// stringified errors keep compiling.
+/// formats. A whole YouTube watch page gets its transcript appended, from
+/// the cloud API when YouTube refuses the local request. Returns
+/// `Err(String)` so existing call sites that expect stringified errors keep
+/// compiling.
 ///
 /// Prefer [`smart_fetch_html`] for new callers — it surfaces the typed
 /// [`CloudError`] so you can render precise UX.
@@ -760,6 +770,19 @@ pub async fn smart_fetch(
             formats,
         )
         .await;
+    }
+    if whole_page
+        && !matches!(formats, ["rawHtml"])
+        && webclaw_core::youtube::is_youtube_url(&fetch_result.url)
+        && crate::youtube::add_transcript(client, &fetch_result.url, &mut extraction).await
+            == crate::youtube::TranscriptOutcome::Unavailable
+        && let Some(c) = cloud
+        && let Ok(resp) = c
+            .scrape(url, formats, include_selectors, exclude_selectors, false)
+            .await
+    {
+        info!(url, "no local YouTube transcript, used the cloud API");
+        return Ok(SmartFetchResult::Cloud(resp));
     }
     if formats.contains(&"rawHtml") {
         extraction.content.raw_html =
@@ -984,6 +1007,31 @@ mod tests {
             <div class="interstitial-spinner" id="spinner"></div>
             <h1>Verifying your connection...</h1></div></div>"#;
         assert!(is_bot_protected(html, &empty_headers()));
+    }
+
+    #[test]
+    fn is_bot_protected_detects_amazon_continue_shopping_interstitial() {
+        let soft_block = r#"<html lang="en-us"><head><title dir="ltr">Amazon.com</title></head><body>
+            <div class="a-box a-alert a-alert-info"><h4>Click the button below to continue shopping</h4></div>
+            <form method="get" action="/errors/validateCaptcha" name="">
+            <input type="hidden" name="amzn" value="x" /><input type="hidden" name="amzn-r" value="&#047;dp&#047;B0D54JZTHY" />
+            <button type="submit" class="a-button-text" alt="Continue shopping">Continue shopping</button>
+            </form></body></html>"#;
+        assert!(is_bot_protected(soft_block, &empty_headers()));
+        assert!(is_bot_protected(
+            &soft_block.replace("/errors/", "/errors_page/"),
+            &empty_headers()
+        ));
+
+        let article = r#"<article><h1>How Amazon blocks scrapers</h1>
+            <pre><code>&lt;form action=&quot;/errors/validateCaptcha&quot;&gt;</code></pre></article>"#;
+        assert!(!is_bot_protected(article, &empty_headers()));
+
+        let product = format!(
+            r#"<span id="productTitle">Lamp</span><form action="/errors/validateCaptcha"></form>{}"#,
+            "<p>spec</p>".repeat(20)
+        );
+        assert!(!is_bot_protected(&product, &empty_headers()));
     }
 
     #[test]

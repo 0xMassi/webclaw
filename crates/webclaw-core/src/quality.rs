@@ -200,7 +200,9 @@ pub fn content_issue(result: &ExtractionResult) -> Option<ContentIssue> {
             "please enable js and disable any ad blocker"
                 | "please enable javascript and disable any ad blocker"
                 | "verifying your connection"
-        ) {
+        ) || (title.starts_with("amazon.")
+            && text.contains("click the button below to continue shopping"))
+        {
             return Some(ContentIssue::AccessDenied);
         }
         if text.contains("this is taking longer than usual") && text.contains("refresh") {
@@ -280,6 +282,14 @@ mod tests {
             (
                 "<title>Sign in</title><p>Enter your password to continue.</p>",
                 Some(ContentIssue::LoginRequired),
+            ),
+            (
+                "<title>Amazon.com</title><h4>Click the button below to continue shopping</h4><form action=\"/errors/validateCaptcha\"><button>Continue shopping</button></form><a href=\"/conditions\">Conditions of Use</a>",
+                Some(ContentIssue::AccessDenied),
+            ),
+            (
+                "<p>Click the button below to continue shopping for a new sofa: our sale ends Friday.</p>",
+                None,
             ),
             ("<p>Hello world.</p>", None),
             (

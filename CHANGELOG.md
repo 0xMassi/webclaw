@@ -5,6 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+- **Hosted fallback waits for the API's answer.** When the CLI or MCP server hands a protected page to the hosted API, it now waits up to 150 s instead of 120 s. A slow bot-challenge solve can take the hosted API up to about 135 s, and the client used to give up first and report a generic timeout instead of the API's actual result.
+
 ## [1.0.0] - 2026-12-27
 
 The first stable release. `scrape` now covers almost everything that used to need its own endpoint or tool, large pages and long runs finish faster, and the site-specific extractor commands are gone.

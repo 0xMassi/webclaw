@@ -80,7 +80,9 @@ use tracing::{debug, info, warn};
 // ---------------------------------------------------------------------------
 
 const API_BASE_DEFAULT: &str = "https://api.webclaw.io/v1";
-const DEFAULT_TIMEOUT_SECS: u64 = 120;
+const HOSTED_SCRAPE_CEILING_SECS: u64 = 135;
+const DEFAULT_TIMEOUT_SECS: u64 = 150;
+const _: () = assert!(DEFAULT_TIMEOUT_SECS > HOSTED_SCRAPE_CEILING_SECS);
 
 const SIGNUP_URL: &str = "https://webclaw.io/signup";
 const PRICING_URL: &str = "https://webclaw.io/pricing";

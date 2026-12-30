@@ -576,13 +576,10 @@ fn merge_stat_lines(input: &str) -> String {
     out.trim().to_string()
 }
 
-// The Markdown renderer wraps every row in pipes. Repeated cells and
-// separator markers carry column positions, even when they look like prose repeats.
 fn is_table_row(line: &str) -> bool {
     line.starts_with('|') && line.ends_with('|') && line.len() > 1
 }
 
-/// Lines that should never be merged into a paragraph.
 fn is_structural_line(line: &str) -> bool {
     is_table_row(line)
         || line.starts_with('#')

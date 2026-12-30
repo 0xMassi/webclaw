@@ -6,7 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 ## [Unreleased]
 
 ### Fixed
+- **Amazon's "Continue shopping" page counts as blocked.** The CLI and the MCP `scrape` tool returned it as an ordinary page with no product in it. Now it fails like other block pages, and with `WEBCLAW_API_KEY` set the request goes to the hosted API instead.
 - **Hosted fallback waits for the API's answer.** When the CLI or MCP server hands a protected page to the hosted API, it now waits up to 150 s instead of 120 s. A slow bot-challenge solve can take the hosted API up to about 135 s, and the client used to give up first and report a generic timeout instead of the API's actual result.
+
+### Added
+- **[US Amazon product data](examples/amazon-us-product/)** example: set a US delivery ZIP with page actions so Amazon shows US prices.
 
 ## [1.0.0] - 2026-12-27
 

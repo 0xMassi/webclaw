@@ -8,6 +8,7 @@ Practical examples showing what webclaw can do. Each example is a self-contained
 - [Migrating from Firecrawl](./firecrawl-compatible-api/) shows Firecrawl-style options on the `/v1` scrape, crawl, map, and search endpoints.
 - [MCP Web Scraping](./mcp-web-scraping/) connects webclaw to MCP clients such as Claude Code, Claude Desktop, Cursor, and Codex CLI.
 - [Proxy-Backed Crawling](./proxy-backed-crawling/) shows single-proxy and proxy-pool crawling from the CLI.
+- [US Amazon Product Data](./amazon-us-product/) sets a US delivery ZIP with page actions so Amazon shows US prices and availability.
 - [Cloudflare Diagnostics](./cloudflare-diagnostics/) gives a reproducible checklist for blocked or empty protected-site results.
 
 ## Basic Extraction

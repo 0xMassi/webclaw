@@ -214,6 +214,22 @@ mod tests {
     }
 
     #[test]
+    fn llm_preserves_repeated_table_cells_and_paragraph_boundaries() {
+        let html = "<html><body><h1>Size chart</h1><table>\
+            <thead><tr><th>Size</th><th>Slim</th><th>Regular</th><th>Relaxed</th></tr></thead>\
+            <tbody><tr><td>M</td><td>96</td><td>96</td><td>104</td></tr>\
+            <tr><td>L</td><td>104</td><td>108</td><td>108</td></tr></tbody>\
+            </table><p>See returns.</p></body></html>";
+        let result = crate::extract(html, None).unwrap();
+        let out = to_llm_text(&result, None);
+        let lines: Vec<_> = out.lines().collect();
+        assert!(lines.contains(&"| --- | --- | --- | --- |"), "{out}");
+        assert!(lines.contains(&"| M | 96 | 96 | 104 |"), "{out}");
+        assert!(lines.contains(&"| L | 104 | 108 | 108 |"), "{out}");
+        assert!(lines.contains(&"See returns."), "{out}");
+    }
+
+    #[test]
     fn metadata_header_includes_populated_fields() {
         let result = make_result("# Hello");
         let out = to_llm_text(&result, Some("https://example.com/page"));

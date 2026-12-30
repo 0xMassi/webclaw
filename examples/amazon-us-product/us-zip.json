@@ -1,0 +1,10 @@
+[
+  {"type": "click", "selector": "#nav-global-location-popover-link"},
+  {"type": "waitForSelector", "selector": "#GLUXZipUpdateInput", "timeout": 10000},
+  {"type": "type", "selector": "#GLUXZipUpdateInput", "value": "10001"},
+  {"type": "click", "selector": "#GLUXZipUpdate input"},
+  {"type": "wait", "milliseconds": 2000},
+  {"type": "executeJavascript", "code": "location.reload(); true"},
+  {"type": "wait", "milliseconds": 4000},
+  {"type": "executeJavascript", "code": "JSON.stringify({deliver: document.querySelector('#glow-ingress-line2')?.innerText, price: document.querySelector('#corePrice_feature_div .a-offscreen, .priceToPay .a-offscreen')?.innerText, title: document.querySelector('#productTitle')?.innerText?.trim()})"}
+]

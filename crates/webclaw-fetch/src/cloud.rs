@@ -501,6 +501,12 @@ fn blocked(html: &str, headers: &HeaderMap, widgets_block: bool) -> bool {
     {
         return true;
     }
+    if html.len() < 100_000
+        && contains_ignore_case(html, "validatecaptcha\"")
+        && !contains_ignore_case(html, "id=\"productTitle\"")
+    {
+        return true;
+    }
     if html.len() < 50_000
         && contains_ignore_case(html, "hcaptcha.com")
         && contains_ignore_case(html, "h-captcha")
@@ -984,6 +990,31 @@ mod tests {
             <div class="interstitial-spinner" id="spinner"></div>
             <h1>Verifying your connection...</h1></div></div>"#;
         assert!(is_bot_protected(html, &empty_headers()));
+    }
+
+    #[test]
+    fn is_bot_protected_detects_amazon_continue_shopping_interstitial() {
+        let soft_block = r#"<html lang="en-us"><head><title dir="ltr">Amazon.com</title></head><body>
+            <div class="a-box a-alert a-alert-info"><h4>Click the button below to continue shopping</h4></div>
+            <form method="get" action="/errors/validateCaptcha" name="">
+            <input type="hidden" name="amzn" value="x" /><input type="hidden" name="amzn-r" value="&#047;dp&#047;B0D54JZTHY" />
+            <button type="submit" class="a-button-text" alt="Continue shopping">Continue shopping</button>
+            </form></body></html>"#;
+        assert!(is_bot_protected(soft_block, &empty_headers()));
+        assert!(is_bot_protected(
+            &soft_block.replace("/errors/", "/errors_page/"),
+            &empty_headers()
+        ));
+
+        let article = r#"<article><h1>How Amazon blocks scrapers</h1>
+            <pre><code>&lt;form action=&quot;/errors/validateCaptcha&quot;&gt;</code></pre></article>"#;
+        assert!(!is_bot_protected(article, &empty_headers()));
+
+        let product = format!(
+            r#"<span id="productTitle">Lamp</span><form action="/errors/validateCaptcha"></form>{}"#,
+            "<p>spec</p>".repeat(20)
+        );
+        assert!(!is_bot_protected(&product, &empty_headers()));
     }
 
     #[test]

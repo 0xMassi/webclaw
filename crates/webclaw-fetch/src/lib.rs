@@ -40,6 +40,7 @@ pub mod transfer;
 pub mod url_security;
 pub mod warc;
 mod xml;
+pub mod youtube;
 
 pub use block::Block;
 pub use browser::BrowserProfile;

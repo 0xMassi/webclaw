@@ -611,8 +611,10 @@ pub enum SmartFetchResult {
 
 /// Try local fetch + extract first. On bot protection or detected
 /// JS-render, fall back to `cloud.scrape(...)` with the caller's
-/// formats. Returns `Err(String)` so existing call sites that expect
-/// stringified errors keep compiling.
+/// formats. A whole YouTube watch page gets its transcript appended, from
+/// the cloud API when YouTube refuses the local request. Returns
+/// `Err(String)` so existing call sites that expect stringified errors keep
+/// compiling.
 ///
 /// Prefer [`smart_fetch_html`] for new callers — it surfaces the typed
 /// [`CloudError`] so you can render precise UX.
@@ -768,6 +770,19 @@ pub async fn smart_fetch(
             formats,
         )
         .await;
+    }
+    if whole_page
+        && !matches!(formats, ["rawHtml"])
+        && webclaw_core::youtube::is_youtube_url(&fetch_result.url)
+        && crate::youtube::add_transcript(client, &fetch_result.url, &mut extraction).await
+            == crate::youtube::TranscriptOutcome::Unavailable
+        && let Some(c) = cloud
+        && let Ok(resp) = c
+            .scrape(url, formats, include_selectors, exclude_selectors, false)
+            .await
+    {
+        info!(url, "no local YouTube transcript, used the cloud API");
+        return Ok(SmartFetchResult::Cloud(resp));
     }
     if formats.contains(&"rawHtml") {
         extraction.content.raw_html =

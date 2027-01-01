@@ -790,6 +790,7 @@ async fn run_search(
     serper_key: &str,
     query: &str,
     opts: webclaw_fetch::SearchOptions,
+    local_business: bool,
     format: &OutputFormat,
 ) -> Result<(), String> {
     // Default fetch config is enough: search localization is handled by
@@ -805,6 +806,10 @@ async fn run_search(
     let results = webclaw_fetch::search(&client, serper_key, query, &opts)
         .await
         .map_err(|e| format!("search error: {e}"))?;
+
+    if local_business {
+        return print_local_businesses(&client, query, &results, format).await;
+    }
 
     if matches!(format, OutputFormat::Json) {
         let json = serde_json::json!({ "query": query, "results": results });
@@ -833,6 +838,75 @@ async fn run_search(
         println!();
     }
 
+    Ok(())
+}
+
+async fn print_local_businesses(
+    client: &webclaw_fetch::FetchClient,
+    query: &str,
+    results: &[webclaw_fetch::SearchResult],
+    format: &OutputFormat,
+) -> Result<(), String> {
+    let checks = futures_util::future::join_all(
+        results
+            .iter()
+            .map(|r| webclaw_fetch::check_site(client, &r.link)),
+    )
+    .await;
+    let mut businesses = Vec::new();
+    let mut sites = Vec::new();
+    for (check, page) in checks {
+        if let Some(page) = page.filter(|_| check.status == webclaw_fetch::SiteStatus::Live) {
+            let data = webclaw_core::structured_data::extract_json_ld(&page.html);
+            businesses.extend(webclaw_core::local_businesses(&data, Some(&page.url)));
+        }
+        sites.push(check);
+    }
+    let businesses = webclaw_core::local_business::dedupe(businesses);
+
+    if matches!(format, OutputFormat::Json) {
+        let results: Vec<_> = results
+            .iter()
+            .zip(&sites)
+            .map(|(r, site)| serde_json::json!({ "result": r, "site": site }))
+            .collect();
+        let json =
+            serde_json::json!({ "query": query, "results": results, "businesses": businesses });
+        println!("{}", to_json_pretty!(&json));
+        return Ok(());
+    }
+
+    for (r, site) in results.iter().zip(&sites) {
+        let code = site
+            .http_status
+            .map(|c| format!(" {c}"))
+            .unwrap_or_default();
+        println!("{}. {}", r.position, r.title);
+        println!("   {} [{:?}{code}]", r.link, site.status);
+    }
+    println!();
+    if businesses.is_empty() {
+        println!("no schema.org business records on the live result pages");
+    }
+    for b in &businesses {
+        println!("- {}", b.name);
+        let fields = [
+            ("category", b.category.clone()),
+            ("town", b.town.clone()),
+            ("region", b.region.clone()),
+            ("phone", b.phone.clone()),
+            ("website", b.website.clone()),
+            ("rating", b.rating.map(|r| r.to_string())),
+            ("reviews", b.review_count.map(|n| n.to_string())),
+            ("hours", (!b.hours.is_empty()).then(|| b.hours.join("; "))),
+            ("source", b.source_url.clone()),
+        ];
+        for (label, value) in fields {
+            if let Some(value) = value {
+                println!("  {label}: {value}");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1197,6 +1271,7 @@ async fn run() {
                 country,
                 lang,
                 scrape,
+                local_business,
                 format,
             } => {
                 let key = match serper_key {
@@ -1214,7 +1289,7 @@ async fn run() {
                     lang: lang.clone(),
                     scrape: *scrape,
                 };
-                if let Err(e) = run_search(&key, query, opts, format).await {
+                if let Err(e) = run_search(&key, query, opts, *local_business, format).await {
                     eprintln!("error: {e}");
                     exit(1);
                 }

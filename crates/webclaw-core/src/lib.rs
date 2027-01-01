@@ -26,6 +26,7 @@ pub mod focus;
 #[cfg(all(feature = "quickjs", not(target_arch = "wasm32")))]
 pub mod js_eval;
 pub mod llm;
+pub mod local_business;
 pub mod markdown;
 pub mod metadata;
 pub(crate) mod noise;
@@ -52,6 +53,7 @@ pub use find::{
 };
 pub use focus::{PageWords, Question, Relevance, focus, focus_extraction};
 pub use llm::to_llm_text;
+pub use local_business::{LocalBusiness, local_businesses};
 pub use quality::is_consent_wall;
 pub use select::{SelectError, select, select_records};
 pub use tables::{Table, tables};

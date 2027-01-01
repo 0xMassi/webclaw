@@ -12,6 +12,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - **Tables keep every cell in `llm` output.** Repeated cells and separator rows were merged away as if they were repeated prose, which shifted columns. Table rows now pass through unchanged.
 
 ### Added
+- **`webclaw search --local-business`** checks every result site (DNS, HTTP status, parked or for-sale domains) and lists the businesses the live pages describe in their schema.org data: name, category, town, phone, website, rating, review count and hours, with duplicates merged across results. Sites behind bot protection show as `Blocked`, not dead. The library exposes `webclaw_core::local_businesses` and `webclaw_fetch::check_site`.
 - **[US Amazon product data](examples/amazon-us-product/)** example: set a US delivery ZIP with page actions so Amazon shows US prices.
 
 ## [1.0.0] - 2026-12-27

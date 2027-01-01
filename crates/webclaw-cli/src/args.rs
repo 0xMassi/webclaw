@@ -545,6 +545,12 @@ pub(crate) enum Commands {
         #[arg(long)]
         scrape: bool,
 
+        /// Check each result site for DNS, HTTP and parked-domain failures, and
+        /// read schema.org business records (name, phone, town, rating, hours)
+        /// from the live ones, merged across results.
+        #[arg(long)]
+        local_business: bool,
+
         /// Output format: `markdown` (human-readable, default) or `json`.
         #[arg(short, long, default_value = "markdown")]
         format: OutputFormat,

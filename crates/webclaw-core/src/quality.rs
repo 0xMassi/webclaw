@@ -112,6 +112,8 @@ const CONSENT_URL_FRAGMENTS: &[&str] = &[
 const CONSENT_PATH_FRAGMENTS: &[&str] = &["/consent?", "/consent/"];
 const CONSENT_PATH_MAX_WORDS: usize = 200;
 
+const TRAFFIC_VERIFICATION_PATHS: &[&str] = &["/verify/traffic"];
+
 const CONSENT_TITLES: &[&str] = &[
     "before you continue",
     "your privacy choices",
@@ -174,6 +176,20 @@ pub fn is_consent_wall(result: &ExtractionResult) -> bool {
     false
 }
 
+fn landed_on_traffic_verification(result: &ExtractionResult) -> bool {
+    result
+        .metadata
+        .url
+        .as_deref()
+        .and_then(|url| url::Url::parse(url).ok())
+        .is_some_and(|url| {
+            let path = url.path().to_ascii_lowercase();
+            TRAFFIC_VERIFICATION_PATHS
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
+        })
+}
+
 pub fn content_issue(result: &ExtractionResult) -> Option<ContentIssue> {
     let text = result
         .content
@@ -208,7 +224,9 @@ pub fn content_issue(result: &ExtractionResult) -> Option<ContentIssue> {
         if text.contains("this is taking longer than usual") && text.contains("refresh") {
             return Some(ContentIssue::Unavailable);
         }
-        if matches!(title.as_str(), "sign in" | "log in" | "login") {
+        if matches!(title.as_str(), "sign in" | "log in" | "login")
+            || landed_on_traffic_verification(result)
+        {
             return Some(ContentIssue::LoginRequired);
         }
     }
@@ -308,6 +326,33 @@ mod tests {
             "An article about this phrase. ".repeat(60)
         );
         assert_eq!(content_issue(&extract(&article, None).unwrap()), None);
+    }
+
+    #[test]
+    fn a_redirect_to_a_traffic_verification_screen_requires_sign_in() {
+        let screen = "<title>Shopee Thailand</title><main><h1>เข้าสู่หน้าที่ต้องการไม่สำเร็จ</h1><p>ขออภัย เกิดข้อผิดพลาดบางอย่าง กรุณาลองเข้าสู่ระบบใหม่ หรือกลับไปหน้าหลัก</p><a href=\"/buyer/login\">เข้าสู่ระบบ</a><a href=\"/\">กลับไปหน้าหลัก</a></main>";
+        let landed = |url: &str| content_issue(&extract(screen, Some(url)).unwrap());
+        assert_eq!(
+            landed("https://shopee.co.th/verify/traffic/error?is_logged_in=false"),
+            Some(ContentIssue::LoginRequired)
+        );
+        assert_eq!(
+            landed("https://shopee.tw/verify/traffic"),
+            Some(ContentIssue::LoginRequired)
+        );
+        assert_eq!(
+            landed("https://shopee.co.th/product/13007750/24536148341"),
+            None
+        );
+        assert_eq!(landed("https://example.com/docs/verify/traffic"), None);
+        let article = format!(
+            "<article>{}</article>",
+            "How we verify traffic sources for ad campaigns. ".repeat(40)
+        );
+        assert_eq!(
+            content_issue(&extract(&article, Some("https://example.com/verify/traffic")).unwrap()),
+            None
+        );
     }
 
     #[test]

@@ -7,6 +7,8 @@ pub(crate) const NO_BROWSER: &str = "rendering needs a browser and this webclaw-
 
 pub(crate) const UNRENDERED_NOTICE: &str = "Notice: this page needs JavaScript to show its content, so what came back may be incomplete. Set WEBCLAW_API_KEY to render it through the hosted API, or build webclaw-mcp with `--features browser` to render it locally.";
 
+pub(crate) const CAPPED_NOTICE: &str = "Notice: this page needs JavaScript to show its content, so what came back may be incomplete. The hosted API can render it, but the credits WEBCLAW_CLOUD_CREDIT_CAP allows are used up.";
+
 pub(crate) const PNG_ONLY: &str = "the hosted API returns PNG screenshots only: use format \"png\", or build webclaw-mcp with `--features browser` for JPEG, PDF and MHTML";
 
 const WAIT_FOR_MS: u128 = crate::server::LOCAL_FETCH_TIMEOUT.as_millis();

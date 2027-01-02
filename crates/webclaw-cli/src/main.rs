@@ -358,7 +358,13 @@ pub(crate) async fn fetch_and_extract(cli: &Cli) -> Result<FetchOutput, String> 
                         &options.exclude_selectors,
                         options.only_main_content,
                     )
-                    .await?;
+                    .await
+                    .map_err(|cloud| match cloud {
+                        webclaw_fetch::cloud::CloudError::CreditCapReached { .. } => {
+                            format!("{error}\n{cloud}")
+                        }
+                        other => other.to_string(),
+                    })?;
                 return Ok(FetchOutput::Cloud(response));
             }
             return Err(error.to_string());

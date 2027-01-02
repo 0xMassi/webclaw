@@ -57,6 +57,7 @@ Get a key at [webclaw.io](https://webclaw.io).
 | Variable | Purpose |
 |---|---|
 | `WEBCLAW_API_KEY` | Enables cloud-backed tools (optional). |
+| `WEBCLAW_CLOUD_CREDIT_CAP` | The most cloud credits the server may spend until it restarts. `0` turns cloud fallback off; unset means no cap. |
 | `WEBCLAW_MCP_BIN` | Absolute path to a `webclaw-mcp` binary; skips the download. |
 | `WEBCLAW_MCP_VERSION` | Release tag to install (default: the pinned release). |
 | `WEBCLAW_MCP_CACHE` | Cache directory (default: `~/.cache/webclaw`). |

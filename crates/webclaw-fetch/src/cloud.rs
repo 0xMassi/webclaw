@@ -325,7 +325,9 @@ impl CloudClient {
     }
 
     /// Refuse calls once this client and its clones have spent `limit`
-    /// credits. `0` refuses every call that costs credits.
+    /// credits. `0` refuses every call that costs credits. Scrape, batch,
+    /// extract and search calls count at their real price, research at 0 and
+    /// any other endpoint at 1 per call.
     #[must_use]
     pub fn with_credit_cap(mut self, limit: u64) -> Self {
         self.credit_cap = Some(CreditCap::new(limit));
@@ -364,7 +366,6 @@ impl CloudClient {
                 cap.refund(cost);
             }
         };
-        let charged_on_failure = endpoint == "extract";
         let sent = self
             .http
             .post(format!("{}/{endpoint}", self.base_url))
@@ -386,7 +387,11 @@ impl CloudClient {
             Err(
                 CloudError::Unauthorized | CloudError::InsufficientPlan | CloudError::RateLimited,
             ) => refund(),
-            Err(CloudError::ServerError { .. }) if !charged_on_failure => refund(),
+            Err(CloudError::ServerError { status, .. })
+                if endpoint != "extract" || status < 500 =>
+            {
+                refund();
+            }
             _ => {}
         }
         result
@@ -765,6 +770,7 @@ pub async fn smart_fetch(
         .map_err(|_| format!("Fetch timed out after 30s for {url}"))?
         .map_err(|e| format!("Fetch failed: {e}"))?;
 
+    let can_call_hosted = cloud.is_some_and(CloudClient::has_credit);
     let mut rendered_already = false;
     let widgets_block = !client.solves_challenges();
     let is_blocked = blocked(&fetch_result.html, &fetch_result.headers, widgets_block);
@@ -796,7 +802,7 @@ pub async fn smart_fetch(
                      in the local browser, or set WEBCLAW_API_KEY for the cloud API"
                 ));
             }
-            None if cloud.is_none() && !is_blocked => {
+            None if !can_call_hosted && !is_blocked => {
                 return Err(
                     crate::error::FetchError::UpstreamStatus(fetch_result.status).to_string(),
                 );
@@ -811,7 +817,8 @@ pub async fn smart_fetch(
                     only_main_content,
                     formats,
                 )
-                .await;
+                .await
+                .map_err(String::from);
             }
         }
     }
@@ -873,8 +880,7 @@ pub async fn smart_fetch(
     let looks_unrendered = needs_js_rendering(words, &fetch_result.html);
     let empty_without_browser =
         !cfg!(feature = "browser") && issue == Some(webclaw_core::quality::ContentIssue::Empty);
-    let can_render_hosted = cloud.is_some_and(CloudClient::has_credit);
-    let page_source_only = !can_render_hosted
+    let page_source_only = !can_call_hosted
         && matches!(formats, ["rawHtml"])
         && matches!(
             issue,
@@ -882,7 +888,7 @@ pub async fn smart_fetch(
         );
     let unrendered = (issue.is_none() || empty_without_browser || page_source_only)
         && looks_unrendered
-        && !can_render_hosted;
+        && !can_call_hosted;
     if !unrendered && !page_source_only && (issue.is_some() || (whole_page && looks_unrendered)) {
         info!(
             url,
@@ -890,7 +896,7 @@ pub async fn smart_fetch(
             html_len = fetch_result.html.len(),
             "JS-rendered page detected, falling back to cloud API"
         );
-        return cloud_scrape_fallback(
+        let hosted = cloud_scrape_fallback(
             cloud,
             url,
             include_selectors,
@@ -899,6 +905,12 @@ pub async fn smart_fetch(
             formats,
         )
         .await;
+        return match hosted {
+            Err(CloudError::CreditCapReached { .. }) if issue.is_none() => {
+                Ok(SmartFetchResult::Unrendered(Box::new(extraction)))
+            }
+            hosted => hosted.map_err(String::from),
+        };
     }
     if whole_page
         && !matches!(formats, ["rawHtml"])
@@ -931,10 +943,8 @@ async fn cloud_scrape_fallback(
     exclude_selectors: &[String],
     only_main_content: bool,
     formats: &[&str],
-) -> Result<SmartFetchResult, String> {
-    let Some(c) = cloud else {
-        return Err(CloudError::NotConfigured.to_string());
-    };
+) -> Result<SmartFetchResult, CloudError> {
+    let c = cloud.ok_or(CloudError::NotConfigured)?;
     let resp = c
         .scrape(
             url,
@@ -943,8 +953,7 @@ async fn cloud_scrape_fallback(
             exclude_selectors,
             only_main_content,
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
     info!(url, "cloud API fallback successful");
     Ok(SmartFetchResult::Cloud(resp))
 }
@@ -1959,22 +1968,26 @@ mod tests {
     #[tokio::test]
     async fn an_error_page_without_a_cloud_key_reports_its_status() {
         let missing = BlockedPage("<html><body><h1>Not found</h1></body></html>");
-        let error = smart_fetch(
-            &missing,
-            None,
-            "https://example.com/nope",
-            &[],
-            &[],
-            false,
-            &["markdown"],
-        )
-        .await
-        .err()
-        .expect("an error page is not content");
-        assert!(
-            error.contains("HTTP 403") && !error.contains("antibot"),
-            "{error}"
-        );
+        let capped =
+            CloudClient::with_key_and_base("test", "http://127.0.0.1:1").with_credit_cap(0);
+        for cloud in [None, Some(&capped)] {
+            let error = smart_fetch(
+                &missing,
+                cloud,
+                "https://example.com/nope",
+                &[],
+                &[],
+                false,
+                &["markdown"],
+            )
+            .await
+            .err()
+            .expect("an error page is not content");
+            assert!(
+                error.contains("HTTP 403") && !error.contains("antibot"),
+                "{error}"
+            );
+        }
     }
 
     #[tokio::test]

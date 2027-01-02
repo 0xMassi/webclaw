@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [1.1.0] - 2027-01-02
+
 ### Fixed
 - **Scraping a YouTube video returns its transcript again.** Since 1.0.0 a scrape of a watch page or `youtu.be` link returned only the title, channel and description. The transcript now follows them under a `## Transcript` heading, in the video's spoken language (French captions for a French video, not an auto-translation), with a timestamp every minute. It applies to the MCP `scrape` and `batch` tools, the CLI and the self-hosted server, for markdown, text, llm and json output without CSS selectors. When YouTube refuses the local request and `WEBCLAW_API_KEY` is set, the MCP server gets the transcript from the hosted API.
 - **Amazon's "Continue shopping" page counts as blocked.** The CLI and the MCP `scrape` tool returned it as an ordinary page with no product in it. Now it fails like other block pages, and with `WEBCLAW_API_KEY` set the request goes to the hosted API instead.

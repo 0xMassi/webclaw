@@ -343,6 +343,10 @@ pub struct ResearchParams {
     pub deep: Option<bool>,
     /// Topic hint to guide research focus (e.g. "technology", "finance", "science")
     pub topic: Option<String>,
+    /// Public http(s) URL that gets one signed POST with the report when the job completes, or the error when it fails. Not called when a saved result answers the query straight away
+    pub webhook_url: Option<String>,
+    /// Secret that signs the webhook POST. Without one the job gets a new secret, returned as `webhook_secret`
+    pub webhook_secret: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

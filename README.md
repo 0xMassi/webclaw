@@ -714,6 +714,7 @@ when it exists, or from the file `WEBCLAW_ENV_FILE` names instead. They never re
 | Variable | Description |
 | --- | --- |
 | `WEBCLAW_API_KEY` | Hosted API key |
+| `WEBCLAW_CLOUD_CREDIT_CAP` | The most hosted API credits one run of the CLI, MCP server or self-hosted server may spend. A page costs 1 credit. `0` turns the hosted fallback off; unset means no cap. Research runs use the plan's research allowance and are not counted |
 | `OLLAMA_HOST` | Ollama URL for local LLM features |
 | `OPENAI_API_KEY` | OpenAI-compatible LLM provider key |
 | `OPENAI_BASE_URL` | OpenAI-compatible base URL |

@@ -12,6 +12,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 - **Tables keep every cell in `llm` output.** Repeated cells and separator rows were merged away as if they were repeated prose, which shifted columns. Table rows now pass through unchanged.
 
 ### Added
+- **A credit cap for the hosted fallback.** Set `WEBCLAW_CLOUD_CREDIT_CAP` to the most credits one run of the MCP server, CLI or self-hosted server may spend on the hosted API. `0` turns the fallback off. Calls past the cap are refused before they are sent: a protected page returns an error that names the cap, and the MCP `scrape` tool still returns the local content of a page that only needed JavaScript. After each hosted call `scrape` says how much of the cap is used, and the `usage` tool shows it too.
+- **Webhooks for MCP research jobs.** The `research` tool takes `webhook_url` and an optional `webhook_secret`. The hosted API sends one signed POST with the report when the job completes, or with the error when it fails, so a client does not have to poll.
 - **[US Amazon product data](examples/amazon-us-product/)** example: set a US delivery ZIP with page actions so Amazon shows US prices.
 
 ## [1.0.0] - 2026-12-27

@@ -63,6 +63,8 @@
 //! get the escalation for free.
 
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use http::HeaderMap;
@@ -87,6 +89,10 @@ const _: () = assert!(DEFAULT_TIMEOUT_SECS > HOSTED_SCRAPE_CEILING_SECS);
 const SIGNUP_URL: &str = "https://webclaw.io/signup";
 const PRICING_URL: &str = "https://webclaw.io/pricing";
 const KEYS_URL: &str = "https://webclaw.io/dashboard/api-keys";
+
+/// Environment variable with the most credits one process may spend on the
+/// cloud API. `0` turns every credit-spending call off; unset means no cap.
+pub const CREDIT_CAP_ENV: &str = "WEBCLAW_CLOUD_CREDIT_CAP";
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -135,6 +141,14 @@ pub enum CloudError {
     /// about. Body is truncated to a sensible length for logs.
     #[error("cloud API returned HTTP {status}: {body}")]
     ServerError { status: u16, body: String },
+
+    /// The call would go past the credit cap, so it was not sent. See
+    /// [`CREDIT_CAP_ENV`].
+    #[error(
+        "this needs the cloud API, but {CREDIT_CAP_ENV} allows {limit} credits and {used} are \
+         used. Nothing was spent. Raise the cap, or restart to count from zero"
+    )]
+    CreditCapReached { used: u64, limit: u64 },
 
     #[error("cloud request failed: {0}")]
     Network(String),
@@ -192,6 +206,63 @@ fn truncate(text: &str, max: usize) -> &str {
 // CloudClient
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
+struct CreditCap {
+    limit: u64,
+    used: AtomicU64,
+}
+
+impl CreditCap {
+    fn new(limit: u64) -> Arc<Self> {
+        Arc::new(Self {
+            limit,
+            used: AtomicU64::new(0),
+        })
+    }
+
+    fn reserve(&self, cost: u64) -> Result<(), CloudError> {
+        self.used
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+                used.checked_add(cost).filter(|total| *total <= self.limit)
+            })
+            .map(|_| ())
+            .map_err(|used| CloudError::CreditCapReached {
+                used,
+                limit: self.limit,
+            })
+    }
+
+    fn refund(&self, cost: u64) {
+        self.used.fetch_sub(cost, Ordering::SeqCst);
+    }
+}
+
+fn credit_cap_from(value: Option<&str>) -> Option<Arc<CreditCap>> {
+    let value = value?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    Some(CreditCap::new(value.parse().unwrap_or_else(|_| {
+        warn!("{CREDIT_CAP_ENV} is not a whole number, so no cloud credits will be spent");
+        0
+    })))
+}
+
+fn process_credit_cap() -> Option<Arc<CreditCap>> {
+    static CAP: OnceLock<Option<Arc<CreditCap>>> = OnceLock::new();
+    CAP.get_or_init(|| credit_cap_from(std::env::var(CREDIT_CAP_ENV).ok().as_deref()))
+        .clone()
+}
+
+fn credit_cost(endpoint: &str, body: &Value) -> u64 {
+    match endpoint {
+        "research" => 0,
+        "search" if body["scrape"] == false => 1,
+        "search" => 1 + body["num_results"].as_u64().unwrap_or(5),
+        _ => body["urls"].as_array().map_or(1, |urls| urls.len() as u64),
+    }
+}
+
 /// Thin reqwest client around api.webclaw.io. Cloneable cheaply — the
 /// inner `reqwest::Client` already refcounts its connection pool.
 #[derive(Clone)]
@@ -199,6 +270,7 @@ pub struct CloudClient {
     api_key: String,
     base_url: String,
     http: reqwest::Client,
+    credit_cap: Option<Arc<CreditCap>>,
 }
 
 impl CloudClient {
@@ -225,12 +297,16 @@ impl CloudClient {
     /// Build with an explicit key. Useful when the caller already has
     /// a key from somewhere other than env or a flag (e.g. loaded from
     /// config). `WEBCLAW_API_URL` overrides the API base, including `/v1`.
+    /// Clients built here share the process-wide cap in [`CREDIT_CAP_ENV`].
     pub fn with_key(api_key: impl Into<String>) -> Self {
         let base = std::env::var("WEBCLAW_API_URL")
             .ok()
             .filter(|url| !url.trim().is_empty())
             .unwrap_or_else(|| API_BASE_DEFAULT.into());
-        Self::with_key_and_base(api_key, base)
+        Self {
+            credit_cap: process_credit_cap(),
+            ..Self::with_key_and_base(api_key, base)
+        }
     }
 
     /// Build with an explicit key and base URL. Used by integration
@@ -244,7 +320,28 @@ impl CloudClient {
             api_key: api_key.into(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             http,
+            credit_cap: None,
         }
+    }
+
+    /// Refuse calls once this client and its clones have spent `limit`
+    /// credits. `0` refuses every call that costs credits.
+    #[must_use]
+    pub fn with_credit_cap(mut self, limit: u64) -> Self {
+        self.credit_cap = Some(CreditCap::new(limit));
+        self
+    }
+
+    /// Credits spent so far and the cap, when one is set.
+    pub fn credit_cap(&self) -> Option<(u64, u64)> {
+        self.credit_cap
+            .as_ref()
+            .map(|cap| (cap.used.load(Ordering::SeqCst), cap.limit))
+    }
+
+    /// Whether the credit cap still leaves room for one page.
+    pub fn has_credit(&self) -> bool {
+        self.credit_cap().is_none_or(|(used, limit)| used < limit)
     }
 
     pub fn base_url(&self) -> &str {
@@ -252,17 +349,47 @@ impl CloudClient {
     }
 
     /// Generic POST. Endpoint may be `"scrape"` or `"/scrape"` — we
-    /// normalise the slash.
+    /// normalise the slash. With a credit cap, the call's cost is reserved
+    /// first and given back when the API refuses the call without charging.
     pub async fn post(&self, endpoint: &str, body: Value) -> Result<Value, CloudError> {
-        let url = format!("{}/{}", self.base_url, endpoint.trim_start_matches('/'));
-        let resp = self
+        let endpoint = endpoint.trim_start_matches('/');
+        let cost = credit_cost(endpoint, &body);
+        if let Some(cap) = &self.credit_cap
+            && cost > 0
+        {
+            cap.reserve(cost)?;
+        }
+        let refund = || {
+            if let Some(cap) = &self.credit_cap {
+                cap.refund(cost);
+            }
+        };
+        let charged_on_failure = endpoint == "extract";
+        let sent = self
             .http
-            .post(&url)
+            .post(format!("{}/{endpoint}", self.base_url))
             .header("Authorization", format!("Bearer {}", self.api_key))
             .json(&body)
             .send()
-            .await?;
-        parse_cloud_response(resp).await
+            .await;
+        let resp = match sent {
+            Ok(resp) => resp,
+            Err(e) => {
+                if e.is_connect() {
+                    refund();
+                }
+                return Err(e.into());
+            }
+        };
+        let result = parse_cloud_response(resp).await;
+        match result {
+            Err(
+                CloudError::Unauthorized | CloudError::InsufficientPlan | CloudError::RateLimited,
+            ) => refund(),
+            Err(CloudError::ServerError { .. }) if !charged_on_failure => refund(),
+            _ => {}
+        }
+        result
     }
 
     /// Generic GET.
@@ -604,7 +731,8 @@ fn noscript_asks_for_js(html: &str) -> bool {
 pub enum SmartFetchResult {
     Local(Box<webclaw_core::ExtractionResult>),
     /// A local extraction of a page that looks like it needs JavaScript to
-    /// show its content, returned when no cloud client was given to render it.
+    /// show its content, returned when no cloud client was given to render it
+    /// or its credit cap is used up.
     Unrendered(Box<webclaw_core::ExtractionResult>),
     Cloud(Value),
 }
@@ -745,7 +873,8 @@ pub async fn smart_fetch(
     let looks_unrendered = needs_js_rendering(words, &fetch_result.html);
     let empty_without_browser =
         !cfg!(feature = "browser") && issue == Some(webclaw_core::quality::ContentIssue::Empty);
-    let page_source_only = cloud.is_none()
+    let can_render_hosted = cloud.is_some_and(CloudClient::has_credit);
+    let page_source_only = !can_render_hosted
         && matches!(formats, ["rawHtml"])
         && matches!(
             issue,
@@ -753,7 +882,7 @@ pub async fn smart_fetch(
         );
     let unrendered = (issue.is_none() || empty_without_browser || page_source_only)
         && looks_unrendered
-        && cloud.is_none();
+        && !can_render_hosted;
     if !unrendered && !page_source_only && (issue.is_some() || (whole_page && looks_unrendered)) {
         info!(
             url,
@@ -1173,6 +1302,140 @@ mod tests {
                 elapsed: std::time::Duration::ZERO,
             })
         }
+    }
+
+    async fn api_stub(status: &'static str) -> (String, Arc<AtomicU64>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let served = Arc::new(AtomicU64::new(0));
+        let count = served.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0; 8192];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket
+                        .write_all(
+                            format!("HTTP/1.1 {status}\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}")
+                                .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        (base, served)
+    }
+
+    #[tokio::test]
+    async fn credit_cap_holds_when_calls_run_at_the_same_time() {
+        let (base, served) = api_stub("200 OK").await;
+        let cloud = CloudClient::with_key_and_base("k", base).with_credit_cap(3);
+        let calls = (0..10).map(|_| {
+            let cloud = cloud.clone();
+            async move {
+                cloud
+                    .scrape("https://a.test", &["markdown"], &[], &[], false)
+                    .await
+            }
+        });
+        let results = futures_util::future::join_all(calls).await;
+        let (sent, refused): (Vec<_>, Vec<_>) = results.into_iter().partition(Result::is_ok);
+        assert_eq!((sent.len(), refused.len()), (3, 7));
+        assert!(
+            refused
+                .iter()
+                .all(|r| matches!(r, Err(CloudError::CreditCapReached { used: 3, limit: 3 })))
+        );
+        assert_eq!(served.load(Ordering::SeqCst), 3);
+        assert_eq!(cloud.credit_cap(), Some((3, 3)));
+    }
+
+    #[tokio::test]
+    async fn refused_calls_give_their_credits_back() {
+        for status in ["402 Payment Required", "502 Bad Gateway"] {
+            let (base, _) = api_stub(status).await;
+            let cloud = CloudClient::with_key_and_base("k", base).with_credit_cap(1);
+            assert!(cloud.post("scrape", json!({})).await.is_err());
+            assert_eq!(cloud.credit_cap(), Some((0, 1)), "{status}");
+        }
+        let offline =
+            CloudClient::with_key_and_base("k", "http://127.0.0.1:9/v1").with_credit_cap(1);
+        assert!(offline.post("scrape", json!({})).await.is_err());
+        assert_eq!(offline.credit_cap(), Some((0, 1)));
+    }
+
+    #[tokio::test]
+    async fn a_failed_extract_keeps_its_credit_reserved() {
+        let (base, _) = api_stub("502 Bad Gateway").await;
+        let cloud = CloudClient::with_key_and_base("k", base).with_credit_cap(1);
+        assert!(cloud.post("extract", json!({})).await.is_err());
+        assert_eq!(cloud.credit_cap(), Some((1, 1)));
+    }
+
+    #[tokio::test]
+    async fn research_and_reads_work_past_the_cap() {
+        let (base, _) = api_stub("200 OK").await;
+        let cloud = CloudClient::with_key_and_base("k", base).with_credit_cap(0);
+        assert!(!cloud.has_credit());
+        assert!(cloud.post("research", json!({"query": "q"})).await.is_ok());
+        assert!(cloud.get("usage").await.is_ok());
+        assert!(cloud.post("/scrape", json!({})).await.is_err());
+    }
+
+    #[test]
+    fn credit_cost_follows_the_published_prices() {
+        assert_eq!(credit_cost("scrape", &json!({"url": "https://a.test"})), 1);
+        assert_eq!(credit_cost("scrape", &json!({"urls": ["a", "b", "c"]})), 3);
+        assert_eq!(credit_cost("extract", &json!({})), 1);
+        assert_eq!(credit_cost("search", &json!({"scrape": false})), 1);
+        assert_eq!(credit_cost("search", &json!({"num_results": 3})), 4);
+        assert_eq!(credit_cost("search", &json!({})), 6);
+    }
+
+    #[test]
+    fn an_unreadable_cap_spends_nothing() {
+        assert!(credit_cap_from(None).is_none());
+        assert!(credit_cap_from(Some("  ")).is_none());
+        assert_eq!(credit_cap_from(Some(" 50 ")).map(|c| c.limit), Some(50));
+        for bad in ["fifty", "-1", "1.5"] {
+            assert_eq!(
+                credit_cap_from(Some(bad)).map(|c| c.limit),
+                Some(0),
+                "{bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_used_up_cap_keeps_thin_pages_and_names_itself_on_blocked_ones() {
+        let (base, served) = api_stub("200 OK").await;
+        let cloud = CloudClient::with_key_and_base("k", base).with_credit_cap(0);
+        let fetch = |html| {
+            let cloud = cloud.clone();
+            async move {
+                smart_fetch(
+                    &StaticPage(html),
+                    Some(&cloud),
+                    "https://example.com/",
+                    &[],
+                    &[],
+                    false,
+                    &["markdown"],
+                )
+                .await
+            }
+        };
+        let thin = fetch("<html><body><h1>Quotes to Scrape</h1><div></div><script src=\"/a.js\"></script></body></html>").await;
+        assert!(
+            matches!(thin, Ok(SmartFetchResult::Unrendered(e)) if e.content.markdown.contains("Quotes to Scrape"))
+        );
+        let Err(blocked) = fetch("<div class=\"cf-turnstile\"></div>").await else {
+            panic!("a blocked page cannot come back without the cloud API");
+        };
+        assert!(blocked.contains(CREDIT_CAP_ENV), "{blocked}");
+        assert_eq!(served.load(Ordering::SeqCst), 0);
     }
 
     fn tiny_pdf(text: &str) -> Vec<u8> {

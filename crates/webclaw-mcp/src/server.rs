@@ -1378,7 +1378,7 @@ impl WebclawMcp {
              (get one free at serper.dev), or WEBCLAW_API_KEY for the hosted API.",
         )?;
 
-        let mut body = json!({ "query": params.query });
+        let mut body = json!({ "query": params.query, "scrape": false });
         if let Some(num) = params.num_results {
             body["num_results"] = json!(num);
         }
@@ -1698,6 +1698,29 @@ mod tests {
             .unwrap();
         let out: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(out["cloud_credit_cap"], json!({"used": 0, "limit": 50}));
+    }
+
+    #[cfg(not(feature = "browser"))]
+    #[tokio::test]
+    async fn hosted_search_does_not_pay_for_pages_it_would_not_show() {
+        use rmcp::handler::server::wrapper::Parameters;
+        if std::env::var("SERPER_API_KEY").is_ok_and(|k| !k.trim().is_empty()) {
+            return;
+        }
+        let (cloud, served) = hosted_stub(json!({"results": [
+            {"title": "Rust", "url": "https://rust-lang.org", "snippet": "A language"}
+        ]}))
+        .await;
+        let out = mcp(Some(cloud))
+            .search(Parameters(
+                serde_json::from_value(json!({"query": "rust", "num_results": 3})).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let (_, body) = served.await.unwrap();
+        assert_eq!(body["scrape"], false);
+        assert_eq!(body["num_results"], 3);
+        assert!(out.contains("https://rust-lang.org"), "{out}");
     }
 
     #[cfg(not(feature = "browser"))]

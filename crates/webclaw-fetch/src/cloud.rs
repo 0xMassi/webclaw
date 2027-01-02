@@ -221,15 +221,22 @@ impl CreditCap {
     }
 
     fn reserve(&self, cost: u64) -> Result<(), CloudError> {
-        self.used
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
-                used.checked_add(cost).filter(|total| *total <= self.limit)
-            })
-            .map(|_| ())
-            .map_err(|used| CloudError::CreditCapReached {
-                used,
-                limit: self.limit,
-            })
+        let mut used = self.used.load(Ordering::SeqCst);
+        loop {
+            let Some(total) = used.checked_add(cost).filter(|total| *total <= self.limit) else {
+                return Err(CloudError::CreditCapReached {
+                    used,
+                    limit: self.limit,
+                });
+            };
+            match self
+                .used
+                .compare_exchange(used, total, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return Ok(()),
+                Err(current) => used = current,
+            }
+        }
     }
 
     fn refund(&self, cost: u64) {

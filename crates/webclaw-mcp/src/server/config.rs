@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 #[cfg(feature = "browser")]
 use rmcp::model::CallToolResult;
-use webclaw_fetch::cloud::SmartFetchResult;
+use webclaw_fetch::cloud::{CREDIT_CAP_ENV, CloudClient, SmartFetchResult};
 
 use crate::tools::{ScreenshotParams, SelectParams};
 
@@ -112,12 +112,21 @@ pub(super) fn apply_render(
 }
 
 #[cfg(not(feature = "browser"))]
-pub(super) fn unrendered_notice(result: &SmartFetchResult) -> Option<&'static str> {
-    matches!(result, SmartFetchResult::Unrendered(_)).then_some(crate::hosted::UNRENDERED_NOTICE)
+pub(super) fn unrendered_notice(
+    result: &SmartFetchResult,
+    cloud: Option<&CloudClient>,
+) -> Option<&'static str> {
+    matches!(result, SmartFetchResult::Unrendered(_)).then_some(match cloud {
+        Some(_) => crate::hosted::CAPPED_NOTICE,
+        None => crate::hosted::UNRENDERED_NOTICE,
+    })
 }
 
 #[cfg(feature = "browser")]
-pub(super) fn unrendered_notice(_result: &SmartFetchResult) -> Option<&'static str> {
+pub(super) fn unrendered_notice(
+    _result: &SmartFetchResult,
+    _cloud: Option<&CloudClient>,
+) -> Option<&'static str> {
     None
 }
 
@@ -164,6 +173,18 @@ pub(super) async fn validate_url(url: &str) -> Result<(), String> {
 pub(crate) const LOCAL_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const MAX_CRAWL_QUERY_CHARS: usize = 1000;
 pub(super) const CLOUD_NOTICE: &str = "Fetched through the webclaw cloud API, which spends credits of the WEBCLAW_API_KEY account. The usage tool shows the balance.";
+
+pub(super) fn cloud_notice(cloud: Option<&CloudClient>) -> String {
+    match cloud.and_then(CloudClient::credit_cap) {
+        Some((used, limit)) => {
+            format!(
+                "{CLOUD_NOTICE} {used} of the {limit} credits {CREDIT_CAP_ENV} allows are used."
+            )
+        }
+        None => CLOUD_NOTICE.into(),
+    }
+}
+
 pub(super) const INDEX_BUDGET: Duration = Duration::from_secs(60);
 pub(super) const MAP_CRAWL_BUDGET: Duration = Duration::from_secs(45);
 #[cfg(feature = "browser")]

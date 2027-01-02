@@ -538,7 +538,7 @@ impl WebclawMcp {
             .await?;
             return Ok(CallToolResult::success(vec![
                 rmcp::model::ContentBlock::text(page),
-                rmcp::model::ContentBlock::text(CLOUD_NOTICE),
+                rmcp::model::ContentBlock::text(cloud_notice(Some(cloud))),
             ]));
         }
         let include = params.include_selectors.unwrap_or_default();
@@ -599,7 +599,7 @@ impl WebclawMcp {
         )
         .await?;
 
-        let notice = unrendered_notice(&result);
+        let notice = unrendered_notice(&result, self.cloud.as_ref());
         let used_cloud = matches!(result, SmartFetchResult::Cloud(_));
         let page = scraped(
             result,
@@ -613,7 +613,9 @@ impl WebclawMcp {
         let mut content = vec![rmcp::model::ContentBlock::text(page)];
         content.extend(notice.map(rmcp::model::ContentBlock::text));
         if used_cloud {
-            content.push(rmcp::model::ContentBlock::text(CLOUD_NOTICE));
+            content.push(rmcp::model::ContentBlock::text(cloud_notice(
+                self.cloud.as_ref(),
+            )));
         }
         Ok(CallToolResult::success(content))
     }
@@ -1261,6 +1263,12 @@ impl WebclawMcp {
         if let Some(ref topic) = params.topic {
             body["topic"] = json!(topic);
         }
+        if let Some(ref url) = params.webhook_url {
+            body["webhook_url"] = json!(url);
+        }
+        if let Some(ref secret) = params.webhook_secret {
+            body["webhook_secret"] = json!(secret);
+        }
 
         let start_resp = cloud.post("research", body).await?;
         let job_id = start_resp
@@ -1268,12 +1276,15 @@ impl WebclawMcp {
             .and_then(|v| v.as_str())
             .ok_or("Research API did not return a job ID")?;
         info!(job_id = %job_id, "research job started");
-        Ok(serde_json::to_string_pretty(&json!({
+        let mut started = json!({
             "job_id": job_id,
             "status": "running",
             "next": "call research_status with this job_id until status is completed or failed",
-        }))
-        .unwrap_or_default())
+        });
+        if let Some(secret) = start_resp.get("webhook_secret") {
+            started["webhook_secret"] = secret.clone();
+        }
+        Ok(serde_json::to_string_pretty(&started).unwrap_or_default())
     }
 
     /// Check a research job started by research (the local twin of the hosted webclaw_research_status). Requires WEBCLAW_API_KEY.
@@ -1310,7 +1321,10 @@ impl WebclawMcp {
             .cloud
             .as_ref()
             .ok_or("usage reads the webclaw cloud account, which needs WEBCLAW_API_KEY. Get a key at https://webclaw.io")?;
-        let resp = cloud.get("usage").await?;
+        let mut resp = cloud.get("usage").await?;
+        if let Some((used, limit)) = cloud.credit_cap() {
+            resp["cloud_credit_cap"] = json!({"used": used, "limit": limit});
+        }
         Ok(serde_json::to_string_pretty(&resp).unwrap_or_default())
     }
 
@@ -1364,7 +1378,7 @@ impl WebclawMcp {
              (get one free at serper.dev), or WEBCLAW_API_KEY for the hosted API.",
         )?;
 
-        let mut body = json!({ "query": params.query });
+        let mut body = json!({ "query": params.query, "scrape": false });
         if let Some(num) = params.num_results {
             body["num_results"] = json!(num);
         }
@@ -1454,10 +1468,10 @@ mod tests {
             )
         };
         assert_eq!(
-            super::unrendered_notice(&SmartFetchResult::Local(page())),
+            super::unrendered_notice(&SmartFetchResult::Local(page()), None),
             None
         );
-        let notice = super::unrendered_notice(&SmartFetchResult::Unrendered(page()));
+        let notice = super::unrendered_notice(&SmartFetchResult::Unrendered(page()), None);
         if cfg!(feature = "browser") {
             assert_eq!(notice, None);
         } else {
@@ -1653,11 +1667,85 @@ mod tests {
         assert_eq!(request_line, "GET /v1/usage HTTP/1.1");
         let out: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(out["credits_remaining"], 488);
+        assert!(out.get("cloud_credit_cap").is_none());
         let err = mcp(None)
             .usage(Parameters(super::UsageParams {}))
             .await
             .unwrap_err();
         assert!(err.contains("WEBCLAW_API_KEY"), "{err}");
+    }
+
+    #[cfg(not(feature = "browser"))]
+    #[tokio::test]
+    async fn a_credit_cap_shows_in_the_answer_and_in_usage_then_stops_the_next_call() {
+        use rmcp::handler::server::wrapper::Parameters;
+        let scrape = || {
+            Parameters(serde_json::from_value(json!({"url": PAGE, "render": "always"})).unwrap())
+        };
+        let (cloud, _served) =
+            hosted_stub(json!({"url": PAGE, "markdown": "# Quotes\n\nA rendered quote."})).await;
+        let server = mcp(Some(cloud.with_credit_cap(1)));
+        let out = serde_json::to_value(server.scrape(scrape()).await.unwrap()).unwrap();
+        let notice = out["content"][1]["text"].as_str().unwrap();
+        assert!(notice.contains("1 of the 1 credits"), "{notice}");
+        let err = server.scrape(scrape()).await.unwrap_err();
+        assert!(err.contains("WEBCLAW_CLOUD_CREDIT_CAP"), "{err}");
+
+        let (cloud, _served) = hosted_stub(json!({"credits_used": 12})).await;
+        let out = mcp(Some(cloud.with_credit_cap(50)))
+            .usage(Parameters(super::UsageParams {}))
+            .await
+            .unwrap();
+        let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(out["cloud_credit_cap"], json!({"used": 0, "limit": 50}));
+    }
+
+    #[cfg(not(feature = "browser"))]
+    #[tokio::test]
+    async fn hosted_search_does_not_pay_for_pages_it_would_not_show() {
+        use rmcp::handler::server::wrapper::Parameters;
+        if std::env::var("SERPER_API_KEY").is_ok_and(|k| !k.trim().is_empty()) {
+            return;
+        }
+        let (cloud, served) = hosted_stub(json!({"results": [
+            {"title": "Rust", "url": "https://rust-lang.org", "snippet": "A language"}
+        ]}))
+        .await;
+        let out = mcp(Some(cloud))
+            .search(Parameters(
+                serde_json::from_value(json!({"query": "rust", "num_results": 3})).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let (_, body) = served.await.unwrap();
+        assert_eq!(body["scrape"], false);
+        assert_eq!(body["num_results"], 3);
+        assert!(out.contains("https://rust-lang.org"), "{out}");
+    }
+
+    #[cfg(not(feature = "browser"))]
+    #[tokio::test]
+    async fn research_passes_the_webhook_and_returns_its_secret() {
+        use rmcp::handler::server::wrapper::Parameters;
+        let (cloud, served) = hosted_stub(
+            json!({"id": "job-2", "status": "processing", "webhook_secret": "whsec_made"}),
+        )
+        .await;
+        let out = mcp(Some(cloud))
+            .research(Parameters(
+                serde_json::from_value(json!({
+                    "query": "uncached research webhook probe 8d2f",
+                    "webhook_url": "https://hooks.example.com/r",
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let (_, body) = served.await.unwrap();
+        assert_eq!(body["webhook_url"], "https://hooks.example.com/r");
+        assert!(body.get("webhook_secret").is_none());
+        let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(out["webhook_secret"], "whsec_made");
     }
 
     #[cfg(not(feature = "browser"))]

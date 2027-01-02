@@ -8,10 +8,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 ### Fixed
 - **Scraping a YouTube video returns its transcript again.** Since 1.0.0 a scrape of a watch page or `youtu.be` link returned only the title, channel and description. The transcript now follows them under a `## Transcript` heading, in the video's spoken language (French captions for a French video, not an auto-translation), with a timestamp every minute. It applies to the MCP `scrape` and `batch` tools, the CLI and the self-hosted server, for markdown, text, llm and json output without CSS selectors. When YouTube refuses the local request and `WEBCLAW_API_KEY` is set, the MCP server gets the transcript from the hosted API.
 - **Amazon's "Continue shopping" page counts as blocked.** The CLI and the MCP `scrape` tool returned it as an ordinary page with no product in it. Now it fails like other block pages, and with `WEBCLAW_API_KEY` set the request goes to the hosted API instead.
+- **MCP `search` through the hosted API costs 1 credit.** It also made the API read every result page, at one credit each, and then left that text out of its answer. Titles, links and snippets are unchanged.
 - **Hosted fallback waits for the API's answer.** When the CLI or MCP server hands a protected page to the hosted API, it now waits up to 150 s instead of 120 s. A slow bot-challenge solve can take the hosted API up to about 135 s, and the client used to give up first and report a generic timeout instead of the API's actual result.
 - **Tables keep every cell in `llm` output.** Repeated cells and separator rows were merged away as if they were repeated prose, which shifted columns. Table rows now pass through unchanged.
 
 ### Added
+- **A credit cap for the hosted fallback.** Set `WEBCLAW_CLOUD_CREDIT_CAP` to the most credits one run of the MCP server, CLI or self-hosted server may spend on the hosted API. `0` turns the fallback off. Calls past the cap are refused before they are sent: a protected page returns an error that names the cap, and the MCP `scrape` tool still returns the local content of a page that only needed JavaScript. After each hosted call `scrape` says how much of the cap is used, and the `usage` tool shows it too.
+- **Webhooks for MCP research jobs.** The `research` tool takes `webhook_url` and an optional `webhook_secret`. The hosted API sends one signed POST with the report when the job completes, or with the error when it fails, so a client does not have to poll.
 - **[US Amazon product data](examples/amazon-us-product/)** example: set a US delivery ZIP with page actions so Amazon shows US prices.
 
 ## [1.0.0] - 2026-12-27
